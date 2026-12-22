@@ -1,0 +1,404 @@
+//! Center-dock Disassembly tab.
+//!
+//! Opens on an ELF/PE binary, lists its sections (executable ones first), decodes
+//! a chosen section in full with Capstone, and lets the user label addresses and
+//! write notes about how code is used. Labels are keyed by virtual address so
+//! every branch that reaches the address shows the same label; annotations are
+//! saved beside the original file as `<file>.binox.json`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelId};
+use gpui_kit::component::{
+    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::annotations::{Annotations, Location};
+use crate::app_model::AppModel;
+use crate::binary::{self, BinaryFormat, Section, raw_section};
+use crate::disasm::listing::{self, ListingRow};
+use crate::disasm::{disassemble, Arch};
+use crate::file_panel::FilePanel;
+use crate::strings;
+use crate::theme;
+use crate::util::{hex_offset, human_size};
+use crate::workspace::Binox;
+use crate::xrefs::StringIndex;
+
+const MAX_SECTION_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_INSTRUCTIONS: usize = 50_000;
+/// Prefix of the document scanned to resolve string references in operands.
+const MAX_STRING_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const ROW_HEIGHT: f32 = 18.0;
+
+/// A branch to the selected address found outside the current section.
+#[derive(Clone, Debug)]
+struct ExternalRef {
+    section: usize,
+    address: u64,
+    text: String,
+}
+
+pub struct DisasmPanel {
+    focus_handle: FocusHandle,
+    doc_id: u64,
+    doc_name: SharedString,
+    doc_path: Option<PathBuf>,
+    file_panel: WeakEntity<FilePanel>,
+    app: Entity<AppModel>,
+    root: WeakEntity<Binox>,
+    arch: Arch,
+    format: Option<BinaryFormat>,
+    sections: Vec<Section>,
+    show_all_sections: bool,
+    selected_section: usize,
+    address: u64,
+    bytes: Vec<u8>,
+    section_size: u64,
+    rows: Rc<Vec<ListingRow>>,
+    /// Strings referenced by each listing row's operands (parallel to `rows`).
+    row_strings: Rc<Vec<Option<crate::xrefs::StringRef>>>,
+    /// String locations in the document, used to resolve operands to strings.
+    string_index: StringIndex,
+    /// Listing rows that branch to each address, for the references view.
+    refs: Rc<BTreeMap<u64, Vec<usize>>>,
+    /// References to the selected address found in *other* sections, filled by
+    /// the user-triggered scan.
+    external_refs: Vec<ExternalRef>,
+    external_refs_target: Option<u64>,
+    annotations: Annotations,
+    selected_row: usize,
+    label_input: Entity<InputState>,
+    note_input: Entity<InputState>,
+    tags_input: Entity<InputState>,
+    scroll: UniformListScrollHandle,
+    error: Option<String>,
+    status: SharedString,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DisasmPanel {
+    pub fn new(
+        doc_id: u64,
+        file_panel: Entity<FilePanel>,
+        app: Entity<AppModel>,
+        root: WeakEntity<Binox>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (doc_name, doc_path, arch) = {
+            let panel = file_panel.read(cx);
+            let meta = panel.doc_meta();
+            let app = app.read(cx);
+            (meta.name, meta.path, app.disasm_arch)
+        };
+        let label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Label (e.g. main)")
+        });
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Note")
+        });
+        let tags_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("tag1, tag2")
+        });
+        let label_sub = cx.subscribe(&label_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let note_sub = cx.subscribe(&note_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let tags_sub = cx.subscribe(&tags_input, |_, _, _: &InputEvent, cx| cx.notify());
+        let annotations = doc_path
+            .as_deref()
+            .map(Annotations::load)
+            .unwrap_or_default();
+
+        let mut this = Self {
+            focus_handle: cx.focus_handle(),
+            doc_id,
+            doc_name,
+            doc_path,
+            file_panel: file_panel.downgrade(),
+            app,
+            root,
+            arch,
+            format: None,
+            sections: Vec::new(),
+            show_all_sections: false,
+            selected_section: 0,
+            address: 0,
+            bytes: Vec::new(),
+            section_size: 0,
+            rows: Rc::new(Vec::new()),
+            row_strings: Rc::new(Vec::new()),
+            string_index: StringIndex::default(),
+            refs: Rc::new(BTreeMap::new()),
+            external_refs: Vec::new(),
+            external_refs_target: None,
+            annotations,
+            selected_row: 0,
+            label_input,
+            note_input,
+            tags_input,
+            scroll: UniformListScrollHandle::new(),
+            error: None,
+            status: "Loaded annotations".into(),
+            _subscriptions: vec![label_sub, note_sub, tags_sub],
+        };
+        this.parse_document(cx);
+        this
+    }
+
+    /// Inspect the document for ELF/PE sections; plain files become one raw
+    /// pseudo-section spanning the whole document.
+    fn parse_document(&mut self, cx: &mut Context<Self>) {
+        let parsed = match self.file_panel.upgrade() {
+            Some(panel) => {
+                let buffer = panel.read(cx).buffer();
+                binary::parse_file(buffer.len(), &|off, len| buffer.slice(off, len as usize))
+            }
+            None => {
+                self.error = Some("The source document is no longer open".into());
+                return;
+            }
+        };
+        match parsed {
+            Ok(Some(info)) => {
+                self.format = Some(info.format);
+                let mut sections: Vec<Section> = info
+                    .sections
+                    .into_iter()
+                    .filter(|section| section.size > 0)
+                    .collect();
+                sections.sort_by_key(|section| (!section.executable, section.offset));
+                if sections.is_empty() {
+                    self.sections = vec![raw_section(self.document_len(cx))];
+                } else {
+                    self.sections = sections;
+                }
+            }
+            Ok(None) => {
+                self.format = None;
+                self.sections = vec![raw_section(self.document_len(cx))];
+            }
+            Err(err) => {
+                self.format = None;
+                self.error = Some(err);
+                self.sections = vec![raw_section(self.document_len(cx))];
+            }
+        }
+        self.selected_section = 0;
+        self.string_index = self.scan_strings(cx);
+        self.load_section(cx);
+    }
+
+    /// Index strings in the first `MAX_STRING_SCAN_BYTES` of the document so
+    /// instruction operands can be resolved to their string values.
+    fn scan_strings(&self, cx: &App) -> StringIndex {
+        let Some(panel) = self.file_panel.upgrade() else {
+            return StringIndex::default();
+        };
+        let panel = panel.read(cx);
+        let buffer = panel.buffer();
+        let len = buffer.len().min(MAX_STRING_SCAN_BYTES);
+        if len == 0 {
+            return StringIndex::default();
+        }
+        let hits = strings::scan(
+            len,
+            &|offset, read_len| buffer.slice(offset, read_len),
+            4,
+        )
+        .unwrap_or_default();
+        StringIndex::from_hits(&hits, &self.sections)
+    }
+
+    fn document_len(&self, cx: &App) -> u64 {
+        self.file_panel
+            .upgrade()
+            .map(|panel| panel.read(cx).buffer().len())
+            .unwrap_or(0)
+    }
+
+    /// Copy the selected section's bytes (capped) and disassemble them.
+    fn load_section(&mut self, cx: &mut Context<Self>) {
+        let Some(section) = self.sections.get(self.selected_section).cloned() else {
+            self.rows = Rc::new(Vec::new());
+            return;
+        };
+        self.address = if section.address != 0 {
+            section.address
+        } else {
+            section.offset
+        };
+        self.section_size = section.size;
+        let take = section.size.min(MAX_SECTION_BYTES) as usize;
+        self.bytes = self
+            .file_panel
+            .upgrade()
+            .map(|panel| panel.read(cx).buffer().slice(section.offset, take))
+            .unwrap_or_default();
+        self.selected_row = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.rebuild();
+    }
+
+    /// Re-decode the cached section bytes with the current arch and annotations.
+    fn rebuild(&mut self) {
+        match listing::build(
+            self.arch,
+            &self.bytes,
+            self.address,
+            MAX_INSTRUCTIONS,
+            &self.annotations,
+        ) {
+            Ok(listing) => {
+                let rows = listing.rows;
+                let row_strings = rows
+                    .iter()
+                    .map(|row| self.string_index.for_instruction(&row.instruction).cloned())
+                    .collect();
+                self.row_strings = Rc::new(row_strings);
+                self.rows = Rc::new(rows);
+                self.refs = Rc::new(index_refs(&self.rows));
+                self.error = None;
+                if self.selected_row >= self.rows.len() {
+                    self.selected_row = 0;
+                }
+            }
+            Err(err) => {
+                self.rows = Rc::new(Vec::new());
+                self.error = Some(err);
+            }
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.parse_document(cx);
+        self.status = "Reloaded sections from the document".into();
+        cx.notify();
+    }
+
+    fn set_section(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == self.selected_section || index >= self.sections.len() {
+            return;
+        }
+        self.selected_section = index;
+        self.status = format!("Section: {}", self.sections[index].name).into();
+        self.load_section(cx);
+        cx.notify();
+    }
+
+    fn set_arch(&mut self, arch: Arch, cx: &mut Context<Self>) {
+        if arch == self.arch {
+            return;
+        }
+        self.arch = arch;
+        self.app.update(cx, |app, cx| {
+            app.disasm_arch = arch;
+            cx.notify();
+        });
+        self.rebuild();
+        self.status = format!("Architecture: {}", arch.description()).into();
+        cx.notify();
+    }
+
+    pub fn doc_id(&self) -> u64 {
+        self.doc_id
+    }
+
+    pub fn doc_name(&self) -> &SharedString {
+        &self.doc_name
+    }
+
+}
+
+/// Map each branch target address to the listing rows that reference it.
+fn index_refs(rows: &[ListingRow]) -> BTreeMap<u64, Vec<usize>> {
+    let mut refs: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (ix, row) in rows.iter().enumerate() {
+        if let Some(target) = row.target {
+            refs.entry(target).or_default().push(ix);
+        }
+    }
+    refs
+}
+
+
+mod actions;
+mod editor;
+mod render;
+#[cfg(test)]
+mod tests;
+
+impl EventEmitter<PanelEvent> for DisasmPanel {}
+
+impl Focusable for DisasmPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for DisasmPanel {
+    fn panel_name(&self) -> &'static str {
+        "DisasmPanel"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        true
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        true
+    }
+
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            let panel_id = PanelId::from(cx.entity().entity_id());
+            self.app.update(cx, |app, cx| {
+                app.active_disasm = Some(panel_id);
+                app.active_strings = None;
+                app.active_map = None;
+                cx.notify();
+            });
+        }
+    }
+
+    fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let panel_id = PanelId::from(cx.entity().entity_id());
+        self.app.update(cx, |app, cx| {
+            if app.active_disasm == Some(panel_id) {
+                app.active_disasm = None;
+            }
+            cx.notify();
+        });
+    }
+}
+
+impl Panel for DisasmPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some(format!("disasm: {}", self.doc_name).into())
+    }
+
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_1p5()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_semibold()
+                    .text_color(rgb(theme::ACCENT))
+                    .child("ASM"),
+            )
+            .child(self.doc_name.clone())
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
