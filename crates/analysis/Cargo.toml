@@ -1,0 +1,9 @@
+[package]
+name = "inst-analysis"
+version = "0.1.0"
+edition = "2024"
+description = "Architecture-independent analysis over inst-model instruction facts"
+license = "MIT"
+
+[dependencies]
+inst-model = { path = "../inst-model" }

@@ -9,6 +9,7 @@ license = "MIT"
 capstone = { version = "0.14", default-features = false, features = ["arch_arm", "arch_arm64", "arch_x86", "full", "std"] }
 gpui-kit = "1.0.0"
 inst-model = { path = "crates/inst-model" }
+inst-analysis = { path = "crates/analysis" }
 image = { version = "0.25", default-features = false }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -29,4 +30,5 @@ ttf-parser = { opt-level = 3 }
 members = [
     ".",
     "crates/inst-model",
+    "crates/analysis",
 ]

@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use capstone::arch::ArchDetail;
-use capstone::arch::arm::{ArmInsnDetail, ArmOperandType, ArmShift};
-use capstone::arch::arm64::{Arm64InsnDetail, Arm64OperandType, Arm64Shift, Arm64Vas};
-use capstone::arch::x86::{X86InsnDetail, X86OperandType};
+use capstone::arch::arm::{ArmInsn, ArmInsnDetail, ArmOperandType, ArmShift};
+use capstone::arch::arm64::{Arm64Insn, Arm64InsnDetail, Arm64OperandType, Arm64Shift, Arm64Vas};
+use capstone::arch::x86::{X86Insn, X86InsnDetail, X86OperandType};
 use capstone::arch::{DetailsArchInsn, arm as cap_arm, arm64 as cap_arm64};
 use capstone::{AccessType, Capstone, Insn, RegId};
 use inst_model::*;
@@ -165,6 +165,7 @@ pub(super) fn convert(
     }) {
         flags = flags.union(InstructionFlags::STACK_OPERATION);
     }
+    apply_stack_flags(arch_kind, insn.id().0, &out.operands, &mut flags);
 
     // Control flow.
     let (control_flow, cf_flag) =
@@ -1093,6 +1094,80 @@ fn apply_arch_groups(arch_kind: Arch, groups: &[u8], flags: &mut InstructionFlag
             }
             if has(129) || has(130) || has(141) || has(142) || has(134) {
                 add(InstructionFlags::SIMD); // NEON/SVE/SVE2/FP16
+            }
+        }
+    }
+}
+
+/// Attach architecture-independent stack direction flags derived from the
+/// decoder's opcode identity. Magnitudes are left to the analysis layer, which
+/// reads the operands and register widths without knowing instruction names.
+fn apply_stack_flags(
+    arch_kind: Arch,
+    insn_id: u32,
+    operands: &[OperandEntry],
+    flags: &mut InstructionFlags,
+) {
+    let mut add = |flag: InstructionFlags| {
+        *flags = flags.union(flag).union(InstructionFlags::STACK_OPERATION);
+    };
+    let first_is_stack_pointer = operands
+        .iter()
+        .find(|entry| !entry.implicit)
+        .is_some_and(|entry| {
+            matches!(
+                &entry.operand,
+                Operand::Register(r) if r.class == RegisterClass::StackPointer
+            )
+        });
+    match arch_kind {
+        Arch::X86_16 | Arch::X86_32 | Arch::X86_64 => {
+            use X86Insn::*;
+            let id = insn_id;
+            if id == X86_INS_PUSH as u32
+                || id == X86_INS_PUSHAW as u32
+                || id == X86_INS_PUSHAL as u32
+                || id == X86_INS_PUSHF as u32
+                || id == X86_INS_PUSHFD as u32
+                || id == X86_INS_PUSHFQ as u32
+            {
+                add(InstructionFlags::STACK_PUSH);
+            } else if id == X86_INS_POP as u32
+                || id == X86_INS_POPAW as u32
+                || id == X86_INS_POPAL as u32
+                || id == X86_INS_POPF as u32
+                || id == X86_INS_POPFD as u32
+                || id == X86_INS_POPFQ as u32
+            {
+                add(InstructionFlags::STACK_POP);
+            } else if id == X86_INS_SUB as u32 && first_is_stack_pointer {
+                add(InstructionFlags::STACK_POINTER_DECREMENT);
+            } else if id == X86_INS_ADD as u32 && first_is_stack_pointer {
+                add(InstructionFlags::STACK_POINTER_INCREMENT);
+            }
+        }
+        Arch::Arm | Arch::Thumb => {
+            let id = insn_id;
+            if id == ArmInsn::ARM_INS_PUSH as u32 {
+                add(InstructionFlags::STACK_PUSH);
+            } else if id == ArmInsn::ARM_INS_POP as u32 {
+                add(InstructionFlags::STACK_POP);
+            } else if id == ArmInsn::ARM_INS_SUB as u32
+                || id == ArmInsn::ARM_INS_SUBS as u32
+            {
+                if first_is_stack_pointer {
+                    add(InstructionFlags::STACK_POINTER_DECREMENT);
+                }
+            } else if id == ArmInsn::ARM_INS_ADD as u32 && first_is_stack_pointer {
+                add(InstructionFlags::STACK_POINTER_INCREMENT);
+            }
+        }
+        Arch::Arm64 => {
+            let id = insn_id;
+            if id == Arm64Insn::ARM64_INS_SUB as u32 && first_is_stack_pointer {
+                add(InstructionFlags::STACK_POINTER_DECREMENT);
+            } else if id == Arm64Insn::ARM64_INS_ADD as u32 && first_is_stack_pointer {
+                add(InstructionFlags::STACK_POINTER_INCREMENT);
             }
         }
     }

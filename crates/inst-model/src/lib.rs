@@ -41,7 +41,7 @@ impl Address {
 
 /// Instruction-set identity. Extended with explicit ids so new decoders do not
 /// require changing a closed set of variants in shared code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InstructionSet {
     X86,
     X86_64,
@@ -105,7 +105,7 @@ impl fmt::Display for Mnemonic {
 
 /// Register class. `Other` keeps room for architecture-specific register files
 /// (predicate registers, vector masks, VM evaluation stack, etc.).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RegisterClass {
     GeneralPurpose,
     StackPointer,
@@ -459,6 +459,16 @@ impl InstructionFlags {
     pub const SET_FLAGS: Self = Self(1 << 16);
     pub const NO_OPERANDS: Self = Self(1 << 17);
     pub const VARIABLE_LENGTH: Self = Self(1 << 18);
+    /// Pushes a pointer-sized value onto the stack (SP decremented).
+    pub const STACK_PUSH: Self = Self(1 << 19);
+    /// Pops a pointer-sized value from the stack (SP incremented).
+    pub const STACK_POP: Self = Self(1 << 20);
+    /// Explicitly decrements the stack pointer by an operand amount
+    /// (for example `sub rsp, imm` or `sub sp, sp, #imm`).
+    pub const STACK_POINTER_DECREMENT: Self = Self(1 << 21);
+    /// Explicitly increments the stack pointer by an operand amount
+    /// (for example `add rsp, imm` or `add sp, sp, #imm`).
+    pub const STACK_POINTER_INCREMENT: Self = Self(1 << 22);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

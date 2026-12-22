@@ -384,6 +384,40 @@ mod tests {
     }
 
     #[test]
+    fn adapter_stack_flags_drive_stack_analysis() {
+        use inst_model::InstructionFlags;
+        use inst_analysis::{StackState, StackDirection};
+
+        // push rbp ; mov rbp, rsp ; sub rsp, 0x20 ; add rsp, 0x20 ; pop rbp ; ret
+        let bytes = [
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0xC4, 0x20, 0x5D, 0xC3,
+        ];
+        let insns = disassemble(Arch::X86_64, &bytes, 0x1000, 16).unwrap();
+        assert!(insns[0].flags.contains(InstructionFlags::STACK_PUSH));
+        assert!(insns[2].flags.contains(InstructionFlags::STACK_POINTER_DECREMENT));
+        assert!(insns[4].flags.contains(InstructionFlags::STACK_POP));
+
+        let mut state = StackState::new();
+        let effects = state.track(&insns);
+        let deltas: Vec<Option<i32>> = effects.iter().map(|effect| effect.delta).collect();
+        assert_eq!(
+            deltas,
+            vec![Some(-8), Some(0), Some(-32), Some(32), Some(8), Some(8)]
+        );
+        assert_eq!(state.depth, Some(8));
+        assert_eq!(effects[2].direction, StackDirection::Grow);
+
+        // sub sp, sp, #0x20 (AArch64)
+        let arm64 = disassemble(Arch::Arm64, &[0xFF, 0x83, 0x00, 0xD1], 0x2000, 1).unwrap();
+        assert!(
+            arm64[0]
+                .flags
+                .contains(InstructionFlags::STACK_POINTER_DECREMENT)
+        );
+        assert_eq!(inst_analysis::stack_effect(&arm64[0]).delta, Some(-32));
+    }
+
+    #[test]
     fn adapter_preserves_arm_conditions() {
         use inst_model::{ControlFlow, Condition};
 

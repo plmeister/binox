@@ -103,65 +103,10 @@ pub(crate) fn is_branch_instruction(instruction: &Instruction) -> bool {
 
 /// Candidate addresses referenced by an instruction's model operands.
 ///
-/// PC-relative memory operands are resolved against the end of the
-/// instruction, absolute memory displacements and immediates are taken as
-/// addresses, and direct branch/call targets come from the control-flow fact.
+/// Delegates to the independent analysis layer so listing, UI and xrefs share
+/// one implementation of PC-relative resolution and control-flow facts.
 pub fn referenced_addresses(instruction: &Instruction) -> Vec<u64> {
-    use inst_model::{Address, AddressingMode, Operand, RegisterClass, Target};
-
-    let mut out: Vec<u64> = Vec::new();
-    let addr = instruction.address_u64();
-    let next = addr.saturating_add(instruction.size as u64);
-
-    if let Some(target) = instruction.control_flow.target()
-        && let Target::Direct(address) = target
-        && let Some(value) = address.as_u64()
-    {
-        out.push(value);
-    }
-
-    for entry in &instruction.operands {
-        match &entry.operand {
-            Operand::Immediate(imm) => {
-                if imm.bytes.is_none()
-                    && let Ok(value) = u64::try_from(imm.value)
-                {
-                    out.push(value);
-                }
-            }
-            Operand::Memory(mem) => match mem.mode {
-                AddressingMode::PcRelative => {
-                    let pc_relative = mem
-                        .base
-                        .as_ref()
-                        .is_some_and(|r| r.class == RegisterClass::InstructionPointer);
-                    if pc_relative {
-                        out.push(next.wrapping_add(mem.displacement as u64));
-                    }
-                }
-                AddressingMode::Absolute if mem.base.is_none() && mem.index.is_none() => {
-                    if mem.displacement >= 0 {
-                        out.push(mem.displacement as u64);
-                    }
-                }
-                _ => {}
-            },
-            Operand::BranchTarget(Target::Direct(address)) => {
-                if let Address::Virtual(v) | Address::FileOffset(v) = address {
-                    out.push(*v);
-                } else if let Address::MethodOffset(v) = address {
-                    out.push(*v as u64);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Keep references from sequential instructions and the branch target
-    // itself deduplicated, preserving first-seen order.
-    let mut seen = BTreeSet::new();
-    out.retain(|value| seen.insert(*value));
-    out
+    inst_analysis::references::referenced_addresses(instruction)
 }
 
 /// Direct target address of a branch/call instruction, derived from the model.

@@ -658,6 +658,7 @@ dependencies = [
  "capstone",
  "gpui-kit",
  "image",
+ "inst-analysis",
  "inst-model",
  "memmap2",
  "serde",
@@ -3479,6 +3480,13 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
+]
+
+[[package]]
+name = "inst-analysis"
+version = "0.1.0"
+dependencies = [
+ "inst-model",
 ]
 
 [[package]]

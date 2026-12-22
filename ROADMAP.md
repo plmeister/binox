@@ -20,12 +20,13 @@
 - [x] Migrate `binox` UI, listing, xrefs, and analysis layers to consume `inst-model` exclusively without depending directly on Capstone.
   - Instructions keep original bytes by `ByteRef` against the section buffer, preserve Capstone syntax in a custom extension for lossless display, and expose branch targets/operands/control flow for labels and xrefs.
 
-## Phase 3: Separate Analysis Layer
-- Independent analysis modules operating over `inst-model`:
-  - Register & memory read/write tracking.
-  - Stack effects & depth state.
-  - Control flow graph (CFG) & branch targets/cross-refs.
-  - Data dependencies.
+## Phase 3: Separate Analysis Layer — implemented
+- [x] Standalone `crates/analysis` (`inst-analysis`) depending only on `inst-model`, with no Capstone/UI dependency.
+- [x] Register & memory read/write tracking (`effects`): per-instruction effects, canonical register alias keys (`al`/`ah`/`eax`/`rax`, `w1`/`x1`), and sequence summaries.
+- [x] Stack effects & depth state (`stack`): pointer-width push/pop/call/ret deltas, explicit SP adjustments, ARM pre/post-index writeback, stack-slot accesses and cumulative depth with unknown tracking.
+- [x] Control flow graph & branch targets/xrefs (`cfg`, `references`): basic blocks, fallthrough/branch edges, predecessors, call sites, indirect successors, typed references and xref index.
+- [x] Data dependencies (`dataflow`): CFG-aware reaching definitions and def-use dependency edges, including canonical partial-register aliases.
+- [x] Listing/xrefs address resolution delegated to `inst-analysis::references`; decoder emits architecture-independent stack direction flags.
 
 ## Phase 4: Native & Bytecode Decoders Integration (One-by-One)
 - Integrate native decoders: `iced_x86`, `exarmo_aarch64` / `stride`, `disc-v` (RISC-V).
