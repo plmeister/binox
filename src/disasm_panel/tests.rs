@@ -2,16 +2,25 @@ use super::index_refs;
 use crate::binary::raw_section;
 use crate::disasm::listing::ListingRow;
 use crate::disasm::Instruction;
-
+use inst_model::{Address, Condition, ControlFlow, InstructionSet, Target};
 
 fn row(address: u64, target: Option<u64>) -> ListingRow {
-    ListingRow {
-        instruction: Instruction {
-            address,
-            bytes: Vec::new(),
-            mnemonic: "jmp".into(),
-            operands: target.map(|t| format!("0x{t:X}")).unwrap_or_default(),
+    let flow = match target {
+        Some(t) => ControlFlow::Branch {
+            target: Target::Direct(Address::Virtual(t)),
+            condition: Condition::Always,
         },
+        None => ControlFlow::Sequential,
+    };
+    ListingRow {
+        instruction: Instruction::new(
+            Address::Virtual(address),
+            2,
+            InstructionSet::X86_64,
+            "jmp",
+            0,
+        )
+        .with_control_flow(flow),
         label: None,
         note: None,
         is_branch: target.is_some(),

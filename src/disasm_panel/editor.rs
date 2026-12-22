@@ -7,9 +7,9 @@ pub(super) fn annotation_editor(panel: &DisasmPanel, cx: &mut Context<DisasmPane
     let mono = cx.theme().mono_font_family.clone();
     let selected_info = panel.rows.get(panel.selected_row).map(|row| {
         (
-            row.instruction.address,
+            row.instruction.address_u64(),
             panel.annotations
-                .label(Location::va(row.instruction.address))
+                .label(Location::va(row.instruction.address_u64()))
                 .unwrap_or("")
                 .to_string(),
         )
@@ -66,7 +66,7 @@ pub(super) fn references_row(panel: &DisasmPanel, cx: &mut Context<DisasmPanel>)
     let selected_address = panel
         .rows
         .get(panel.selected_row)
-        .map(|row| row.instruction.address);
+        .map(|row| row.instruction.address_u64());
     let local_refs: Vec<usize> = selected_address
         .map(|address| panel.local_refs(address))
         .unwrap_or_default();
@@ -98,7 +98,7 @@ pub(super) fn references_row(panel: &DisasmPanel, cx: &mut Context<DisasmPanel>)
                 let address = panel
                     .rows
                     .get(ix)
-                    .map(|row| row.instruction.address)
+                    .map(|row| row.instruction.address_u64())
                     .unwrap_or(0);
                 let text = panel
                     .rows

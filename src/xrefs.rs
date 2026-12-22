@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::annotations::Location;
 use crate::binary::Section;
 use crate::disasm::listing::referenced_addresses;
-use crate::disasm::{self, Arch, Instruction};
+use crate::disasm::{self, Arch, Instruction, InstructionExt};
 use crate::strings::StringHit;
 
 /// A string together with its file offset and mapped virtual address.
@@ -123,7 +123,7 @@ pub fn find_code_refs(
                 found.push(CodeRef {
                     section_offset: section.offset,
                     section_name: section.name.clone(),
-                    address: instruction.address,
+                    address: instruction.address_u64(),
                     text: instruction.text(),
                 });
             }

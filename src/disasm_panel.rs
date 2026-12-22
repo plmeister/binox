@@ -25,7 +25,7 @@ use crate::annotations::{Annotations, Location};
 use crate::app_model::AppModel;
 use crate::binary::{self, BinaryFormat, Section, raw_section};
 use crate::disasm::listing::{self, ListingRow};
-use crate::disasm::{disassemble, Arch};
+use crate::disasm::{disassemble, Arch, InstructionExt};
 use crate::file_panel::FilePanel;
 use crate::strings;
 use crate::theme;
@@ -61,7 +61,7 @@ pub struct DisasmPanel {
     show_all_sections: bool,
     selected_section: usize,
     address: u64,
-    bytes: Vec<u8>,
+    bytes: Rc<Vec<u8>>,
     section_size: u64,
     rows: Rc<Vec<ListingRow>>,
     /// Strings referenced by each listing row's operands (parallel to `rows`).
@@ -131,7 +131,7 @@ impl DisasmPanel {
             show_all_sections: false,
             selected_section: 0,
             address: 0,
-            bytes: Vec::new(),
+            bytes: Rc::new(Vec::new()),
             section_size: 0,
             rows: Rc::new(Vec::new()),
             row_strings: Rc::new(Vec::new()),
@@ -237,11 +237,12 @@ impl DisasmPanel {
         };
         self.section_size = section.size;
         let take = section.size.min(MAX_SECTION_BYTES) as usize;
-        self.bytes = self
-            .file_panel
-            .upgrade()
-            .map(|panel| panel.read(cx).buffer().slice(section.offset, take))
-            .unwrap_or_default();
+        self.bytes = Rc::new(
+            self.file_panel
+                .upgrade()
+                .map(|panel| panel.read(cx).buffer().slice(section.offset, take))
+                .unwrap_or_default(),
+        );
         self.selected_row = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.rebuild();
@@ -251,7 +252,7 @@ impl DisasmPanel {
     fn rebuild(&mut self) {
         match listing::build(
             self.arch,
-            &self.bytes,
+            self.bytes.as_slice(),
             self.address,
             MAX_INSTRUCTIONS,
             &self.annotations,

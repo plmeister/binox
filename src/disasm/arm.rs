@@ -27,11 +27,11 @@ pub fn disassemble(
         .arm()
         .mode(mode)
         .endian(Endian::Little)
-        .detail(false)
+        .detail(true)
         .build()
         .map_err(|err| format!("ARM engine init failed: {err:?}"))?;
     let insns = cs
         .disasm_all(bytes, address)
         .map_err(|err| format!("ARM disassembly failed: {err:?}"))?;
-    Ok(collect(&insns, max_instructions))
+    Ok(collect(&cs, arch_kind, address, bytes.len(), &insns, max_instructions))
 }

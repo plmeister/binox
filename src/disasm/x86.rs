@@ -52,13 +52,13 @@ pub fn disassemble(
         .x86()
         .mode(mode)
         .syntax(arch::x86::ArchSyntax::Intel)
-        .detail(false)
+        .detail(true)
         .build()
         .map_err(|err| format!("x86 engine init failed: {err:?}"))?;
     let insns = cs
         .disasm_all(bytes, address)
         .map_err(|err| format!("x86 disassembly failed: {err:?}"))?;
-    Ok(collect(&insns, max_instructions))
+    Ok(collect(&cs, arch_kind, address, bytes.len(), &insns, max_instructions))
 }
 
 // Endian is single-endian on x86; referenced so the import documents intent.

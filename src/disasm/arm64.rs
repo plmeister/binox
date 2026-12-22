@@ -6,7 +6,7 @@
 use capstone::prelude::*;
 use capstone::{Endian, arch};
 
-use super::{Instruction, collect};
+use super::{Arch, Instruction, collect};
 
 /// SIMD / vector extensions decoded for AArch64.
 #[allow(dead_code)]
@@ -21,11 +21,11 @@ pub fn disassemble(
         .arm64()
         .mode(arch::arm64::ArchMode::Arm)
         .endian(Endian::Little)
-        .detail(false)
+        .detail(true)
         .build()
         .map_err(|err| format!("ARM64 engine init failed: {err:?}"))?;
     let insns = cs
         .disasm_all(bytes, address)
         .map_err(|err| format!("ARM64 disassembly failed: {err:?}"))?;
-    Ok(collect(&insns, max_instructions))
+    Ok(collect(&cs, Arch::Arm64, address, bytes.len(), &insns, max_instructions))
 }

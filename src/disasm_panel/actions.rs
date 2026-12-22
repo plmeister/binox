@@ -7,7 +7,7 @@ impl DisasmPanel {
         let Some(entry) = self.rows.get(row) else {
             return;
         };
-        let address = entry.instruction.address;
+        let address = entry.instruction.address_u64();
         let location = Location::va(address);
         let label = self.annotations.label(location).unwrap_or("").to_string();
         let note = self.annotations.note(location).unwrap_or("").to_string();
@@ -31,7 +31,7 @@ impl DisasmPanel {
             cx.notify();
             return;
         };
-        let address = entry.instruction.address;
+        let address = entry.instruction.address_u64();
         let location = Location::va(address);
         let label = self.label_input.read(cx).value().to_string();
         let note = self.note_input.read(cx).value().to_string();
@@ -81,7 +81,7 @@ impl DisasmPanel {
             cx.notify();
             return;
         };
-        let target = row.instruction.address;
+        let target = row.instruction.address_u64();
         let mut found = Vec::new();
         let mut scanned = 0usize;
         for (index, section) in self.sections.iter().enumerate() {
@@ -106,12 +106,12 @@ impl DisasmPanel {
             };
             scanned += 1;
             for instruction in instructions {
-                if listing::is_branch_mnemonic(&instruction.mnemonic)
+                if listing::is_branch_instruction(&instruction)
                     && listing::branch_target(&instruction) == Some(target)
                 {
                     found.push(ExternalRef {
                         section: index,
-                        address: instruction.address,
+                        address: instruction.address_u64(),
                         text: instruction.text(),
                     });
                 }
@@ -140,7 +140,7 @@ impl DisasmPanel {
         if let Some(row) = self
             .rows
             .iter()
-            .position(|row| row.instruction.address == reference.address)
+            .position(|row| row.instruction.address_u64() == reference.address)
         {
             self.select_row(row, window, cx);
         }
@@ -179,7 +179,7 @@ impl DisasmPanel {
         if let Some(row) = self
             .rows
             .iter()
-            .position(|row| row.instruction.address == address)
+            .position(|row| row.instruction.address_u64() == address)
         {
             self.select_row(row, window, cx);
             self.status = format!("Cross-reference at {}", hex_offset(address)).into();

@@ -11,28 +11,132 @@
 //! The backend is the Capstone engine (`capstone` crate), compiled only
 //! with the `arch_x86`, `arch_arm`, and `arch_arm64` features.
 
+mod adapter;
 pub mod arm;
 pub mod arm64;
 pub mod listing;
 pub mod x86;
 
-/// A single decoded instruction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Instruction {
-    pub address: u64,
-    pub bytes: Vec<u8>,
-    pub mnemonic: String,
-    pub operands: String,
+pub use inst_model::Instruction;
+pub use inst_model::ArchExtension;
+
+/// Convenience helpers for rendering and indexing common-model instructions.
+///
+/// Implemented as an extension trait so the core `inst-model` crate stays free
+/// of UI formatting policy.
+pub trait InstructionExt {
+    /// Virtual address as a plain integer for the existing u64-based UI.
+    fn address_u64(&self) -> u64;
+    /// Text form used by the list: `mnemonic operands`.
+    fn text(&self) -> String;
 }
 
-impl Instruction {
-    /// Text form used by the list: `mnemonic operands`.
-    pub fn text(&self) -> String {
-        if self.operands.is_empty() {
-            self.mnemonic.clone()
+impl InstructionExt for Instruction {
+    fn address_u64(&self) -> u64 {
+        self.address.as_u64().unwrap_or(0)
+    }
+
+    fn text(&self) -> String {
+        if let Some(op_str) = self.extensions.iter().find_map(|ext| match ext {
+            ArchExtension::Custom {
+                namespace,
+                tag,
+                payload,
+            } if namespace.as_ref() == "capstone" && tag.as_ref() == "syntax" => {
+                std::str::from_utf8(payload).ok()
+            }
+            _ => None,
+        }) {
+            if op_str.is_empty() {
+                self.mnemonic.to_string()
+            } else {
+                format!("{} {}", self.mnemonic, op_str)
+            }
         } else {
-            format!("{} {}", self.mnemonic, self.operands)
+            format_model(self)
         }
+    }
+}
+
+fn format_model(insn: &Instruction) -> String {
+    let mut parts = Vec::new();
+    for entry in insn.operands.iter().filter(|entry| !entry.implicit) {
+        parts.push(format_operand(&entry.operand));
+    }
+    if parts.is_empty() {
+        insn.mnemonic.to_string()
+    } else {
+        format!("{} {}", insn.mnemonic, parts.join(", "))
+    }
+}
+
+fn format_operand(operand: &inst_model::Operand) -> String {
+    use inst_model::Operand;
+    match operand {
+        Operand::Register(reg) => reg
+            .name
+            .as_ref()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| format!("{:?}_{}", reg.class, reg.index)),
+        Operand::Immediate(imm) => match &imm.bytes {
+            Some(bytes) => bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>(),
+            None if imm.value < 0 => format!("{}", imm.value),
+            None if imm.value <= 9 => format!("{}", imm.value),
+            None => format!("0x{:X}", imm.value),
+        },
+        Operand::Memory(mem) => {
+            let mut inner = String::new();
+            if let Some(base) = &mem.base {
+                inner.push_str(base.name.as_deref().unwrap_or("reg"));
+            }
+            if let Some(index) = &mem.index {
+                if !inner.is_empty() {
+                    inner.push_str(" + ");
+                }
+                inner.push_str(index.name.as_deref().unwrap_or("reg"));
+                if mem.scale > 1 {
+                    inner.push_str(&format!("*{}", mem.scale));
+                }
+            }
+            if mem.displacement != 0 {
+                if inner.is_empty() {
+                    inner.push_str(&format!("0x{:X}", mem.displacement as u64));
+                } else if mem.displacement > 0 {
+                    inner.push_str(&format!(" + 0x{:X}", mem.displacement));
+                } else {
+                    inner.push_str(&format!(" - 0x{:X}", mem.displacement.unsigned_abs()));
+                }
+            }
+            if inner.is_empty() {
+                inner.push('0');
+            }
+            let bracket = format!("[{inner}]");
+            match mem.mode {
+                inst_model::AddressingMode::PreIndexed => format!("{bracket}!"),
+                inst_model::AddressingMode::PostIndexed => format!("{bracket}, #{}", mem.displacement),
+                _ => bracket,
+            }
+        }
+        Operand::BranchTarget(target) => match target {
+            inst_model::Target::Direct(address) => match address {
+                inst_model::Address::Virtual(v) | inst_model::Address::FileOffset(v) => {
+                    format!("0x{v:X}")
+                }
+                inst_model::Address::MethodOffset(v) => format!("IL_{v:04X}"),
+            },
+            inst_model::Target::Relative(disp) => format!("{disp:+}"),
+            inst_model::Target::Indirect | inst_model::Target::Unknown => String::new(),
+        },
+        Operand::LocalVariable(local) => format!("local{}", local.index),
+        Operand::StackValue(value) => format!("stack[{}]", value.slot),
+        Operand::MetadataRef(meta) => match &meta.name {
+            Some(name) => name.to_string(),
+            None => format!("0x{:08X}", meta.token),
+        },
+        Operand::Custom(custom) => format!("<{}>", custom.tag),
     }
 }
 
@@ -123,16 +227,20 @@ pub fn disassemble(
     }
 }
 
-/// Shared helper: turn a Capstone instruction list into our rows.
-fn collect(insns: &capstone::Instructions, max_instructions: usize) -> Vec<Instruction> {
+/// Shared helper: turn a Capstone instruction list into common-model rows.
+fn collect(
+    cs: &capstone::Capstone,
+    arch: Arch,
+    base_address: u64,
+    source_len: usize,
+    insns: &capstone::Instructions,
+    max_instructions: usize,
+) -> Vec<Instruction> {
     insns
         .iter()
         .take(max_instructions)
-        .map(|insn| Instruction {
-            address: insn.address(),
-            bytes: insn.bytes().to_vec(),
-            mnemonic: insn.mnemonic().unwrap_or("???").to_string(),
-            operands: insn.op_str().unwrap_or("").to_string(),
+        .map(|insn| {
+            adapter::convert(cs, arch, base_address, source_len, insn)
         })
         .collect()
 }
@@ -209,5 +317,86 @@ mod tests {
             texts(Arch::Arm64, &[0x20, 0x84, 0xA2, 0x4E]),
             ["add v0.4s, v1.4s, v2.4s"]
         );
+    }
+
+    #[test]
+    fn adapter_preserves_control_flow_and_encoding() {
+        use inst_model::{Address, ControlFlow, Target};
+
+        let bytes = [0xEB, 0x03, 0x90, 0x90, 0x90, 0xC3];
+        let insns = disassemble(Arch::X86_64, &bytes, 0x1000, 8).unwrap();
+        assert_eq!(
+            insns[0].control_flow,
+            ControlFlow::Branch {
+                target: Target::Direct(Address::Virtual(0x1005)),
+                condition: inst_model::Condition::Always,
+            }
+        );
+        assert_eq!(insns[0].raw_bytes(&bytes), Some(&bytes[..2]));
+        assert_eq!(insns[4].control_flow, ControlFlow::Return);
+        assert!(insns[0].flags.contains(inst_model::InstructionFlags::BRANCH));
+        assert!(insns[4].flags.contains(inst_model::InstructionFlags::RETURN));
+    }
+
+    #[test]
+    fn adapter_maps_rip_relative_memory() {
+        use inst_model::{AddressingMode, Operand, RegisterClass};
+
+        let bytes = [0x48, 0x8D, 0x3D, 0x10, 0x00, 0x00, 0x00];
+        let insn = disassemble(Arch::X86_64, &bytes, 0x1000, 1)
+            .unwrap()
+            .remove(0);
+        let mem = insn
+            .operands
+            .iter()
+            .find_map(|entry| match &entry.operand {
+                Operand::Memory(mem) => Some(mem),
+                _ => None,
+            })
+            .expect("memory operand");
+        assert_eq!(mem.mode, AddressingMode::PcRelative);
+        assert_eq!(mem.displacement, 0x10);
+        assert_eq!(
+            mem.base.as_ref().map(|r| r.class),
+            Some(RegisterClass::InstructionPointer)
+        );
+    }
+
+    #[test]
+    fn adapter_adds_implicit_registers_and_simd_flag() {
+        use inst_model::{InstructionFlags, Operand, Register};
+
+        // mul ecx (unsigned multiply EDX:EAX by ECX)
+        let mul = disassemble(Arch::X86_64, &[0xF7, 0xE1], 0, 1)
+            .unwrap()
+            .remove(0);
+        let implicit_write = mul.operands.iter().any(|entry| {
+            entry.implicit
+                && entry.access.writes()
+                && matches!(&entry.operand, Operand::Register(Register { class, index: 2, .. }) if *class == inst_model::RegisterClass::GeneralPurpose)
+        });
+        assert!(implicit_write, "expected implicit edx write: {:?}", mul.operands);
+
+        let pxor = disassemble(Arch::X86_64, &[0x66, 0x0F, 0xEF, 0xC0], 0, 1)
+            .unwrap()
+            .remove(0);
+        assert!(pxor.flags.contains(InstructionFlags::SIMD));
+    }
+
+    #[test]
+    fn adapter_preserves_arm_conditions() {
+        use inst_model::{ControlFlow, Condition};
+
+        // b.eq #8 at 0x1000
+        let insn = disassemble(Arch::Arm64, &[0x40, 0x00, 0x00, 0x54], 0x1000, 1)
+            .unwrap()
+            .remove(0);
+        assert!(matches!(
+            insn.control_flow,
+            ControlFlow::Branch {
+                condition: Condition::Conditional,
+                ..
+            }
+        ));
     }
 }

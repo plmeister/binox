@@ -3,7 +3,12 @@
 
 use super::*;
 use super::editor;
+use crate::disasm::Instruction;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
+
+fn instruction_bytes<'a>(instruction: &Instruction, source: &'a [u8]) -> &'a [u8] {
+    instruction.raw_bytes(source).unwrap_or(&[])
+}
 
 fn short(value: &str, max: usize) -> String {
     let mut out: String = value.chars().take(max).collect();
@@ -166,12 +171,13 @@ impl Render for DisasmPanel {
         let weak = cx.entity().downgrade();
         let selected_row = self.selected_row;
         let (selected_address, selected_target) = match self.rows.get(self.selected_row) {
-            Some(row) => (Some(row.instruction.address), row.target),
+            Some(row) => (Some(row.instruction.address_u64()), row.target),
             None => (None, None),
         };
         let mono_for_rows = mono.clone();
         let refs = self.refs.clone();
         let row_strings = self.row_strings.clone();
+        let source_bytes = self.bytes.clone();
         let body = if let Some(err) = &self.error {
             div()
                 .p_3()
@@ -192,20 +198,18 @@ impl Render for DisasmPanel {
                 let mut out = Vec::with_capacity(range.len());
                 for ix in range {
                     let row = &rows[ix];
-                    let address = row.instruction.address;
+                    let address = row.instruction.address_u64();
                     let selected = ix == selected_row;
                     let is_branch = row.is_branch;
                     // Rows tied to the selection: the address the selected
                     // instruction branches to, and rows that branch to the
                     // selected address.
                     let references_selection = selected_address
-                        .is_some_and(|address| row.target == Some(address) && address != row.instruction.address);
+                        .is_some_and(|address| row.target == Some(address) && address != row.instruction.address_u64());
                     let referenced_by_selection =
                         selected_target.is_some_and(|target| target == address);
                     let is_reference = !selected && (references_selection || referenced_by_selection);
-                    let hex_bytes: Vec<String> = row
-                        .instruction
-                        .bytes
+                    let hex_bytes: Vec<String> = instruction_bytes(&row.instruction, &source_bytes)
                         .iter()
                         .map(|byte| format!("{byte:02X}"))
                         .collect();

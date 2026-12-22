@@ -658,6 +658,7 @@ dependencies = [
  "capstone",
  "gpui-kit",
  "image",
+ "inst-model",
  "memmap2",
  "serde",
  "serde_json",

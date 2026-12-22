@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::annotations::{Annotations, Location};
 
-use super::{Arch, Instruction, disassemble};
+use super::{Arch, Instruction, InstructionExt, disassemble};
 
 #[derive(Clone, Debug)]
 pub struct ListingRow {
@@ -45,11 +45,11 @@ pub fn build(
     let instructions = disassemble(arch, bytes, address, max_instructions)?;
     let end = address.saturating_add(bytes.len() as u64);
 
-    // First pass: collect in-range branch targets.
+    // First pass: collect in-range branch/call targets.
     let mut targets = BTreeSet::new();
     let mut branches = Vec::with_capacity(instructions.len());
     for insn in &instructions {
-        let target = if is_branch_mnemonic(&insn.mnemonic) {
+        let target = if is_branch_instruction(insn) {
             branch_target(insn)
         } else {
             None
@@ -76,12 +76,12 @@ pub fn build(
         .into_iter()
         .zip(branches)
         .map(|(instruction, target)| {
-            let addr = instruction.address;
+            let addr = instruction.address_u64();
             ListingRow {
                 label: labels.get(&addr).cloned(),
                 note: annotations.note(Location::va(addr)).map(str::to_string),
                 target_label: target.and_then(|target| labels.get(&target).cloned()),
-                is_branch: target.is_some(),
+                is_branch: is_branch_instruction(&instruction),
                 target,
                 instruction,
             }
@@ -91,123 +91,96 @@ pub fn build(
     Ok(Listing { rows, labels })
 }
 
-pub(crate) fn is_branch_mnemonic(mnemonic: &str) -> bool {
-    let m = mnemonic.to_ascii_lowercase();
-    m.starts_with('j')
-        || m.starts_with('b')
-        || m.starts_with("call")
-        || m.starts_with("loop")
-        || m.starts_with("cb")
-        || m.starts_with("tb")
+/// True when the instruction is a direct/indirect branch or call.
+pub(crate) fn is_branch_instruction(instruction: &Instruction) -> bool {
+    matches!(
+        &instruction.control_flow,
+        inst_model::ControlFlow::Branch { .. }
+            | inst_model::ControlFlow::IndirectBranch { .. }
+            | inst_model::ControlFlow::Call { .. }
+    )
 }
 
-/// Candidate addresses referenced by an instruction's operands.
+/// Candidate addresses referenced by an instruction's model operands.
 ///
-/// This is a heuristic over the rendered operand text: hex immediates
-/// (`0x...`, `#0x...`) are taken as absolute addresses, and x86 RIP-relative
-/// operands (`[rip + 0x2f]` / `[rip - 0x10]`) are resolved against the end of
-/// the instruction. Displacements behind other base registers are ignored, as
-/// are decimal immediates (only `#`-prefixed forms are considered).
+/// PC-relative memory operands are resolved against the end of the
+/// instruction, absolute memory displacements and immediates are taken as
+/// addresses, and direct branch/call targets come from the control-flow fact.
 pub fn referenced_addresses(instruction: &Instruction) -> Vec<u64> {
-    let lower = instruction.operands.to_ascii_lowercase();
-    let mut out: Vec<u64> = Vec::new();
-    let mut skip: Vec<(usize, usize)> = Vec::new();
+    use inst_model::{Address, AddressingMode, Operand, RegisterClass, Target};
 
-    // RIP-relative memory operands: resolve `rip +/- disp` to an address.
-    let mut search = 0;
-    while let Some(found) = lower[search..].find("rip") {
-        let start = search + found;
-        search = start + 3;
-        let prev_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-        let next_ok = search >= lower.len() || !lower.as_bytes()[search].is_ascii_alphanumeric();
-        if !prev_ok || !next_ok {
-            continue;
-        }
-        let segment_end = lower[search..]
-            .find(|c| c == ']' || c == ',')
-            .map(|ix| search + ix)
-            .unwrap_or(lower.len());
-        skip.push((start, segment_end));
-        let rest = lower[search..segment_end].trim_start();
-        let (sign, rest) = if let Some(rest) = rest.strip_prefix('+') {
-            (1i64, rest)
-        } else if let Some(rest) = rest.strip_prefix('-') {
-            (-1i64, rest)
-        } else {
-            continue;
-        };
-        if let Some(displacement) = hex_prefix(rest.trim_start()) {
-            let next = instruction.address.saturating_add(instruction.bytes.len() as u64);
-            out.push(if sign > 0 {
-                next.wrapping_add(displacement)
-            } else {
-                next.wrapping_sub(displacement)
-            });
-        }
+    let mut out: Vec<u64> = Vec::new();
+    let addr = instruction.address_u64();
+    let next = addr.saturating_add(instruction.size as u64);
+
+    if let Some(target) = instruction.control_flow.target()
+        && let Target::Direct(address) = target
+        && let Some(value) = address.as_u64()
+    {
+        out.push(value);
     }
 
-    // Absolute hex immediates, e.g. `mov edi, 0x402000` or `[0x402000]`.
-    let bytes = lower.as_bytes();
-    let mut ix = 0;
-    while ix + 1 < bytes.len() {
-        if bytes[ix] == b'0' && bytes[ix + 1] == b'x' {
-            let end = hex_digits_end(&lower, ix + 2);
-            if end > ix + 2 {
-                if let Ok(value) = u64::from_str_radix(&lower[ix + 2..end], 16)
-                    && !in_ranges(ix, &skip)
+    for entry in &instruction.operands {
+        match &entry.operand {
+            Operand::Immediate(imm) => {
+                if imm.bytes.is_none()
+                    && let Ok(value) = u64::try_from(imm.value)
                 {
                     out.push(value);
                 }
             }
-            ix = end.max(ix + 2);
-            continue;
+            Operand::Memory(mem) => match mem.mode {
+                AddressingMode::PcRelative => {
+                    let pc_relative = mem
+                        .base
+                        .as_ref()
+                        .is_some_and(|r| r.class == RegisterClass::InstructionPointer);
+                    if pc_relative {
+                        out.push(next.wrapping_add(mem.displacement as u64));
+                    }
+                }
+                AddressingMode::Absolute if mem.base.is_none() && mem.index.is_none() => {
+                    if mem.displacement >= 0 {
+                        out.push(mem.displacement as u64);
+                    }
+                }
+                _ => {}
+            },
+            Operand::BranchTarget(Target::Direct(address)) => {
+                if let Address::Virtual(v) | Address::FileOffset(v) = address {
+                    out.push(*v);
+                } else if let Address::MethodOffset(v) = address {
+                    out.push(*v as u64);
+                }
+            }
+            _ => {}
         }
-        ix += 1;
     }
 
+    // Keep references from sequential instructions and the branch target
+    // itself deduplicated, preserving first-seen order.
     let mut seen = BTreeSet::new();
     out.retain(|value| seen.insert(*value));
     out
 }
 
-/// End index (exclusive) of the hex digits starting at `start`.
-fn hex_digits_end(text: &str, start: usize) -> usize {
-    let bytes = text.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-        end += 1;
-    }
-    end
-}
-
-fn hex_prefix(text: &str) -> Option<u64> {
-    let text = text.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
-    let hex = text.strip_prefix("0x")?;
-    let end = hex_digits_end(hex, 0);
-    if end == 0 {
+/// Direct target address of a branch/call instruction, derived from the model.
+pub(crate) fn branch_target(instruction: &Instruction) -> Option<u64> {
+    use inst_model::{Address, Operand, Target};
+    if let Some(target) = instruction.control_flow.target() {
+        if let Target::Direct(address) = target {
+            return match address {
+                Address::Virtual(v) | Address::FileOffset(v) => Some(v),
+                Address::MethodOffset(v) => Some(v as u64),
+            };
+        }
         return None;
     }
-    u64::from_str_radix(&hex[..end], 16).ok()
-}
-
-fn in_ranges(index: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|&(start, end)| index >= start && index < end)
-}
-
-/// Extract the first hex immediate (`0x...` or `#0x...`) from the operands.
-pub(crate) fn branch_target(instruction: &Instruction) -> Option<u64> {
-    for token in instruction.operands.split(|c: char| c.is_whitespace() || c == ',') {
-        let token = token.trim_start_matches('#').trim();
-        let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) else {
-            continue;
-        };
-        if let Ok(value) = u64::from_str_radix(hex.trim_end_matches(')'), 16) {
-            return Some(value);
-        }
-    }
-    None
+    instruction.operands.iter().find_map(|entry| match &entry.operand {
+        Operand::BranchTarget(Target::Direct(Address::Virtual(v))) => Some(*v),
+        Operand::BranchTarget(Target::Direct(Address::FileOffset(v))) => Some(*v),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

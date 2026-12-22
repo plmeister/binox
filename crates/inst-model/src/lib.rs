@@ -127,7 +127,7 @@ pub enum RegisterClass {
 /// `index` identifies the register within its class for this architecture.
 /// `alias_of` optionally names the full-width register index this register is
 /// a view of (e.g. AL/AH are aliases of EAX/RAX, W1 is a view of X1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Register {
     pub arch: InstructionSet,
     pub class: RegisterClass,
@@ -141,6 +141,9 @@ pub struct Register {
     pub alias_of: Option<u16>,
     /// Optional architecture-specific register extension id (e.g. mask).
     pub extension: Option<u16>,
+    /// Decoder-supplied display name (e.g. `rax`, `v0`). Keeps UI formatting
+    /// independent of architecture tables.
+    pub name: Option<Arc<str>>,
 }
 
 impl Register {
@@ -158,10 +161,16 @@ impl Register {
             width,
             alias_of: None,
             extension: None,
+            name: None,
         }
     }
 
-    pub const fn partial(mut self, bit_offset: u16, width: u16, canonical: u16) -> Self {
+    pub fn named(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn partial(mut self, bit_offset: u16, width: u16, canonical: u16) -> Self {
         self.bit_offset = bit_offset;
         self.width = width;
         self.alias_of = Some(canonical);
@@ -267,11 +276,11 @@ impl Memory {
         }
     }
 
-    pub const fn base(mut self, register: Register) -> Self {
+    pub fn base(mut self, register: Register) -> Self {
         self.base = Some(register);
         self
     }
-    pub const fn index(mut self, register: Register, scale: u8) -> Self {
+    pub fn index(mut self, register: Register, scale: u8) -> Self {
         self.index = Some(register);
         self.scale = scale;
         self
@@ -280,7 +289,7 @@ impl Memory {
         self.displacement = displacement;
         self
     }
-    pub const fn segment(mut self, segment: Register) -> Self {
+    pub fn segment(mut self, segment: Register) -> Self {
         self.segment = Some(segment);
         self
     }
@@ -844,9 +853,9 @@ pub mod analysis {
             return;
         };
         match (access.reads(), access.writes()) {
-            (true, true) => effects.read_writes.push(*reg),
-            (true, false) => effects.reads.push(*reg),
-            (false, true) => effects.writes.push(*reg),
+            (true, true) => effects.read_writes.push(reg.clone()),
+            (true, false) => effects.reads.push(reg.clone()),
+            (false, true) => effects.writes.push(reg.clone()),
             _ => {}
         }
     }
@@ -874,7 +883,7 @@ pub mod analysis {
         let Operand::Memory(mem) = operand else {
             return;
         };
-        for reg in [mem.base, mem.index].into_iter().flatten() {
+        for reg in [mem.base.clone(), mem.index.clone()].into_iter().flatten() {
             if !effects.reads.contains(&reg)
                 && !effects.read_writes.contains(&reg)
                 && !effects.writes.contains(&reg)
@@ -1019,8 +1028,8 @@ mod tests {
         let zmm0 = reg(InstructionSet::X86_64, RegisterClass::Simd, 0, 512);
         let zmm1 = reg(InstructionSet::X86_64, RegisterClass::Simd, 1, 512);
         let mut mem = Memory::new(AddressingMode::ScaledIndex)
-            .base(rax)
-            .index(rbx, 4)
+            .base(rax.clone())
+            .index(rbx.clone(), 4)
             .displacement(-0x20);
         mem.extension = Some(1);
 
@@ -1090,15 +1099,15 @@ mod tests {
         )
         .with_flags(InstructionFlags::SET_FLAGS)
         .with_operand(OperandEntry::explicit(
-            Operand::Register(rbx),
+            Operand::Register(rbx.clone()),
             OperandAccess::READ,
         ))
         .with_operand(OperandEntry::implicit(
-            Operand::Register(rax),
+            Operand::Register(rax.clone()),
             OperandAccess::READ_WRITE,
         ))
         .with_operand(OperandEntry::implicit(
-            Operand::Register(rdx),
+            Operand::Register(rdx.clone()),
             OperandAccess::WRITE,
         ));
         let effects = register_effects(&insn);
@@ -1119,7 +1128,7 @@ mod tests {
             target: Target::Indirect,
         })
         .with_operand(OperandEntry::explicit(
-            Operand::Register(rax),
+            Operand::Register(rax.clone()),
             OperandAccess::READ,
         ));
         let flow = flow_effects(&call).unwrap();
@@ -1134,7 +1143,7 @@ mod tests {
         let x1 = reg(InstructionSet::AArch64, RegisterClass::GeneralPurpose, 1, 64);
         let q0 = reg(InstructionSet::AArch64, RegisterClass::Simd, 0, 128);
         let mut mem = Memory::new(AddressingMode::PreIndexed)
-            .base(x1)
+            .base(x1.clone())
             .displacement(16);
         mem.extension = Some(7);
         let insn = Instruction::new(
@@ -1154,7 +1163,7 @@ mod tests {
             OperandAccess::READ,
         ))
         .with_operand(OperandEntry::implicit(
-            Operand::Register(x1),
+            Operand::Register(x1.clone()),
             OperandAccess::WRITE,
         ))
         .with_extension(ArchExtension::Arm(ArmExtension {
@@ -1176,8 +1185,8 @@ mod tests {
         assert_eq!(arm.simd.as_ref().unwrap().lanes, Some(16));
         let effects = memory_effects(&insn);
         assert_eq!(effects.reads.len(), 1);
-        assert_eq!(effects.reads[0].mode, AddressingMode::PreIndexed);
-        assert!(effects.reads[0].base.unwrap().class == RegisterClass::GeneralPurpose);
+        assert_eq!(effects.reads[0].mode.clone(), AddressingMode::PreIndexed);
+        assert!(effects.reads[0].base.clone().unwrap().class == RegisterClass::GeneralPurpose);
     }
 
     #[test]
@@ -1432,7 +1441,7 @@ mod tests {
         let rsp = reg(InstructionSet::X86_64, RegisterClass::StackPointer, 4, 64);
         let rbp = reg(InstructionSet::X86_64, RegisterClass::GeneralPurpose, 5, 64);
         let mem = Memory::new(AddressingMode::StackRelative)
-            .base(rsp)
+            .base(rsp.clone())
             .displacement(-8);
         let push = Instruction::new(
             Address::Virtual(0x1000),
@@ -1443,7 +1452,7 @@ mod tests {
         )
         .with_flags(InstructionFlags::STACK_OPERATION.union(InstructionFlags::MEMORY_ACCESS))
         .with_operand(OperandEntry::implicit(
-            Operand::Register(rsp),
+            Operand::Register(rsp.clone()),
             OperandAccess::READ_WRITE,
         ))
         .with_operand(OperandEntry::implicit(
@@ -1451,7 +1460,7 @@ mod tests {
             OperandAccess::WRITE,
         ))
         .with_operand(OperandEntry::explicit(
-            Operand::Register(rbp),
+            Operand::Register(rbp.clone()),
             OperandAccess::READ,
         ));
         let effects = register_effects(&push);

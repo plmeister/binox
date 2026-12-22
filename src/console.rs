@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
-use crate::disasm;
+use crate::disasm::{self, InstructionExt};
 
 struct Console {
     buffer: Option<DocumentBuffer>,
@@ -133,7 +133,7 @@ impl Console {
         match disasm::disassemble(arch, &buffer.slice(offset, count), offset, count) {
             Ok(insns) => {
                 for insn in insns {
-                    println!("{}: {}", format!("{:08X}", insn.address), insn.text());
+                    println!("{}: {}", format!("{:08X}", insn.address_u64()), insn.text());
                 }
             }
             Err(err) => println!("Disassembly failed: {err}"),
