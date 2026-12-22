@@ -1,12 +1,10 @@
 //! AArch64 (ARM64) instruction set.
 //!
-//! Little-endian decodes include general-purpose, floating-point, Advanced
-//! SIMD (NEON), and SVE encodings supported by Capstone.
+//! Thin application wrapper around the standalone `inst-decoders` AArch64
+//! backend (exarmo-aarch64), including general-purpose, floating-point,
+//! Advanced SIMD (NEON) and SVE.
 
-use capstone::prelude::*;
-use capstone::{Endian, arch};
-
-use super::{Arch, Instruction, collect};
+use super::Instruction;
 
 /// SIMD / vector extensions decoded for AArch64.
 #[allow(dead_code)]
@@ -17,15 +15,5 @@ pub fn disassemble(
     address: u64,
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
-    let cs = Capstone::new()
-        .arm64()
-        .mode(arch::arm64::ArchMode::Arm)
-        .endian(Endian::Little)
-        .detail(true)
-        .build()
-        .map_err(|err| format!("ARM64 engine init failed: {err:?}"))?;
-    let insns = cs
-        .disasm_all(bytes, address)
-        .map_err(|err| format!("ARM64 disassembly failed: {err:?}"))?;
-    Ok(collect(&cs, Arch::Arm64, address, bytes.len(), &insns, max_instructions))
+    inst_decoders::arm64::disassemble(bytes, inst_model::Address::Virtual(address), max_instructions)
 }

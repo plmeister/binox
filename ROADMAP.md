@@ -29,6 +29,9 @@
 - [x] Listing/xrefs address resolution delegated to `inst-analysis::references`; decoder emits architecture-independent stack direction flags.
 
 ## Phase 4: Native & Bytecode Decoders Integration (One-by-One)
-- Integrate native decoders: `iced_x86`, `exarmo_aarch64` / `stride`, `disc-v` (RISC-V).
-- Integrate managed bytecode decoders: `clidec` / `dotscope` (CLR), `jcdc_classfile` (JVM).
-- Verify detail preservation and phase out legacy capstone backend.
+- [x] Integrate native decoders: `iced_x86` (x86/x86-64, incl. MMX/SSE/AVX/AVX-512), `exarmo_aarch64` / `exarmo_aarch32` (AArch64, ARM/Thumb, incl. NEON).
+- [x] Integrate RISC-V decoder: `disc-v` (RV32/RV64; display syntax preserved).
+- [x] Integrate managed bytecode decoders: `dotscope` (CLR/CIL, method-offset addresses), `jcdc_classfile` (JVM).
+- [x] Phase out legacy capstone backend: `capstone` dependency and `src/disasm/adapter.rs` removed; binox disasm UI/CLI dispatch to the standalone `inst-decoders` crate.
+- [x] Decoder detail preservation: exact rendered instruction text stored in a `decoder`/`syntax` custom extension; native x86 prefix/VEX/mask extension data, ARM condition/set-flags/shift extension data, RISC-V/Clr/Jvm opcode extensions.
+- [x] Tests: scalar/SIMD for x86, ARM, AArch64; Thumb-2; RISC-V (`li`/`ret`); CLR (`nop`/`ret`); JVM (`nop`/`return`); max-instruction truncation; arch aliases for riscv/clr/jvm.

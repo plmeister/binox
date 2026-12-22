@@ -1,12 +1,9 @@
 //! ARM (A32) and Thumb / Thumb-2 (T32) instruction set.
 //!
-//! Little-endian decodes include the floating-point (VFP) and Advanced SIMD
-//! (NEON) instruction families emitted by Capstone.
+//! Thin application wrapper around the standalone `inst-decoders` ARM backend
+//! (exarmo-aarch32), including VFP and Advanced SIMD (NEON).
 
-use capstone::prelude::*;
-use capstone::{Endian, arch};
-
-use super::{Arch, Instruction, collect};
+use super::{Arch, Instruction};
 
 /// SIMD / vector extensions decoded for ARM and Thumb.
 #[allow(dead_code)]
@@ -19,19 +16,9 @@ pub fn disassemble(
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
     let mode = match arch_kind {
-        Arch::Arm => arch::arm::ArchMode::Arm,
-        Arch::Thumb => arch::arm::ArchMode::Thumb,
+        Arch::Arm => inst_decoders::arm::ArmMode::A32,
+        Arch::Thumb => inst_decoders::arm::ArmMode::T32,
         _ => return Err(format!("{arch_kind:?} is not an ARM mode")),
     };
-    let cs = Capstone::new()
-        .arm()
-        .mode(mode)
-        .endian(Endian::Little)
-        .detail(true)
-        .build()
-        .map_err(|err| format!("ARM engine init failed: {err:?}"))?;
-    let insns = cs
-        .disasm_all(bytes, address)
-        .map_err(|err| format!("ARM disassembly failed: {err:?}"))?;
-    Ok(collect(&cs, arch_kind, address, bytes.len(), &insns, max_instructions))
+    inst_decoders::arm::disassemble(mode, bytes, inst_model::Address::Virtual(address), max_instructions)
 }

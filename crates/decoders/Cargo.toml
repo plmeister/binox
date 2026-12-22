@@ -1,0 +1,15 @@
+[package]
+name = "inst-decoders"
+version = "0.1.0"
+edition = "2024"
+description = "Native and managed bytecode decoders producing inst-model instructions"
+license = "MIT"
+
+[dependencies]
+inst-model = { path = "../inst-model" }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+exarmo-aarch64 = "0.4"
+exarmo-aarch32 = "0.4"
+disc-v = "0.1.3"
+jcdc-classfile = "0.1.1"
+dotscope = { version = "0.11", default-features = false }

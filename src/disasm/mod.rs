@@ -7,18 +7,22 @@
 //! - [`x86`] — x86-16/32/64 (Intel syntax), MMX/SSE/AVX/AVX-512
 //! - [`arm`] — ARM and Thumb, VFP and NEON
 //! - [`arm64`] — AArch64, Advanced SIMD (NEON) and SVE
+//! - [`riscv`] — RISC-V RV32/RV64
+//! - [`clr`] — CLR / CIL bytecode
+//! - [`jvm`] — JVM bytecode
 //!
-//! The backend is the Capstone engine (`capstone` crate), compiled only
-//! with the `arch_x86`, `arch_arm`, and `arch_arm64` features.
+//! Decoding lives in the standalone `inst-decoders` crate; this module is the
+//! application-facing dispatch and formatting layer.
 
-mod adapter;
 pub mod arm;
 pub mod arm64;
+pub mod clr;
+pub mod jvm;
 pub mod listing;
+pub mod riscv;
 pub mod x86;
 
 pub use inst_model::Instruction;
-pub use inst_model::ArchExtension;
 
 /// Convenience helpers for rendering and indexing common-model instructions.
 ///
@@ -33,25 +37,15 @@ pub trait InstructionExt {
 
 impl InstructionExt for Instruction {
     fn address_u64(&self) -> u64 {
-        self.address.as_u64().unwrap_or(0)
+        match self.address {
+            inst_model::Address::FileOffset(v) | inst_model::Address::Virtual(v) => v,
+            inst_model::Address::MethodOffset(v) => v as u64,
+        }
     }
 
     fn text(&self) -> String {
-        if let Some(op_str) = self.extensions.iter().find_map(|ext| match ext {
-            ArchExtension::Custom {
-                namespace,
-                tag,
-                payload,
-            } if namespace.as_ref() == "capstone" && tag.as_ref() == "syntax" => {
-                std::str::from_utf8(payload).ok()
-            }
-            _ => None,
-        }) {
-            if op_str.is_empty() {
-                self.mnemonic.to_string()
-            } else {
-                format!("{} {}", self.mnemonic, op_str)
-            }
+        if let Some(text) = inst_decoders::syntax(self) {
+            text.to_string()
         } else {
             format_model(self)
         }
@@ -150,16 +144,24 @@ pub enum Arch {
     Arm,
     Thumb,
     Arm64,
+    RiscV32,
+    RiscV64,
+    Clr,
+    Jvm,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 6] = [
+    pub const ALL: [Arch; 10] = [
         Arch::X86_16,
         Arch::X86_32,
         Arch::X86_64,
         Arch::Arm,
         Arch::Thumb,
         Arch::Arm64,
+        Arch::RiscV32,
+        Arch::RiscV64,
+        Arch::Clr,
+        Arch::Jvm,
     ];
 
     /// Short toolbar label.
@@ -171,6 +173,10 @@ impl Arch {
             Arch::Arm => "ARM",
             Arch::Thumb => "Thumb",
             Arch::Arm64 => "ARM64",
+            Arch::RiscV32 => "RV32",
+            Arch::RiscV64 => "RV64",
+            Arch::Clr => "CLR",
+            Arch::Jvm => "JVM",
         }
     }
 
@@ -184,6 +190,10 @@ impl Arch {
             Arch::Arm => "ARM (A32), little-endian, including NEON",
             Arch::Thumb => "Thumb / Thumb-2 (T32), little-endian, including NEON",
             Arch::Arm64 => "AArch64 (ARMv8+), little-endian, including NEON",
+            Arch::RiscV32 => "RISC-V 32-bit (RV32), little-endian",
+            Arch::RiscV64 => "RISC-V 64-bit (RV64), little-endian",
+            Arch::Clr => "CLR / CIL bytecode, method offsets",
+            Arch::Jvm => "JVM class-file bytecode, method offsets",
         }
     }
 
@@ -194,6 +204,9 @@ impl Arch {
             Arch::X86_16 | Arch::X86_32 | Arch::X86_64 => x86::SIMD_EXTENSIONS,
             Arch::Arm | Arch::Thumb => arm::SIMD_EXTENSIONS,
             Arch::Arm64 => arm64::SIMD_EXTENSIONS,
+            Arch::RiscV32 | Arch::RiscV64 => riscv::SIMD_EXTENSIONS,
+            Arch::Clr => clr::SIMD_EXTENSIONS,
+            Arch::Jvm => jvm::SIMD_EXTENSIONS,
         }
     }
 
@@ -206,12 +219,19 @@ impl Arch {
             "arm" | "arm32" | "a32" => Some(Arch::Arm),
             "thumb" | "thumb2" | "t32" => Some(Arch::Thumb),
             "arm64" | "aarch64" | "a64" => Some(Arch::Arm64),
+            "riscv" | "riscv32" | "rv32" | "riscv-32" => Some(Arch::RiscV32),
+            "riscv64" | "rv64" | "riscv-64" => Some(Arch::RiscV64),
+            "clr" | "cil" | "il" | "msil" | "dotnet" => Some(Arch::Clr),
+            "jvm" | "java" | "class" | "bytecode" => Some(Arch::Jvm),
             _ => None,
         }
     }
 }
 
-/// Decode `bytes` starting at virtual `address`, up to `max_instructions`.
+/// Decode `bytes` starting at `address`, up to `max_instructions`.
+///
+/// Native architectures receive `Address::Virtual`; managed bytecode
+/// architectures receive `Address::MethodOffset`.
 pub fn disassemble(
     arch: Arch,
     bytes: &[u8],
@@ -219,30 +239,13 @@ pub fn disassemble(
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
     match arch {
-        Arch::X86_16 | Arch::X86_32 | Arch::X86_64 => {
-            x86::disassemble(arch, bytes, address, max_instructions)
-        }
+        Arch::X86_16 | Arch::X86_32 | Arch::X86_64 => x86::disassemble(arch, bytes, address, max_instructions),
         Arch::Arm | Arch::Thumb => arm::disassemble(arch, bytes, address, max_instructions),
         Arch::Arm64 => arm64::disassemble(bytes, address, max_instructions),
+        Arch::RiscV32 | Arch::RiscV64 => riscv::disassemble(arch, bytes, address, max_instructions),
+        Arch::Clr => clr::disassemble(bytes, address as u32, max_instructions),
+        Arch::Jvm => jvm::disassemble(bytes, address as u32, max_instructions),
     }
-}
-
-/// Shared helper: turn a Capstone instruction list into common-model rows.
-fn collect(
-    cs: &capstone::Capstone,
-    arch: Arch,
-    base_address: u64,
-    source_len: usize,
-    insns: &capstone::Instructions,
-    max_instructions: usize,
-) -> Vec<Instruction> {
-    insns
-        .iter()
-        .take(max_instructions)
-        .map(|insn| {
-            adapter::convert(cs, arch, base_address, source_len, insn)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -263,7 +266,10 @@ mod tests {
         assert_eq!(Arch::parse("intel"), Some(Arch::X86_64));
         assert_eq!(Arch::parse("thumb2"), Some(Arch::Thumb));
         assert_eq!(Arch::parse("aarch64"), Some(Arch::Arm64));
-        assert_eq!(Arch::parse("riscv"), None);
+        assert_eq!(Arch::parse("riscv"), Some(Arch::RiscV32));
+        assert_eq!(Arch::parse("rv64"), Some(Arch::RiscV64));
+        assert_eq!(Arch::parse("clr"), Some(Arch::Clr));
+        assert_eq!(Arch::parse("jvm"), Some(Arch::Jvm));
     }
 
     #[test]

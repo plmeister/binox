@@ -124,6 +124,7 @@ pub(crate) fn branch_target(instruction: &Instruction) -> Option<u64> {
     instruction.operands.iter().find_map(|entry| match &entry.operand {
         Operand::BranchTarget(Target::Direct(Address::Virtual(v))) => Some(*v),
         Operand::BranchTarget(Target::Direct(Address::FileOffset(v))) => Some(*v),
+        Operand::BranchTarget(Target::Direct(Address::MethodOffset(v))) => Some(*v as u64),
         _ => None,
     })
 }

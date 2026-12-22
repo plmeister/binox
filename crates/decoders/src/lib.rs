@@ -1,0 +1,135 @@
+//! Native and managed bytecode decoders for `inst-model`.
+//!
+//! Each architecture module maps an upstream decoder into the architecture-
+//! independent common model. Rendered instruction text is preserved in a
+//! `decoder`/`syntax` custom extension so formatting never loses decoder
+//! qualifiers.
+
+use std::sync::Arc;
+
+use inst_model::{ArchExtension, Instruction};
+
+pub mod arm;
+pub mod arm64;
+pub mod clr;
+pub mod jvm;
+pub mod riscv;
+pub mod x86;
+
+/// Architecture / mode selector for the standalone decoder crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DecoderArch {
+    X86_16,
+    X86_32,
+    X86_64,
+    Arm,
+    Thumb,
+    Arm64,
+    RiscV32,
+    RiscV64,
+    Clr,
+    Jvm,
+}
+
+/// Decode up to `max_instructions` instructions from `bytes`.
+///
+/// Native instructions carry `Address::Virtual`; managed bytecode (CLR/JVM)
+/// carries `Address::MethodOffset` when given a method address.
+pub fn disassemble(
+    arch: DecoderArch,
+    bytes: &[u8],
+    address: inst_model::Address,
+    max_instructions: usize,
+) -> Result<Vec<Instruction>, String> {
+    if max_instructions == 0 {
+        return Ok(Vec::new());
+    }
+    match arch {
+        DecoderArch::X86_16 => x86::disassemble(x86::X86Mode::Bits16, bytes, address, max_instructions),
+        DecoderArch::X86_32 => x86::disassemble(x86::X86Mode::Bits32, bytes, address, max_instructions),
+        DecoderArch::X86_64 => x86::disassemble(x86::X86Mode::Bits64, bytes, address, max_instructions),
+        DecoderArch::Arm => arm::disassemble(arm::ArmMode::A32, bytes, address, max_instructions),
+        DecoderArch::Thumb => arm::disassemble(arm::ArmMode::T32, bytes, address, max_instructions),
+        DecoderArch::Arm64 => arm64::disassemble(bytes, address, max_instructions),
+        DecoderArch::RiscV32 => riscv::disassemble(false, bytes, address, max_instructions),
+        DecoderArch::RiscV64 => riscv::disassemble(true, bytes, address, max_instructions),
+        DecoderArch::Clr => clr::disassemble(bytes, address, max_instructions),
+        DecoderArch::Jvm => jvm::disassemble(bytes, address, max_instructions),
+    }
+}
+
+/// Store exact rendered syntax (`"mnemonic operands"`) on an instruction.
+pub(crate) fn set_syntax(insn: &mut Instruction, text: String) {
+    insn.extensions.push(ArchExtension::Custom {
+        namespace: Arc::from("decoder"),
+        tag: Arc::from("syntax"),
+        payload: Arc::from(text.as_bytes()),
+    });
+}
+
+/// Read the decoder syntax extension, if present.
+pub fn syntax(insn: &Instruction) -> Option<&str> {
+    insn.extensions.iter().find_map(|ext| match ext {
+        ArchExtension::Custom {
+            namespace,
+            tag,
+            payload,
+        } if namespace.as_ref() == "decoder" && tag.as_ref() == "syntax" => {
+            std::str::from_utf8(payload).ok()
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn native_address(address: inst_model::Address) -> u64 {
+    match address {
+        inst_model::Address::Virtual(v) | inst_model::Address::FileOffset(v) => v,
+        inst_model::Address::MethodOffset(v) => v as u64,
+    }
+}
+
+/// Convert tabs/extra spacing from upstream renderers into single spaces.
+pub(crate) fn normalize_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (ix, part) in text.split_whitespace().enumerate() {
+        if ix > 0 {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Normalize ARM upstream rendering: tabs to spaces, and small hex immediates
+/// like `#0x1` to their decimal spelling used by the shared listing.
+pub(crate) fn normalize_arm_text(text: &str) -> String {
+    let text = normalize_text(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find("#0x") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 3..];
+        let hex_len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        let hex = &tail[..hex_len];
+        let converted = u64::from_str_radix(hex, 16)
+            .ok()
+            .filter(|v| *v < 10)
+            .map(|v| v.to_string());
+        match converted {
+            Some(decimal) => {
+                out.push('#');
+                out.push_str(&decimal);
+                rest = &tail[hex_len..];
+            }
+            None => {
+                out.push_str("#0x");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}

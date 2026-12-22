@@ -6,7 +6,7 @@
 //! - `inspect [offset] [count]` — print the data-format table for bytes at
 //!   the cursor (default: offset 0, count 8)
 //! - `hex [offset] [count]` — print a hex dump from offset
-//! - `disasm <arch> [offset] [count]` — disassemble with Capstone
+//! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
 //! - `quit` / `help`
 
 use std::io::{self, BufRead, Write};
@@ -145,7 +145,7 @@ impl Console {
         println!("  open <path>      open a file");
         println!("  inspect [off] [n]  print the data-format table for bytes at off (default 0, 8)");
         println!("  hex [off] [n]   print a hex dump from off (default 0, 16)");
-        println!("  disasm <arch> [off] [n]  disassemble with Capstone (archs: x86-16, x86-32, x86-64, arm, thumb, arm64)");
+        println!("  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)");
         println!("  quit");
     }
 }
