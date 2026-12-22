@@ -16,7 +16,7 @@
 
 ## Phase 2: Capstone Adapter & UI Migration — implemented
 - [x] Add `inst-model` path dependency to `binox` crate.
-- [x] Implement adapter mapping Capstone output to `inst-model` (`src/disasm/adapter.rs` is the sole Capstone-detail boundary).
+- [x] Implement adapter mapping Capstone output to `inst-model` (removed in Phase 4).
 - [x] Migrate `binox` UI, listing, xrefs, and analysis layers to consume `inst-model` exclusively without depending directly on Capstone.
   - Instructions keep original bytes by `ByteRef` against the section buffer, preserve Capstone syntax in a custom extension for lossless display, and expose branch targets/operands/control flow for labels and xrefs.
 
