@@ -35,3 +35,51 @@
 - [x] Phase out legacy capstone backend: `capstone` dependency and `src/disasm/adapter.rs` removed; binox disasm UI/CLI dispatch to the standalone `inst-decoders` crate.
 - [x] Decoder detail preservation: exact rendered instruction text stored in a `decoder`/`syntax` custom extension; native x86 prefix/VEX/mask extension data, ARM condition/set-flags/shift extension data, RISC-V/Clr/Jvm opcode extensions.
 - [x] Tests: scalar/SIMD for x86, ARM, AArch64; Thumb-2; RISC-V (`li`/`ret`); CLR (`nop`/`ret`); JVM (`nop`/`return`); max-instruction truncation; arch aliases for riscv/clr/jvm.
+
+## Phase 5: Static Analysis Features (One-by-One)
+These features build on the common instruction model and the analysis layer; each
+produces reusable, indexed results that feed the UI, listing, xrefs and tests,
+independent of any particular architecture or view.
+
+### Feature 1: Instruction classification
+- [ ] Add `inst-analysis::classification`: derive an instruction's categories from model facts only (control flow, `InstructionFlags`, operand kinds/access), never from mnemonic text. Categories: operation (memory/register/stack/flow), SIMD, floating point, privileged/atomic/system, illegal.
+- [ ] Expose a lookup for instruction density by category (count over a decoded range).
+
+### Feature 2: Cross-reference index
+- [ ] Extend `ReferenceKind` with `String`, `Constant` and `Metadata` alongside `BranchTarget`, `CallTarget`, `MemoryAddress`, `Immediate`.
+- [ ] Map operands: `Operand::MetadataRef` -> metadata kind (type/method/field/string/call site/constant/local signature), `Operand::Immediate` (value) -> constant, string-like metadata -> string.
+- [ ] Index string/constant/metadata references in the xref index.
+
+### Feature 3: Basic block detection
+- [ ] Extend `cfg` with function-aware grouping: blocks grouped by call/return/throw boundaries; function-level block lists and edges.
+
+### Feature 4: Control-flow graphs
+- [ ] Build CFGs at function granularity (successors/predecessors per block) from `cfg` edges plus call/return/throw boundaries.
+
+### Feature 5: Function identification
+- [ ] Detect function boundaries from control flow (Call/Return/MethodJump/Throw), symbol addresses and method metadata (`MetadataRef`, method-offset addresses).
+- [ ] Name/order functions by their symbol or by first instruction address.
+
+### Feature 6: Call graph
+- [ ] Map function -> called functions (direct call/branch targets, including metadata method references) and external API calls (targets outside the analyzed set).
+- [ ] Index call edges by caller and callee.
+
+### Feature 7: Register and stack tracking
+- [ ] Reuse `effects` (register producers/consumers, memory access effects) and `stack` (SP deltas, depth state); expose sequence-level summaries that feed dataflow and constant analysis.
+
+### Feature 8: Constant propagation
+- [ ] Resolve simple expressions from model facts: immediates, absolute/PC-relative memory address resolution (reuse `references`), branch target addresses.
+- [ ] Expose resolved constant values (address or immediate) per instruction/operand with source (immediate, branch target, memory base+displacement).
+
+### Feature 9: Semantic comparison
+- [ ] Add `inst-analysis::compare`: compare instruction sequences and control flow for two function/binary sets (same or different architectures), reporting added/removed/reordered instructions and flow mismatches.
+
+### Feature 10: Visual analysis
+- [ ] Code/data classification for hex views: bytes that decode as instructions vs data (instruction density / iset classification).
+- [ ] Instruction-density heatmaps from classification counts.
+- [ ] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
+
+### Plan notes (common model only)
+- Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
+- New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
+- Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM; managed bytecode addresses (`MethodOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
