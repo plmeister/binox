@@ -136,6 +136,7 @@ pub fn parse_file(
         symbols,
         clr: None,
         java: Some(info),
+        pdb: None,
     }))
 }
 

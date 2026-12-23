@@ -92,6 +92,7 @@ pub fn parse_file(
         symbols,
         clr: None,
         java: None,
+        pdb: None,
     }))
 }
 

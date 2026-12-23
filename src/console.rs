@@ -8,12 +8,15 @@
 //! - `hex [offset] [count]` — print a hex dump from offset
 //! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
 //! - `analyze <arch> [max]` — decode executable sections and run inst-analysis
-//!   (classification, functions, call graph, constants, CFG, xrefs)
+//!   (classification, functions, call graph, constants, CFG, xrefs); PDB
+//!   files print documents/sequence points or native symbols
+//! - `pdb` — show debug info/symbols for an open PDB file
 //! - `quit` / `help`
 
 use std::io::{self, BufRead, Write};
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::binary;
 use crate::buffer::DocumentBuffer;
@@ -26,11 +29,15 @@ use inst_analysis::{
 
 struct Console {
     buffer: Option<DocumentBuffer>,
+    path: Option<PathBuf>,
 }
 
 impl Console {
     fn new() -> Self {
-        Self { buffer: None }
+        Self {
+            buffer: None,
+            path: None,
+        }
     }
 
     fn open(&mut self, raw: &str) {
@@ -38,6 +45,7 @@ impl Console {
             Ok(path) => match DocumentBuffer::open(&path) {
                 Ok(buffer) => {
                     self.buffer = Some(buffer);
+                    self.path = Some(path.clone());
                     println!("Opened {}", path.display());
                 }
                 Err(err) => println!("Could not open {raw}: {err}"),
@@ -190,12 +198,36 @@ impl Console {
             }
         };
 
+        // Standalone PDB files: report symbols and/or source debug info.
+        if let Some(format) = info.as_ref().map(|info| info.format)
+            && matches!(
+                format,
+                binary::BinaryFormat::PortablePdb | binary::BinaryFormat::NativePdb
+            )
+        {
+            if let Some(info) = info.as_ref() {
+                print_pdb_info(info);
+            }
+            return;
+        }
+
         // .NET assemblies: analyze each method's IL extracted from metadata.
         if arch == disasm::Arch::Clr
             && let Some(clr) = info.as_ref().and_then(|info| info.clr.as_ref())
             && !clr.methods.is_empty()
         {
+            let sibling_pdb = self.path.as_ref().and_then(|path| {
+                let pdb_path = path.with_extension("pdb");
+                let bytes = std::fs::read(&pdb_path).ok()?;
+                match binary::BinaryInfo::parse(&bytes) {
+                    Ok(Some(info)) if info.pdb.is_some() => Some((pdb_path, info)),
+                    _ => None,
+                }
+            });
             println!("== CLR assembly: {} methods ==", clr.methods.len());
+            if let Some((pdb_path, _)) = &sibling_pdb {
+                println!("source PDB: {}", pdb_path.display());
+            }
             for method in &clr.methods {
                 let mut instructions = match disasm::disassemble(
                     disasm::Arch::Clr,
@@ -215,6 +247,18 @@ impl Console {
                 resolve_tokens(&mut instructions, &clr.token_names);
                 let mut names = BTreeMap::new();
                 names.insert(0u64, method.name.clone());
+                if let Some(pdb) = sibling_pdb.as_ref().and_then(|(_, info)| info.pdb.as_ref()) {
+                    let rid = method.token & 0x00FF_FFFF;
+                    if let Some(debug) = pdb.method_info(rid) {
+                        println!("  source:");
+                        for point in debug.points.iter().take(16) {
+                            println!("    {}", format_sequence_point(pdb, point));
+                        }
+                        if debug.points.len() > 16 {
+                            println!("    … {} more points", debug.points.len() - 16);
+                        }
+                    }
+                }
                 print_analysis(
                     &format!("{} [RVA {:#x}]", method.name, method.rva),
                     0,
@@ -322,6 +366,20 @@ impl Console {
         }
     }
 
+    fn show_pdb(&mut self) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            println!("No file open");
+            return;
+        };
+        let len = buffer.len();
+        let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
+        match parsed {
+            Ok(Some(info)) if info.pdb.is_some() => print_pdb_info(&info),
+            Ok(_) => println!("Not a PDB file"),
+            Err(err) => println!("Could not parse PDB: {err}"),
+        }
+    }
+
     fn help(&self) {
         println!("Commands:");
         println!("  open <path>      open a file");
@@ -335,7 +393,87 @@ impl Console {
         println!(
             "  analyze <arch> [max]     decode executable sections and print classification, functions, call graph, constants, CFG, xrefs"
         );
+        println!("  pdb              show PDB documents/sequence points or native symbols");
         println!("  quit");
+    }
+}
+
+fn format_sequence_point(
+    pdb: &binary::pdb::PdbInfo,
+    point: &binary::pdb::SequencePoint,
+) -> String {
+    if point.hidden {
+        return format!("IL_{:04X} hidden", point.il_offset);
+    }
+    let path = pdb.document_path(point.document).unwrap_or("<unknown>");
+    format!(
+        "IL_{:04X} {}:{}:{}-{}:{}",
+        point.il_offset,
+        path,
+        point.start_line,
+        point.start_column,
+        point.end_line,
+        point.end_column
+    )
+}
+
+fn print_pdb_info(info: &binary::BinaryInfo) {
+    let Some(pdb) = info.pdb.as_ref() else {
+        println!("Not a PDB file");
+        return;
+    };
+    match pdb.kind {
+        binary::pdb::PdbKind::Portable => {
+            println!(
+                "== Portable PDB: {} documents, {} methods with debug info ==",
+                pdb.documents.len(),
+                pdb.methods.len()
+            );
+            for (index, document) in pdb.documents.iter().enumerate() {
+                println!("  doc {}: {}", index + 1, document.path);
+            }
+            for method in pdb.methods.iter().take(64) {
+                println!(
+                    "  method {} (doc {}):",
+                    method.method_index, method.document
+                );
+                for point in method.points.iter().take(32) {
+                    println!("    {}", format_sequence_point(pdb, point));
+                }
+                if method.points.len() > 32 {
+                    println!("    … {} more points", method.points.len() - 32);
+                }
+            }
+            if pdb.methods.len() > 64 {
+                println!("  … {} more methods", pdb.methods.len() - 64);
+            }
+        }
+        binary::pdb::PdbKind::Native => {
+            println!(
+                "== Native PDB: {} sections, {} symbols ==",
+                pdb.sections.len(),
+                info.symbols.len()
+            );
+            for (index, section) in pdb.sections.iter().enumerate() {
+                println!(
+                    "  section {}: {} {:#x}..{:#x} {}",
+                    index + 1,
+                    section.name,
+                    section.address,
+                    section.address.saturating_add(section.size),
+                    if section.executable { "code" } else { "data" }
+                );
+            }
+            for symbol in info.symbols.iter().take(64) {
+                println!(
+                    "  {:#x} {:?} {} (size {})",
+                    symbol.address, symbol.kind, symbol.name, symbol.size
+                );
+            }
+            if info.symbols.len() > 64 {
+                println!("  … {} more symbols", info.symbols.len() - 64);
+            }
+        }
     }
 }
 
@@ -675,6 +813,7 @@ pub fn main() {
             "hex" => console.hex(&parts[1..]),
             "disasm" => console.disasm(&parts[1..]),
             "analyze" => console.analyze(&parts[1..]),
+            "pdb" => console.show_pdb(),
             "quit" | "exit" => break,
             "help" => console.help(),
             other => println!("Unknown command: {other}"),

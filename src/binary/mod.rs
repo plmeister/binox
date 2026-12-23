@@ -7,6 +7,7 @@
 pub mod clr;
 pub mod elf;
 pub mod java;
+pub mod pdb;
 pub mod pe;
 
 /// Container format of an open file.
@@ -17,6 +18,8 @@ pub enum BinaryFormat {
     Pe32,
     Pe32Plus,
     JavaClass,
+    PortablePdb,
+    NativePdb,
 }
 
 impl BinaryFormat {
@@ -27,6 +30,8 @@ impl BinaryFormat {
             BinaryFormat::Pe32 => "PE32",
             BinaryFormat::Pe32Plus => "PE32+",
             BinaryFormat::JavaClass => "Java class",
+            BinaryFormat::PortablePdb => "Portable PDB",
+            BinaryFormat::NativePdb => "Windows PDB",
         }
     }
 }
@@ -94,6 +99,8 @@ pub struct BinaryInfo {
     pub clr: Option<clr::ClrInfo>,
     /// Parsed Java class metadata and method bytecode, when the file is a class.
     pub java: Option<java::JavaInfo>,
+    /// Parsed debug metadata when the file is a portable or native PDB.
+    pub pdb: Option<pdb::PdbInfo>,
 }
 
 impl BinaryInfo {
@@ -147,6 +154,9 @@ pub fn parse_file(
             info.clr = Some(clr);
         }
         return Ok(Some(info));
+    }
+    if pdb::looks_like_native(&head) || pdb::looks_like_portable(&head) {
+        return pdb::parse_file(len, read);
     }
     Ok(None)
 }
@@ -216,6 +226,7 @@ mod tests {
             symbols: Vec::new(),
             clr: None,
             java: None,
+            pdb: None,
             sections: vec![
                 Section {
                     name: ".data".into(),

@@ -56,6 +56,7 @@ pub fn parse_file(
             symbols: Vec::new(),
             clr: None,
             java: None,
+            pdb: None,
         }));
     }
     if shnum > MAX_SECTIONS {
@@ -93,7 +94,7 @@ pub fn parse_file(
         })
         .collect();
 
-    Ok(Some(BinaryInfo { format, sections, symbols, clr: None, java: None }))
+    Ok(Some(BinaryInfo { format, sections, symbols, clr: None, java: None, pdb: None }))
 }
 
 fn parse_symbols(
