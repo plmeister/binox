@@ -11,12 +11,16 @@
 //! - [`references`]: address references and cross-reference indexing.
 //! - [`dataflow`]: register def-use chains and reaching definitions over the CFG.
 
+pub mod classification;
+pub mod functions;
 pub mod cfg;
 pub mod dataflow;
 pub mod effects;
 pub mod references;
 pub mod stack;
 
+pub use classification::{Category, InstructionClassification, classify_instruction, classify_sequence};
+pub use functions::{Function, CallEdge, CallKind, FunctionCallEdge, identify_functions, call_edges, function_call_edges, function_containing};
 pub use cfg::{BasicBlock, BlockId, CallSite, Cfg, Edge, EdgeKind, build_cfg};
 pub use dataflow::{
     DataFlow, DefSite, Dependency, UseSite, analyze_dataflow,

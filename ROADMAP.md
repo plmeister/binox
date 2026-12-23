@@ -42,19 +42,19 @@ produces reusable, indexed results that feed the UI, listing, xrefs and tests,
 independent of any particular architecture or view.
 
 ### Feature 1: Instruction classification
-- [ ] Add `inst-analysis::classification`: derive an instruction's categories from model facts only (control flow, `InstructionFlags`, operand kinds/access), never from mnemonic text. Categories: operation (memory/register/stack/flow), SIMD, floating point, privileged/atomic/system, illegal.
-- [ ] Expose a lookup for instruction density by category (count over a decoded range).
+- [x] Add `inst-analysis::classification`: derive an instruction's categories from model facts only (control flow, `InstructionFlags`, operand kinds/access), never from mnemonic text. Categories: operation (memory/register/stack/flow), SIMD, floating point, privileged/atomic/system, illegal.
+- [x] Expose a lookup for instruction density by category (count over a decoded range).
 
 ### Feature 2: Cross-reference index
-- [ ] Extend `ReferenceKind` with `String`, `Constant` and `Metadata` alongside `BranchTarget`, `CallTarget`, `MemoryAddress`, `Immediate`.
-- [ ] Map operands: `Operand::MetadataRef` -> metadata kind (type/method/field/string/call site/constant/local signature), `Operand::Immediate` (value) -> constant, string-like metadata -> string.
-- [ ] Index string/constant/metadata references in the xref index.
+- [x] Extend `ReferenceKind` with `String`, `Constant` and `Metadata` alongside `BranchTarget`, `CallTarget`, `MemoryAddress`, `Immediate`.
+- [x] Map operands: `Operand::MetadataRef` -> metadata kind (type/method/field/string/call site/constant/local signature), `Operand::Immediate` (value) -> constant, string-like metadata -> string.
+- [x] Index string/constant/metadata references in the xref index.
 
 ### Feature 3: Basic block detection
-- [ ] Extend `cfg` with function-aware grouping: blocks grouped by call/return/throw boundaries; function-level block lists and edges.
+- [x] Extend `cfg` with function-aware grouping: blocks grouped by call/return/throw boundaries; function-level block lists and edges.
 
 ### Feature 4: Control-flow graphs
-- [ ] Build CFGs at function granularity (successors/predecessors per block) from `cfg` edges plus call/return/throw boundaries.
+- [x] Build CFGs at function granularity (successors/predecessors per block) from `cfg` edges plus call/return/throw boundaries.
 
 ### Feature 5: Function identification
 - [ ] Detect function boundaries from control flow (Call/Return/MethodJump/Throw), symbol addresses and method metadata (`MetadataRef`, method-offset addresses).

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use inst_model::{
-    AddressingMode, ControlFlow, Instruction, Operand, OperandAccess, RegisterClass, Target,
+    AddressingMode, ControlFlow, Instruction, MetadataKind, Operand, OperandAccess, RegisterClass,
+    Target,
 };
 
 /// Why an instruction references an address.
@@ -12,7 +13,9 @@ pub enum ReferenceKind {
     BranchTarget,
     CallTarget,
     MemoryAddress,
-    Immediate,
+    Constant,
+    String,
+    Metadata,
 }
 
 /// One address referenced by an instruction.
@@ -152,8 +155,17 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
                 if imm.bytes.is_none()
                     && let Ok(value) = u64::try_from(imm.value)
                 {
-                    push(value, ReferenceKind::Immediate, entry.access);
+                    push(value, ReferenceKind::Constant, entry.access);
                 }
+            }
+            Operand::MetadataRef(meta) => {
+                let address = meta.token as u64;
+                let kind = match meta.kind {
+                    MetadataKind::String => ReferenceKind::String,
+                    MetadataKind::Constant => ReferenceKind::Constant,
+                    _ => ReferenceKind::Metadata,
+                };
+                push(address, kind, entry.access);
             }
             Operand::BranchTarget(Target::Direct(address)) => {
                 push(
@@ -181,7 +193,8 @@ pub fn referenced_addresses(instruction: &Instruction) -> Vec<u64> {
 mod tests {
     use super::*;
     use inst_model::{
-        Address, Condition, Immediate, InstructionSet, Memory, OperandEntry, Target,
+        Address, Condition, Immediate, InstructionSet, MetadataRef, Memory, MetadataKind, OperandEntry,
+        Target,
     };
 
     fn reg(class: RegisterClass, index: u16, width: u16) -> inst_model::Register {
@@ -213,7 +226,7 @@ mod tests {
             ));
         let refs = references(&mov);
         assert_eq!(refs[0].address, 0x402000);
-        assert_eq!(refs[0].kind, ReferenceKind::Immediate);
+        assert_eq!(refs[0].kind, ReferenceKind::Constant);
     }
 
     #[test]
@@ -238,5 +251,29 @@ mod tests {
         assert_eq!(index.references_to(0x1008)[0].from, 0x1000);
         assert_eq!(index.references_to(0x2000)[0].kind, ReferenceKind::CallTarget);
         assert!(index.references_to(0xDEAD).is_empty());
+    }
+
+    #[test]
+    fn metadata_ref_records_constant_string_and_metadata_kinds() {
+        let meta = |kind: MetadataKind| {
+            Operand::MetadataRef(MetadataRef {
+                kind,
+                token: 0x06000001,
+                name: None,
+                owner: None,
+            })
+        };
+        let constant = Instruction::new(Address::Virtual(0x1000), 1, InstructionSet::X86_64, "ldc", 0)
+            .with_operand(OperandEntry::explicit(meta(MetadataKind::Constant), OperandAccess::READ));
+        assert_eq!(references(&constant)[0].kind, ReferenceKind::Constant);
+        assert_eq!(references(&constant)[0].address, 0x06000001);
+
+        let string = Instruction::new(Address::Virtual(0x1000), 1, InstructionSet::X86_64, "ldstr", 0)
+            .with_operand(OperandEntry::explicit(meta(MetadataKind::String), OperandAccess::READ));
+        assert_eq!(references(&string)[0].kind, ReferenceKind::String);
+
+        let method = Instruction::new(Address::Virtual(0x1000), 1, InstructionSet::X86_64, "call", 0)
+            .with_operand(OperandEntry::explicit(meta(MetadataKind::Method), OperandAccess::READ));
+        assert_eq!(references(&method)[0].kind, ReferenceKind::Metadata);
     }
 }
