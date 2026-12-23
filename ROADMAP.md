@@ -57,19 +57,19 @@ independent of any particular architecture or view.
 - [x] Build CFGs at function granularity (successors/predecessors per block) from `cfg` edges plus call/return/throw boundaries.
 
 ### Feature 5: Function identification
-- [ ] Detect function boundaries from control flow (Call/Return/MethodJump/Throw), symbol addresses and method metadata (`MetadataRef`, method-offset addresses).
-- [ ] Name/order functions by their symbol or by first instruction address.
+- [x] Detect function boundaries from control flow (Call/Return/MethodJump/Throw), symbol addresses and method metadata (`MetadataRef`, method-offset addresses).
+- [x] Name/order functions by their symbol or by first instruction address.
 
 ### Feature 6: Call graph
-- [ ] Map function -> called functions (direct call/branch targets, including metadata method references) and external API calls (targets outside the analyzed set).
-- [ ] Index call edges by caller and callee.
+- [x] Map function -> called functions (direct call/branch targets, including metadata method references) and external API calls (targets outside the analyzed set).
+- [x] Index call edges by caller and callee.
 
 ### Feature 7: Register and stack tracking
 - [ ] Reuse `effects` (register producers/consumers, memory access effects) and `stack` (SP deltas, depth state); expose sequence-level summaries that feed dataflow and constant analysis.
 
 ### Feature 8: Constant propagation
-- [ ] Resolve simple expressions from model facts: immediates, absolute/PC-relative memory address resolution (reuse `references`), branch target addresses.
-- [ ] Expose resolved constant values (address or immediate) per instruction/operand with source (immediate, branch target, memory base+displacement).
+- [x] Resolve simple expressions from model facts: immediates, absolute/PC-relative memory address resolution (reuse `references`), branch target addresses.
+- [x] Expose resolved constant values (address or immediate) per instruction/operand with source (immediate, branch target, memory base+displacement).
 
 ### Feature 9: Semantic comparison
 - [ ] Add `inst-analysis::compare`: compare instruction sequences and control flow for two function/binary sets (same or different architectures), reporting added/removed/reordered instructions and flow mismatches.
