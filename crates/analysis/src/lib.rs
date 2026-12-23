@@ -10,18 +10,35 @@
 //! - [`cfg`]: basic blocks, control-flow edges and call sites.
 //! - [`references`]: address references and cross-reference indexing.
 //! - [`dataflow`]: register def-use chains and reaching definitions over the CFG.
+//! - [`classification`]: instruction categories and density summaries.
+//! - [`functions`]: function identification and call graphs.
+//! - [`constants`]: resolved immediates, addresses and branch targets.
+//! - [`compare`]: architecture-independent sequence comparison.
+//! - [`summary`]: combined sequence-level analysis results.
 
 pub mod classification;
+pub mod compare;
+pub mod constants;
 pub mod functions;
 pub mod cfg;
 pub mod dataflow;
 pub mod effects;
 pub mod references;
 pub mod stack;
+pub mod summary;
 
-pub use classification::{Category, InstructionClassification, classify_instruction, classify_sequence};
-pub use functions::{Function, CallEdge, CallKind, FunctionCallEdge, identify_functions, call_edges, function_call_edges, function_containing};
-pub use cfg::{BasicBlock, BlockId, CallSite, Cfg, Edge, EdgeKind, build_cfg};
+pub use classification::{
+    Category, CodeDataSummary, DensityBin, InstructionClassification, RegionKind,
+    classify_byte_regions, classify_instruction, classify_sequence, code_data_summary,
+    density_heatmap,
+};
+pub use compare::{Comparison, Difference, InstructionShape, compare_sequences, instruction_shape};
+pub use constants::{ConstantSource, ResolvedConstant, resolve_constants, resolve_sequence};
+pub use functions::{Function, CallEdge, CallKind, CallGraph, FunctionCallEdge, identify_functions, call_edges, function_call_edges, function_containing};
+pub use cfg::{
+    BasicBlock, BlockId, CallSite, Cfg, Edge, EdgeKind, FunctionCfg, build_cfg,
+    build_function_cfgs, group_by_function,
+};
 pub use dataflow::{
     DataFlow, DefSite, Dependency, UseSite, analyze_dataflow,
     analyze_dataflow_with_cfg,
@@ -37,3 +54,4 @@ pub use references::{
 pub use stack::{
     StackAccess, StackDirection, StackEffect, StackState, stack_effect, track_stack,
 };
+pub use summary::{ProgramSummary, analyze_program};

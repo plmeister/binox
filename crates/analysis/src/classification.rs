@@ -154,6 +154,139 @@ pub fn classify_sequence(instructions: &[Instruction]) -> BTreeMap<Category, usi
     counts
 }
 
+
+/// Whether a byte range is decoded code or undecoded data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionKind {
+    Code,
+    Data,
+}
+
+/// Code/data summary over a byte range, for hex views.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodeDataSummary {
+    /// Total bytes in the classified range.
+    pub total_bytes: u64,
+    /// Bytes covered by decoded instructions.
+    pub code_bytes: u64,
+    /// Number of decoded instructions.
+    pub instruction_count: usize,
+    /// Number of instructions flagged illegal.
+    pub illegal_count: usize,
+    /// `code_bytes / total_bytes` in [0, 1]; 0 when range is empty.
+    pub code_density: f64,
+    /// Category counts across the decoded instructions.
+    pub categories: BTreeMap<Category, usize>,
+}
+
+/// Summarize code/data coverage for a byte range from decoded instructions.
+pub fn code_data_summary(instructions: &[Instruction], total_bytes: u64) -> CodeDataSummary {
+    let mut code_bytes: u64 = 0;
+    let mut illegal_count = 0usize;
+    for instruction in instructions {
+        code_bytes = code_bytes.saturating_add(instruction.size as u64);
+        if instruction.flags.contains(InstructionFlags::ILLEGAL) {
+            illegal_count += 1;
+        }
+    }
+    let categories = classify_sequence(instructions);
+    let code_density = if total_bytes == 0 {
+        0.0
+    } else {
+        (code_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    };
+    CodeDataSummary {
+        total_bytes,
+        code_bytes,
+        instruction_count: instructions.len(),
+        illegal_count,
+        code_density,
+        categories,
+    }
+}
+
+/// Classify each byte in `[base, base + total_bytes)` as code or data.
+pub fn classify_byte_regions(instructions: &[Instruction], base: u64, total_bytes: u64) -> Vec<RegionKind> {
+    let mut regions = vec![RegionKind::Data; total_bytes as usize];
+    for instruction in instructions {
+        let start = match instruction.address {
+            inst_model::Address::Virtual(v) | inst_model::Address::FileOffset(v) => v,
+            inst_model::Address::MethodOffset(v) => v as u64,
+        };
+        for offset in 0..instruction.size as u64 {
+            let address = start.saturating_add(offset);
+            if address >= base && address < base.saturating_add(total_bytes) {
+                regions[(address - base) as usize] = RegionKind::Code;
+            }
+        }
+    }
+    regions
+}
+
+/// One bin of an instruction-density heatmap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DensityBin {
+    pub start: u64,
+    pub end: u64,
+    pub instruction_count: usize,
+    /// Instructions per byte in this bin.
+    pub density: f64,
+    /// Category counts within this bin.
+    pub categories: BTreeMap<Category, usize>,
+}
+
+/// Partition `[start, end)` into `bins` equal byte ranges and count decoded
+/// instruction density and category distribution per bin.
+pub fn density_heatmap(
+    instructions: &[Instruction],
+    start: u64,
+    end: u64,
+    bins: usize,
+) -> Vec<DensityBin> {
+    if bins == 0 || end <= start {
+        return Vec::new();
+    }
+    let span = end - start;
+    let mut result: Vec<DensityBin> = (0..bins)
+        .map(|index| {
+            let bin_start = start + (span * index as u64) / bins as u64;
+            let bin_end = start + (span * (index + 1) as u64) / bins as u64;
+            DensityBin {
+                start: bin_start,
+                end: bin_end,
+                instruction_count: 0,
+                density: 0.0,
+                categories: BTreeMap::new(),
+            }
+        })
+        .collect();
+    for instruction in instructions {
+        let address = match instruction.address {
+            inst_model::Address::Virtual(v) | inst_model::Address::FileOffset(v) => v,
+            inst_model::Address::MethodOffset(v) => v as u64,
+        };
+        if address < start || address >= end {
+            continue;
+        }
+        let index = (((address - start) as u128 * bins as u128) / span as u128) as usize;
+        let index = index.min(bins - 1);
+        let bin = &mut result[index];
+        bin.instruction_count += 1;
+        for category in classify_instruction(instruction).categories {
+            *bin.categories.entry(category).or_insert(0) += 1;
+        }
+    }
+    for bin in &mut result {
+        let width = bin.end.saturating_sub(bin.start) as f64;
+        bin.density = if width > 0.0 {
+            bin.instruction_count as f64 / width
+        } else {
+            0.0
+        };
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +362,36 @@ mod tests {
         let classification = classify_instruction(&seq);
         assert!(!classification.is_flow_control());
         assert!(classification.categories.is_empty());
+    }
+
+    #[test]
+    fn code_data_summary_and_heatmap_count_categories() {
+        let insns = vec![
+            Instruction::new(Address::Virtual(0x1000), 4, iset(), "mov", 0)
+                .with_operand(OperandEntry::explicit(
+                    Operand::Memory(inst_model::Memory::new(
+                        inst_model::AddressingMode::BaseDisplacement,
+                    )),
+                    OperandAccess::READ,
+                )),
+            Instruction::new(Address::Virtual(0x1004), 2, iset(), "ret", 0)
+                .with_control_flow(ControlFlow::Return),
+        ];
+        let summary = code_data_summary(&insns, 0x10);
+        assert_eq!(summary.instruction_count, 2);
+        assert_eq!(summary.code_bytes, 6);
+        assert!((summary.code_density - 0.375).abs() < 1e-9);
+        assert_eq!(summary.categories.get(&Category::Memory), Some(&1));
+
+        let regions = classify_byte_regions(&insns, 0x1000, 0x10);
+        assert_eq!(regions[0], RegionKind::Code);
+        assert_eq!(regions[5], RegionKind::Code);
+        assert_eq!(regions[6], RegionKind::Data);
+
+        let bins = density_heatmap(&insns, 0x1000, 0x1010, 4);
+        assert_eq!(bins.len(), 4);
+        assert_eq!(bins[0].instruction_count, 1);
+        assert_eq!(bins[1].instruction_count, 1);
+        assert_eq!(bins[2].instruction_count, 0);
     }
 }

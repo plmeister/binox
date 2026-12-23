@@ -138,6 +138,100 @@ impl Render for DisasmPanel {
                     .child(format!("SIMD: {}", arch.simd_extensions().join(", "))),
             );
 
+        let overlay_row = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .pr_1()
+                    .text_size(px(9.5))
+                    .font_semibold()
+                    .text_color(rgb(theme::FAINT))
+                    .child("OVERLAYS"),
+            )
+            .child(
+                Button::new("overlay-categories")
+                    .xsmall()
+                    .ghost()
+                    .label("Categories")
+                    .selected(self.show_categories)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_categories = !this.show_categories;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("overlay-stack")
+                    .xsmall()
+                    .ghost()
+                    .label("Stack depth")
+                    .selected(self.show_stack_depth)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_stack_depth = !this.show_stack_depth;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("overlay-functions")
+                    .xsmall()
+                    .ghost()
+                    .label("Functions")
+                    .selected(self.show_functions)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_functions = !this.show_functions;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("overlay-density")
+                    .xsmall()
+                    .ghost()
+                    .label("Density")
+                    .selected(self.show_density)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_density = !this.show_density;
+                        cx.notify();
+                    })),
+            );
+
+        let density_strip = if self.show_density && !self.density_bins.is_empty() {
+            let max_density = self
+                .density_bins
+                .iter()
+                .map(|bin| bin.density)
+                .fold(0.0f64, f64::max);
+            let bars = self.density_bins.iter().map(|bin| {
+                let ratio = if max_density > 0.0 {
+                    (bin.density / max_density) as f32
+                } else {
+                    0.0
+                };
+                let blend = |a: u32, b: u32, t: f32| -> u32 {
+                    let mix = |shift: u32| {
+                        let ca = ((a >> shift) & 0xFF) as f32;
+                        let cb = ((b >> shift) & 0xFF) as f32;
+                        ((ca + (cb - ca) * t) as u32) & 0xFF
+                    };
+                    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+                };
+                let color = blend(theme::BAR_BG, theme::ACCENT, ratio);
+                div().flex_1().h(px(10.0)).bg(rgb(color))
+            });
+            Some(
+                h_flex()
+                    .w_full()
+                    .h(px(10.0))
+                    .gap_px()
+                    .overflow_hidden()
+                    .child(div().w(px(90.0)).flex_shrink_0())
+                    .children(bars)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let editor = editor::annotation_editor(self, cx);
         let refs_row = editor::references_row(self, cx);
 
@@ -178,6 +272,10 @@ impl Render for DisasmPanel {
         let refs = self.refs.clone();
         let row_strings = self.row_strings.clone();
         let source_bytes = self.bytes.clone();
+        let overlays = self.overlays.clone();
+        let show_categories = self.show_categories;
+        let show_stack_depth = self.show_stack_depth;
+        let show_functions = self.show_functions;
         let body = if let Some(err) = &self.error {
             div()
                 .p_3()
@@ -231,6 +329,38 @@ impl Render for DisasmPanel {
                         .get(ix)
                         .and_then(|entry| entry.as_ref())
                         .map(|string_ref| string_ref.value.clone());
+                    let overlay = overlays.get(ix).cloned().unwrap_or_default();
+                    let category_badge = if show_categories && !overlay.categories.is_empty() {
+                        Some(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(9.0))
+                                .text_color(rgb(theme::ACCENT))
+                                .child(
+                                    overlay
+                                        .categories
+                                        .iter()
+                                        .map(|c| format!("{c:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(","),
+                                )
+                                .into_any_element(),
+                        )
+                    } else {
+                        None
+                    };
+                    let stack_badge = if show_stack_depth {
+                        overlay
+                            .stack_depth
+                            .map(|depth| format!("sp{depth:+}"))
+                    } else {
+                        None
+                    };
+                    let function_name = if show_functions {
+                        overlay.function.clone()
+                    } else {
+                        None
+                    };
                     let weak_entity = weak_entity.clone();
                     let mut line = h_flex()
                         .id(("disasm-row", ix))
@@ -281,6 +411,28 @@ impl Render for DisasmPanel {
                                 .text_color(rgb(theme::HEX_TEXT))
                                 .child(hex_bytes.join(" ")),
                         )
+                        .when_some(function_name, |el, name| {
+                            el.child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(theme::SUCCESS))
+                                    .child(name),
+                            )
+                        })
+                        .when_some(stack_badge, |el, depth| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(theme::DIRTY))
+                                    .child(depth),
+                            )
+                        })
+                        .when_some(category_badge, |el, badge| el.child(badge))
                         .child(
                             h_flex()
                                 .flex_1()
@@ -357,6 +509,8 @@ impl Render for DisasmPanel {
                     .bg(rgb(theme::BAR_BG))
                                         .child(section_row)
                     .child(arch_row)
+                    .child(overlay_row)
+                    .when_some(density_strip, |el, strip| el.child(strip))
                     .child(editor)
                     .child(refs_row)
                     .child(

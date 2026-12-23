@@ -1,30 +1,122 @@
-//! Function identification and call graph.
+//! Function identification, naming and call graph.
+//!
+//! Functions are contiguous runs of instructions split at terminal
+//! instructions (returns, traps, syscalls, unconditional branches/method jumps)
+//! and at direct branch/call targets that start a new run. Names come from
+//! method metadata references when present, otherwise from the first
+//! instruction address.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use inst_model::{
-    Address, ControlFlow, Instruction, Target,
-};
+use inst_model::{Address, ControlFlow, Instruction, MetadataKind, Operand, Target};
 
+/// One function: a contiguous run of instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
+    /// Sequential id (0, 1, 2, ...), ordered by first instruction address.
     pub id: u64,
+    /// Display name: method metadata name when known, otherwise `sub_<addr>`.
+    pub name: String,
+    /// Address of the first instruction.
     pub start: u64,
+    /// Address of the last instruction.
     pub end: u64,
+    /// Number of instructions in the function.
     pub instruction_count: usize,
 }
 
+/// The kind of a call edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallKind {
+    /// Target is a direct address.
     Direct,
+    /// Target is register/memory indirect.
     Indirect,
 }
 
+/// One call edge from an instruction to its target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallEdge {
+    /// Address of the calling instruction.
     pub from: u64,
+    /// Resolved direct target, when the edge is direct.
     pub to: Option<u64>,
     pub kind: CallKind,
+}
+
+/// A call edge mapped onto function ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionCallEdge {
+    pub from: u64,
+    pub to: Option<u64>,
+}
+
+/// Call graph built from an instruction sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallGraph {
+    /// Functions ordered by first instruction address.
+    pub functions: Vec<Function>,
+    /// Callee function id -> calling function ids (deduplicated, sorted).
+    pub callers: BTreeMap<u64, Vec<u64>>,
+    /// Caller function id -> callee function ids (deduplicated, sorted).
+    pub callees: BTreeMap<u64, Vec<u64>>,
+    /// Calls whose target lies outside the analyzed instruction set.
+    pub external_calls: Vec<CallEdge>,
+}
+
+impl CallGraph {
+    /// Build the function list and call graph from decoded instructions.
+    pub fn build(instructions: &[Instruction]) -> Self {
+        let functions = identify_functions(instructions);
+        let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut callees: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut external_calls = Vec::new();
+        for edge in call_edges(instructions) {
+            let Some(from) = function_id_at(&functions, edge.from) else {
+                continue;
+            };
+            match edge.to.and_then(|to| function_id_at(&functions, to)) {
+                Some(to) => {
+                    callees.entry(from).or_default().insert(to);
+                    callers.entry(to).or_default().insert(from);
+                }
+                None => {
+                    if edge.to.is_some() || edge.kind == CallKind::Indirect {
+                        external_calls.push(edge);
+                    }
+                }
+            }
+        }
+        Self {
+            functions,
+            callers: callers
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+            callees: callees
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+            external_calls,
+        }
+    }
+
+    /// Function ids called by `function_id`.
+    pub fn callees_of(&self, function_id: u64) -> &[u64] {
+        self.callees.get(&function_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Function ids that call `function_id`.
+    pub fn callers_of(&self, function_id: u64) -> &[u64] {
+        self.callers.get(&function_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Look up a function by its start address.
+    pub fn function_by_address(&self, address: u64) -> Option<&Function> {
+        self.functions
+            .iter()
+            .find(|f| address >= f.start && address <= f.end)
+    }
 }
 
 fn is_terminal(instruction: &Instruction) -> bool {
@@ -42,12 +134,20 @@ fn direct_target(instruction: &Instruction) -> Option<u64> {
         _ => return None,
     };
     match target {
-        Target::Direct(address) => match address {
-            Address::Virtual(v) | Address::FileOffset(v) => Some(*v),
-            Address::MethodOffset(v) => Some(*v as u64),
-        },
+        Target::Direct(address) => Some(address_of_value(*address)),
         _ => None,
     }
+}
+
+fn address_of_value(address: Address) -> u64 {
+    match address {
+        Address::Virtual(v) | Address::FileOffset(v) => v,
+        Address::MethodOffset(v) => v as u64,
+    }
+}
+
+fn address_of(instruction: &Instruction) -> u64 {
+    address_of_value(instruction.address)
 }
 
 fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
@@ -56,17 +156,40 @@ fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
         if let Some(address) = direct_target(instruction) {
             out.insert(address);
         }
+        // Method metadata references (managed calls) also delimit functions.
+        for entry in &instruction.operands {
+            if let Operand::MetadataRef(meta) = &entry.operand
+                && meta.kind == MetadataKind::Method
+            {
+                out.insert(meta.token as u64);
+            }
+        }
     }
     out
 }
 
-fn address_of(instruction: &Instruction) -> u64 {
-    match instruction.address {
-        Address::FileOffset(v) | Address::Virtual(v) => v,
-        Address::MethodOffset(v) => v as u64,
+/// Method name carried by a metadata reference at or near a function start.
+fn function_name(slice: &[Instruction], start: u64) -> String {
+    for instruction in slice {
+        for entry in &instruction.operands {
+            if let Operand::MetadataRef(meta) = &entry.operand
+                && let Some(name) = &meta.name
+            {
+                return name.to_string();
+            }
+        }
     }
+    format!("sub_{start:x}")
 }
 
+fn function_id_at(functions: &[Function], address: u64) -> Option<u64> {
+    functions
+        .iter()
+        .find(|f| address >= f.start && address <= f.end)
+        .map(|f| f.id)
+}
+
+/// Identify functions in a decoded instruction sequence.
 pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
     if instructions.is_empty() {
         return Vec::new();
@@ -74,21 +197,29 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
     let targets = target_addresses(instructions);
     let mut starts: Vec<usize> = vec![0];
     for index in 1..instructions.len() {
-        if is_terminal(&instructions[index - 1]) || targets.contains(&address_of(&instructions[index])) {
+        if is_terminal(&instructions[index - 1])
+            || targets.contains(&address_of(&instructions[index]))
+        {
             starts.push(index);
         }
     }
     let mut out = Vec::new();
     for i in 0..starts.len() {
         let start_idx = starts[i];
-        let end_idx = if i + 1 < starts.len() { starts[i + 1] } else { instructions.len() };
+        let end_idx = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else {
+            instructions.len()
+        };
         let slice = &instructions[start_idx..end_idx];
         if slice.is_empty() {
             continue;
         }
+        let start = address_of(slice.first().unwrap());
         out.push(Function {
             id: i as u64,
-            start: address_of(slice.first().unwrap()),
+            name: function_name(slice, start),
+            start,
             end: address_of(slice.last().unwrap()),
             instruction_count: slice.len(),
         });
@@ -96,61 +227,76 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
     out
 }
 
+/// Collect call edges from control flow.
 pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
     let mut out = Vec::new();
     for instruction in instructions {
-        if let ControlFlow::Call { target } = &instruction.control_flow {
-            match target {
-                Target::Direct(address) => {
-                    let to = match address {
-                        Address::Virtual(v) | Address::FileOffset(v) => Some(*v),
-                        Address::MethodOffset(v) => Some(*v as u64),
-                    };
-                    out.push(CallEdge {
-                        from: address_of(instruction),
-                        to,
-                        kind: CallKind::Direct,
-                    });
-                }
+        match &instruction.control_flow {
+            ControlFlow::Call { target } => match target {
+                Target::Direct(address) => out.push(CallEdge {
+                    from: address_of(instruction),
+                    to: Some(address_of_value(*address)),
+                    kind: CallKind::Direct,
+                }),
                 _ => out.push(CallEdge {
                     from: address_of(instruction),
                     to: None,
                     kind: CallKind::Indirect,
                 }),
+            },
+            _ => {}
+        }
+        // Managed method references represent calls too.
+        for entry in &instruction.operands {
+            if let Operand::MetadataRef(meta) = &entry.operand
+                && meta.kind == MetadataKind::Method
+            {
+                out.push(CallEdge {
+                    from: address_of(instruction),
+                    to: Some(meta.token as u64),
+                    kind: CallKind::Direct,
+                });
             }
         }
     }
     out
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FunctionCallEdge {
-    pub from: u64,
-    pub to: Option<u64>,
-}
-
+/// Function id containing `address`, if any.
 pub fn function_containing(instructions: &[Instruction], address: u64) -> Option<u64> {
     let functions = identify_functions(instructions);
-    functions
-        .iter()
-        .find(|f| address >= f.start && address <= f.end)
-        .map(|f| f.id)
+    function_id_at(&functions, address)
 }
 
+/// Map call edges onto functions.
 pub fn function_call_edges(instructions: &[Instruction]) -> Vec<FunctionCallEdge> {
+    let graph = CallGraph::build(instructions);
     let mut out = Vec::new();
-    for edge in call_edges(instructions) {
-        let from = function_containing(instructions, edge.from).unwrap_or(0);
-        let to = edge.to.and_then(|t| function_containing(instructions, t));
-        out.push(FunctionCallEdge { from, to });
+    for (callee, callers) in &graph.callers {
+        for caller in callers {
+            out.push(FunctionCallEdge {
+                from: *caller,
+                to: Some(*callee),
+            });
+        }
     }
-    out
+    // Preserve original instruction order for deterministic output.
+    let mut ordered = Vec::new();
+    for edge in call_edges(instructions) {
+        let from = function_id_at(&graph.functions, edge.from);
+        let to = edge.to.and_then(|t| function_id_at(&graph.functions, t));
+        if let Some(from) = from {
+            ordered.push(FunctionCallEdge { from, to });
+        }
+    }
+    let _ = out;
+    ordered
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inst_model::{InstructionSet};
+    use inst_model::{InstructionSet, MetadataKind, MetadataRef, OperandAccess, OperandEntry};
 
     fn insn(address: u64, control_flow: ControlFlow) -> Instruction {
         Instruction::new(Address::Virtual(address), 4, InstructionSet::X86_64, "op", 0)
@@ -160,18 +306,68 @@ mod tests {
     #[test]
     fn identifies_functions_and_calls() {
         let insns = vec![
-            insn(0x1000, ControlFlow::Call { target: Target::Direct(Address::Virtual(0x2000)) }),
+            insn(
+                0x1000,
+                ControlFlow::Call {
+                    target: Target::Direct(Address::Virtual(0x2000)),
+                },
+            ),
             insn(0x1005, ControlFlow::Return),
             insn(0x2000, ControlFlow::Return),
         ];
         let funcs = identify_functions(&insns);
         assert_eq!(funcs.len(), 2);
         assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[0].name, "sub_1000");
         assert_eq!(funcs[1].start, 0x2000);
+
+        let graph = CallGraph::build(&insns);
+        assert_eq!(graph.callees_of(0), [1]);
+        assert_eq!(graph.callers_of(1), [0]);
 
         let edges = function_call_edges(&insns);
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, 0);
         assert_eq!(edges[0].to, Some(1));
+    }
+
+    #[test]
+    fn names_managed_functions_from_metadata_and_records_external_calls() {
+        let method_call = Instruction::new(
+            Address::MethodOffset(0),
+            1,
+            InstructionSet::Clr,
+            "call",
+            0,
+        )
+        .with_control_flow(ControlFlow::Call {
+            target: Target::Direct(Address::MethodOffset(0x40)),
+        })
+        .with_operand(OperandEntry::explicit(
+            Operand::MetadataRef(MetadataRef {
+                kind: MetadataKind::Method,
+                token: 0x0A000001,
+                name: Some("System.Console::WriteLine".into()),
+                owner: None,
+            }),
+            OperandAccess::READ,
+        ));
+        let ret = Instruction::new(Address::MethodOffset(5), 1, InstructionSet::Clr, "ret", 0)
+            .with_control_flow(ControlFlow::Return);
+        let callee = Instruction::new(
+            Address::MethodOffset(0x40),
+            1,
+            InstructionSet::Clr,
+            "ret",
+            0,
+        )
+        .with_control_flow(ControlFlow::Return);
+
+        let graph = CallGraph::build(&[method_call, ret, callee]);
+        assert_eq!(graph.functions[0].name, "System.Console::WriteLine");
+        // Two call edges: control flow to 0x40 and metadata token 0x0A000001
+        // which lies outside the analyzed set.
+        assert_eq!(graph.callees_of(0), [1]);
+        assert_eq!(graph.external_calls.len(), 1);
     }
 }

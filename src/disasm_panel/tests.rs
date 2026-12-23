@@ -1,4 +1,4 @@
-use super::index_refs;
+use super::{analyze_rows, index_refs};
 use crate::binary::raw_section;
 use crate::disasm::listing::ListingRow;
 use crate::disasm::Instruction;
@@ -60,4 +60,34 @@ fn raw_section_spans_the_whole_document() {
     assert_eq!(section.size, 1234);
     assert!(section.executable);
     assert_eq!(section.end(), 1234);
+}
+
+#[test]
+fn analyze_rows_produces_categories_stack_and_function_overlays() {
+    use inst_model::InstructionFlags;
+    let rows = vec![
+        ListingRow {
+            instruction: Instruction::new(
+                Address::Virtual(0x1000),
+                4,
+                InstructionSet::X86_64,
+                "push",
+                0,
+            )
+            .with_flags(InstructionFlags::STACK_OPERATION)
+            .with_flags(InstructionFlags::STACK_PUSH),
+            label: None,
+            note: None,
+            is_branch: false,
+            target: None,
+            target_label: None,
+        },
+        row(0x1004, None),
+    ];
+    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10);
+    assert_eq!(overlays.len(), 2);
+    assert!(overlays[0].categories.contains(&inst_analysis::Category::Stack));
+    assert_eq!(overlays[0].stack_depth, Some(-8));
+    assert!(overlays[0].function.is_some());
+    assert_eq!(bins.len(), 64);
 }

@@ -65,19 +65,19 @@ independent of any particular architecture or view.
 - [x] Index call edges by caller and callee.
 
 ### Feature 7: Register and stack tracking
-- [ ] Reuse `effects` (register producers/consumers, memory access effects) and `stack` (SP deltas, depth state); expose sequence-level summaries that feed dataflow and constant analysis.
+- [x] Reuse `effects` (register producers/consumers, memory access effects) and `stack` (SP deltas, depth state); expose sequence-level summaries that feed dataflow and constant analysis.
 
 ### Feature 8: Constant propagation
 - [x] Resolve simple expressions from model facts: immediates, absolute/PC-relative memory address resolution (reuse `references`), branch target addresses.
 - [x] Expose resolved constant values (address or immediate) per instruction/operand with source (immediate, branch target, memory base+displacement).
 
 ### Feature 9: Semantic comparison
-- [ ] Add `inst-analysis::compare`: compare instruction sequences and control flow for two function/binary sets (same or different architectures), reporting added/removed/reordered instructions and flow mismatches.
+- [x] Add `inst-analysis::compare`: compare instruction sequences and control flow for two function/binary sets (same or different architectures), reporting added/removed/reordered instructions and flow mismatches.
 
 ### Feature 10: Visual analysis
-- [ ] Code/data classification for hex views: bytes that decode as instructions vs data (instruction density / iset classification).
-- [ ] Instruction-density heatmaps from classification counts.
-- [ ] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
+- [x] Code/data classification for hex views: bytes that decode as instructions vs data (instruction density / iset classification).
+- [x] Instruction-density heatmaps from classification counts.
+- [x] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
 
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.

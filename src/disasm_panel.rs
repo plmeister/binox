@@ -32,6 +32,7 @@ use crate::theme;
 use crate::util::{hex_offset, human_size};
 use crate::workspace::Binox;
 use crate::xrefs::StringIndex;
+use inst_analysis::{Category, DensityBin, ProgramSummary, density_heatmap};
 
 const MAX_SECTION_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INSTRUCTIONS: usize = 50_000;
@@ -45,6 +46,14 @@ struct ExternalRef {
     section: usize,
     address: u64,
     text: String,
+}
+
+/// Per-row analysis facts computed once per section rebuild.
+#[derive(Clone, Debug, Default)]
+struct RowOverlay {
+    categories: Vec<Category>,
+    function: Option<String>,
+    stack_depth: Option<i32>,
 }
 
 pub struct DisasmPanel {
@@ -70,6 +79,14 @@ pub struct DisasmPanel {
     string_index: StringIndex,
     /// Listing rows that branch to each address, for the references view.
     refs: Rc<BTreeMap<u64, Vec<usize>>>,
+    /// Indexed analysis results per listing row (shared by every overlay).
+    overlays: Rc<Vec<RowOverlay>>,
+    /// Instruction-density bins for the current section.
+    density_bins: Rc<Vec<DensityBin>>,
+    show_categories: bool,
+    show_stack_depth: bool,
+    show_functions: bool,
+    show_density: bool,
     /// References to the selected address found in *other* sections, filled by
     /// the user-triggered scan.
     external_refs: Vec<ExternalRef>,
@@ -137,6 +154,12 @@ impl DisasmPanel {
             row_strings: Rc::new(Vec::new()),
             string_index: StringIndex::default(),
             refs: Rc::new(BTreeMap::new()),
+            overlays: Rc::new(Vec::new()),
+            density_bins: Rc::new(Vec::new()),
+            show_categories: false,
+            show_stack_depth: false,
+            show_functions: true,
+            show_density: false,
             external_refs: Vec::new(),
             external_refs_target: None,
             annotations,
@@ -266,6 +289,13 @@ impl DisasmPanel {
                 self.row_strings = Rc::new(row_strings);
                 self.rows = Rc::new(rows);
                 self.refs = Rc::new(index_refs(&self.rows));
+                let (overlays, bins) = analyze_rows(
+                    &self.rows,
+                    self.address,
+                    self.bytes.len() as u64,
+                );
+                self.overlays = Rc::new(overlays);
+                self.density_bins = Rc::new(bins);
                 self.error = None;
                 if self.selected_row >= self.rows.len() {
                     self.selected_row = 0;
@@ -327,6 +357,49 @@ fn index_refs(rows: &[ListingRow]) -> BTreeMap<u64, Vec<usize>> {
         }
     }
     refs
+}
+
+/// Derive per-row analysis overlays and an instruction-density heatmap once
+/// per section, so all views reuse the same indexed results.
+fn analyze_rows(rows: &[ListingRow], base: u64, len: u64) -> (Vec<RowOverlay>, Vec<DensityBin>) {
+    let instructions: Vec<_> = rows.iter().map(|row| row.instruction.clone()).collect();
+    let summary = ProgramSummary::build(&instructions);
+    let overlays = rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let instruction = &row.instruction;
+            let address = match instruction.address {
+                inst_model::Address::Virtual(v) | inst_model::Address::FileOffset(v) => v,
+                inst_model::Address::MethodOffset(v) => v as u64,
+            };
+            let mut stack_depth = None;
+            let mut depth = 0i32;
+            let mut known = true;
+            for effect in summary.stack_effects.iter().take(ix + 1) {
+                match effect.delta {
+                    Some(delta) => depth = depth.saturating_add(delta),
+                    None => known = false,
+                }
+            }
+            if known {
+                stack_depth = Some(depth);
+            }
+            let function = summary
+                .call_graph
+                .functions
+                .iter()
+                .find(|f| address >= f.start && address <= f.end)
+                .map(|f| f.name.clone());
+            RowOverlay {
+                categories: inst_analysis::classify_instruction(instruction).categories,
+                function,
+                stack_depth,
+            }
+        })
+        .collect();
+    let bins = density_heatmap(&instructions, base, base.saturating_add(len), 64);
+    (overlays, bins)
 }
 
 
