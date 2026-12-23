@@ -1,8 +1,9 @@
 //! Function identification, naming and call graph.
 //!
-//! Functions are contiguous runs of instructions split at terminal
-//! instructions (returns, traps, syscalls, unconditional branches/method jumps)
-//! and at direct branch/call targets that start a new run. Names come from
+//! Functions are contiguous runs of instructions split at direct call targets
+//! and after terminal instructions (returns, traps, syscalls, unconditional
+//! branches) unless the next instruction is an internal conditional-branch
+//! target such as a cold block placed after the first return. Names come from
 //! method metadata references when present, otherwise from the first
 //! instruction address.
 
@@ -127,16 +128,16 @@ fn is_terminal(instruction: &Instruction) -> bool {
     }
 }
 
-fn direct_target(instruction: &Instruction) -> Option<u64> {
-    let target = match &instruction.control_flow {
-        ControlFlow::Branch { target, .. } | ControlFlow::Call { target } => target,
-        ControlFlow::IndirectBranch { target } => target,
-        _ => return None,
-    };
-    match target {
-        Target::Direct(address) => Some(address_of_value(*address)),
-        _ => None,
+/// Direct call target: only calls (and method metadata) introduce function
+/// entries. Branch targets are usually internal basic blocks of the same
+/// function and must not split it.
+fn direct_call_target(instruction: &Instruction) -> Option<u64> {
+    if let ControlFlow::Call { target } = &instruction.control_flow
+        && let Target::Direct(address) = target
+    {
+        return Some(address_of_value(*address));
     }
+    None
 }
 
 fn address_of_value(address: Address) -> u64 {
@@ -153,7 +154,7 @@ fn address_of(instruction: &Instruction) -> u64 {
 fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for instruction in instructions {
-        if let Some(address) = direct_target(instruction) {
+        if let Some(address) = direct_call_target(instruction) {
             out.insert(address);
         }
         // Method metadata references (managed calls) also delimit functions.
@@ -163,6 +164,23 @@ fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
             {
                 out.insert(meta.token as u64);
             }
+        }
+    }
+    out
+}
+
+/// Addresses targeted by conditional branches. These remain part of the
+/// current function even when they land after an early `ret` (cold blocks).
+fn conditional_branch_targets(instructions: &[Instruction]) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for instruction in instructions {
+        if let ControlFlow::Branch {
+            target: Target::Direct(address),
+            condition,
+        } = &instruction.control_flow
+            && *condition != inst_model::Condition::Always
+        {
+            out.insert(address_of_value(*address));
         }
     }
     out
@@ -194,12 +212,14 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
     if instructions.is_empty() {
         return Vec::new();
     }
-    let targets = target_addresses(instructions);
+    let call_targets = target_addresses(instructions);
+    let branch_targets = conditional_branch_targets(instructions);
     let mut starts: Vec<usize> = vec![0];
     for index in 1..instructions.len() {
-        if is_terminal(&instructions[index - 1])
-            || targets.contains(&address_of(&instructions[index]))
-        {
+        let address = address_of(&instructions[index]);
+        let after_terminal =
+            is_terminal(&instructions[index - 1]) && !branch_targets.contains(&address);
+        if call_targets.contains(&address) || after_terminal {
             starts.push(index);
         }
     }
@@ -228,34 +248,39 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
 }
 
 /// Collect call edges from control flow.
+///
+/// Managed call instructions carry their target in a method metadata
+/// reference while control flow only knows the target is indirect; in that
+/// case the metadata token is the single resolved call edge.
 pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
     let mut out = Vec::new();
     for instruction in instructions {
-        match &instruction.control_flow {
-            ControlFlow::Call { target } => match target {
-                Target::Direct(address) => out.push(CallEdge {
-                    from: address_of(instruction),
-                    to: Some(address_of_value(*address)),
-                    kind: CallKind::Direct,
-                }),
-                _ => out.push(CallEdge {
-                    from: address_of(instruction),
-                    to: None,
-                    kind: CallKind::Indirect,
-                }),
-            },
-            _ => {}
-        }
-        // Managed method references represent calls too.
+        let mut metadata_calls = false;
         for entry in &instruction.operands {
             if let Operand::MetadataRef(meta) = &entry.operand
                 && meta.kind == MetadataKind::Method
             {
+                metadata_calls = true;
                 out.push(CallEdge {
                     from: address_of(instruction),
                     to: Some(meta.token as u64),
                     kind: CallKind::Direct,
                 });
+            }
+        }
+        if let ControlFlow::Call { target } = &instruction.control_flow {
+            match target {
+                Target::Direct(address) => out.push(CallEdge {
+                    from: address_of(instruction),
+                    to: Some(address_of_value(*address)),
+                    kind: CallKind::Direct,
+                }),
+                _ if metadata_calls => {}
+                _ => out.push(CallEdge {
+                    from: address_of(instruction),
+                    to: None,
+                    kind: CallKind::Indirect,
+                }),
             }
         }
     }
@@ -299,8 +324,14 @@ mod tests {
     use inst_model::{InstructionSet, MetadataKind, MetadataRef, OperandAccess, OperandEntry};
 
     fn insn(address: u64, control_flow: ControlFlow) -> Instruction {
-        Instruction::new(Address::Virtual(address), 4, InstructionSet::X86_64, "op", 0)
-            .with_control_flow(control_flow)
+        Instruction::new(
+            Address::Virtual(address),
+            4,
+            InstructionSet::X86_64,
+            "op",
+            0,
+        )
+        .with_control_flow(control_flow)
     }
 
     #[test]
@@ -333,25 +364,20 @@ mod tests {
 
     #[test]
     fn names_managed_functions_from_metadata_and_records_external_calls() {
-        let method_call = Instruction::new(
-            Address::MethodOffset(0),
-            1,
-            InstructionSet::Clr,
-            "call",
-            0,
-        )
-        .with_control_flow(ControlFlow::Call {
-            target: Target::Direct(Address::MethodOffset(0x40)),
-        })
-        .with_operand(OperandEntry::explicit(
-            Operand::MetadataRef(MetadataRef {
-                kind: MetadataKind::Method,
-                token: 0x0A000001,
-                name: Some("System.Console::WriteLine".into()),
-                owner: None,
-            }),
-            OperandAccess::READ,
-        ));
+        let method_call =
+            Instruction::new(Address::MethodOffset(0), 1, InstructionSet::Clr, "call", 0)
+                .with_control_flow(ControlFlow::Call {
+                    target: Target::Direct(Address::MethodOffset(0x40)),
+                })
+                .with_operand(OperandEntry::explicit(
+                    Operand::MetadataRef(MetadataRef {
+                        kind: MetadataKind::Method,
+                        token: 0x0A000001,
+                        name: Some("System.Console::WriteLine".into()),
+                        owner: None,
+                    }),
+                    OperandAccess::READ,
+                ));
         let ret = Instruction::new(Address::MethodOffset(5), 1, InstructionSet::Clr, "ret", 0)
             .with_control_flow(ControlFlow::Return);
         let callee = Instruction::new(
@@ -369,5 +395,67 @@ mod tests {
         // which lies outside the analyzed set.
         assert_eq!(graph.callees_of(0), [1]);
         assert_eq!(graph.external_calls.len(), 1);
+    }
+
+    #[test]
+    fn cold_block_after_ret_stays_in_same_function() {
+        let insns = vec![
+            insn(0x1000, ControlFlow::Sequential),
+            insn(
+                0x1002,
+                ControlFlow::Branch {
+                    target: Target::Direct(Address::Virtual(0x1008)),
+                    condition: inst_model::Condition::Conditional,
+                },
+            ),
+            insn(0x1004, ControlFlow::Return),
+            insn(0x1008, ControlFlow::Sequential),
+            insn(0x100a, ControlFlow::Return),
+        ];
+        let funcs = identify_functions(&insns);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[0].end, 0x100a);
+        assert_eq!(funcs[0].instruction_count, 5);
+    }
+
+    #[test]
+    fn call_target_starts_a_new_function() {
+        let insns = vec![
+            insn(0x1000, ControlFlow::Sequential),
+            insn(
+                0x1002,
+                ControlFlow::Call {
+                    target: Target::Direct(Address::Virtual(0x1010)),
+                },
+            ),
+            insn(0x1004, ControlFlow::Return),
+            insn(0x1010, ControlFlow::Sequential),
+            insn(0x1012, ControlFlow::Return),
+        ];
+        let funcs = identify_functions(&insns);
+        assert_eq!(funcs.len(), 2);
+        assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[1].start, 0x1010);
+    }
+
+    #[test]
+    fn internal_branch_targets_do_not_split_a_function() {
+        let insns = vec![
+            insn(0x1000, ControlFlow::Sequential),
+            insn(
+                0x1002,
+                ControlFlow::Branch {
+                    target: Target::Direct(Address::Virtual(0x1004)),
+                    condition: inst_model::Condition::Conditional,
+                },
+            ),
+            insn(0x1004, ControlFlow::Return),
+        ];
+        let funcs = identify_functions(&insns);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[0].end, 0x1004);
+        assert_eq!(funcs[0].instruction_count, 3);
     }
 }
