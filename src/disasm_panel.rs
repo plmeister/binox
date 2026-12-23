@@ -4,7 +4,8 @@
 //! a chosen section in full with Capstone, and lets the user label addresses and
 //! write notes about how code is used. Labels are keyed by virtual address so
 //! every branch that reaches the address shows the same label; annotations are
-//! saved beside the original file as `<file>.binox.json`.
+//! saved beside the original file as `<file>.binox.json`. A CFG graph view
+//! renders basic blocks as boxes linked by branch/fallthrough edges.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -83,6 +84,9 @@ pub struct DisasmPanel {
     overlays: Rc<Vec<RowOverlay>>,
     /// Instruction-density bins for the current section.
     density_bins: Rc<Vec<DensityBin>>,
+    /// Cached control-flow graph for the current section, when viewing graph.
+    graph: Rc<Option<graph::CfgGraph>>,
+    show_graph: bool,
     show_categories: bool,
     show_stack_depth: bool,
     show_functions: bool,
@@ -156,6 +160,8 @@ impl DisasmPanel {
             refs: Rc::new(BTreeMap::new()),
             overlays: Rc::new(Vec::new()),
             density_bins: Rc::new(Vec::new()),
+            graph: Rc::new(None),
+            show_graph: false,
             show_categories: false,
             show_stack_depth: false,
             show_functions: true,
@@ -296,6 +302,7 @@ impl DisasmPanel {
                 );
                 self.overlays = Rc::new(overlays);
                 self.density_bins = Rc::new(bins);
+                self.graph = Rc::new(graph::build_graph(&self.rows));
                 self.error = None;
                 if self.selected_row >= self.rows.len() {
                     self.selected_row = 0;
@@ -405,6 +412,7 @@ fn analyze_rows(rows: &[ListingRow], base: u64, len: u64) -> (Vec<RowOverlay>, V
 
 mod actions;
 mod editor;
+mod graph;
 mod render;
 #[cfg(test)]
 mod tests;

@@ -148,6 +148,38 @@ impl Render for DisasmPanel {
                     .text_size(px(9.5))
                     .font_semibold()
                     .text_color(rgb(theme::FAINT))
+                    .child("VIEW"),
+            )
+            .child(
+                Button::new("view-listing")
+                    .xsmall()
+                    .ghost()
+                    .label("Listing")
+                    .selected(!self.show_graph)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_graph = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("view-graph")
+                    .xsmall()
+                    .ghost()
+                    .label("CFG Graph")
+                    .selected(self.show_graph)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_graph = true;
+                        cx.notify();
+                    })),
+            )
+            .when(!self.show_graph, |el| el
+            .child(
+                div()
+                    .pl_2()
+                    .pr_1()
+                    .text_size(px(9.5))
+                    .font_semibold()
+                    .text_color(rgb(theme::FAINT))
                     .child("OVERLAYS"),
             )
             .child(
@@ -193,7 +225,7 @@ impl Render for DisasmPanel {
                         this.show_density = !this.show_density;
                         cx.notify();
                     })),
-            );
+            ));
 
         let density_strip = if self.show_density && !self.density_bins.is_empty() {
             let max_density = self
@@ -276,7 +308,9 @@ impl Render for DisasmPanel {
         let show_categories = self.show_categories;
         let show_stack_depth = self.show_stack_depth;
         let show_functions = self.show_functions;
-        let body = if let Some(err) = &self.error {
+        let body = if self.show_graph {
+            self.render_graph(cx)
+        } else if let Some(err) = &self.error {
             div()
                 .p_3()
                 .text_size(px(11.0))

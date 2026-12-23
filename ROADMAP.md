@@ -78,6 +78,7 @@ independent of any particular architecture or view.
 - [x] Code/data classification for hex views: bytes that decode as instructions vs data (instruction density / iset classification).
 - [x] Instruction-density heatmaps from classification counts.
 - [x] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
+- [x] CFG graph view in the disassembly tab: basic blocks rendered as boxes containing assembly, linked by branch/fallthrough edges.
 
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
