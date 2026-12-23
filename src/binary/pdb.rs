@@ -7,6 +7,8 @@
 //! symbols (`S_PUB32`, `S_GPROC32`/`S_LPROC32`, `S_GDATA32`/`S_LDATA32`,
 //! `S_GTHREAD32`/`S_LTHREAD32`) mapped to image RVAs.
 
+use std::io::Read;
+
 use super::{BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
 
 const MSF_MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
@@ -130,10 +132,25 @@ fn parse_portable(
         return Ok(None);
     }
     let buf = read(0, total);
-    if buf.len() < 20 || read_u32(&buf, 0, true)? != 0x424A_5342 {
+    let Some(info) = parse_portable_bytes(&buf)? else {
+        return Ok(None);
+    };
+    Ok(Some(BinaryInfo {
+        format: BinaryFormat::PortablePdb,
+        sections: Vec::new(),
+        symbols: Vec::new(),
+        clr: None,
+        java: None,
+        pdb: Some(info),
+    }))
+}
+
+/// Parse a standalone portable PDB image (metadata root `BSJB`, `#Pdb` stream).
+fn parse_portable_bytes(buf: &[u8]) -> Result<Option<PdbInfo>, String> {
+    if buf.len() < 20 || read_u32(buf, 0, true)? != 0x424A_5342 {
         return Ok(None);
     }
-    let version_len = read_u32(&buf, 12, true)? as usize;
+    let version_len = read_u32(buf, 12, true)? as usize;
     let version_end = 16usize
         .checked_add(version_len)
         .ok_or_else(|| "portable PDB version length overflow".to_string())?;
@@ -144,15 +161,15 @@ fn parse_portable(
     if streams_at + 4 > buf.len() {
         return Err("truncated portable PDB stream header".into());
     }
-    let count = read_u16(&buf, streams_at + 2, true)? as usize;
+    let count = read_u16(buf, streams_at + 2, true)? as usize;
     let mut pos = streams_at + 4;
     let mut streams = Vec::with_capacity(count.min(64));
     for _ in 0..count {
         if pos + 8 > buf.len() {
             return Err("truncated portable PDB stream header".into());
         }
-        let offset = read_u32(&buf, pos, true)? as usize;
-        let size = read_u32(&buf, pos + 4, true)? as usize;
+        let offset = read_u32(buf, pos, true)? as usize;
+        let size = read_u32(buf, pos + 4, true)? as usize;
         let name_start = pos + 8;
         let Some(name_len) = buf[name_start..].iter().position(|&b| b == 0) else {
             return Err("unterminated portable PDB stream name".into());
@@ -166,20 +183,122 @@ fn parse_portable(
         // Plain CLI metadata also starts with BSJB but has no `#Pdb` stream.
         return Ok(None);
     }
-    let tables = find_stream(&buf, &streams, "#~")
-        .or_else(|| find_stream(&buf, &streams, "#-"))
+    let tables = find_stream(buf, &streams, "#~")
+        .or_else(|| find_stream(buf, &streams, "#-"))
         .ok_or_else(|| "portable PDB has no table stream".to_string())?;
-    let blob = find_stream(&buf, &streams, "#Blob")
+    let blob = find_stream(buf, &streams, "#Blob")
         .ok_or_else(|| "portable PDB has no #Blob stream".to_string())?;
-    let info = parse_portable_tables(tables, blob)?;
-    Ok(Some(BinaryInfo {
-        format: BinaryFormat::PortablePdb,
-        sections: Vec::new(),
-        symbols: Vec::new(),
-        clr: None,
-        java: None,
-        pdb: Some(info),
-    }))
+    Ok(Some(parse_portable_tables(tables, blob)?))
+}
+
+/// Extract an embedded portable PDB from a PE image's debug directory
+/// (IMAGE_DEBUG_TYPE_EMBEDDED_PORTABLE_PDB = 17). The payload starts with
+/// `MPDB`, a u32 uncompressed size, then raw DEFLATE-compressed metadata.
+pub fn parse_embedded_portable(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    sections: &[Section],
+) -> Result<Option<PdbInfo>, String> {
+    let Some((debug_rva, debug_size)) = pe_debug_directory(read) else {
+        return Ok(None);
+    };
+    let Some(debug_offset) = rva_to_offset(sections, debug_rva) else {
+        return Ok(None);
+    };
+    if debug_size == 0 || debug_size > 16 * 1024 * 1024 || debug_offset >= len {
+        return Ok(None);
+    }
+    let table = read(debug_offset, debug_size as usize);
+    let mut pos = 0usize;
+    while pos + 28 <= table.len() {
+        let entry = &table[pos..pos + 28];
+        let kind = read_u32(entry, 12, true)?;
+        if kind == 17 {
+            let size = read_u32(entry, 16, true)? as usize;
+            let rva = read_u32(entry, 20, true)? as u64;
+            let raw_ptr = read_u32(entry, 24, true)? as usize;
+            let offset = if raw_ptr != 0 {
+                raw_ptr as u64
+            } else {
+                match rva_to_offset(sections, rva) {
+                    Some(offset) => offset,
+                    None => {
+                        pos += 28;
+                        continue;
+                    }
+                }
+            };
+            if size < 8 || size > 128 * 1024 * 1024 || offset >= len {
+                pos += 28;
+                continue;
+            }
+            let data = read(offset, size);
+            if data.len() < 8 || &data[..4] != b"MPDB" {
+                pos += 28;
+                continue;
+            }
+            let expected = read_u32(&data, 4, true)? as usize;
+            if expected > MAX_PDB_BYTES as usize {
+                return Err(format!("embedded portable PDB size {expected} is too large"));
+            }
+            let mut decoder = flate2::read::DeflateDecoder::new(&data[8..]);
+            let mut decompressed = Vec::with_capacity(expected);
+            decoder
+                .take(MAX_PDB_BYTES + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|err| format!("embedded portable PDB decompression failed: {err}"))?;
+            if decompressed.len() > MAX_PDB_BYTES as usize {
+                return Err("embedded portable PDB exceeds size limit".into());
+            }
+            if let Some(info) = parse_portable_bytes(&decompressed)? {
+                return Ok(Some(info));
+            }
+            return Ok(None);
+        }
+        pos += 28;
+    }
+    Ok(None)
+}
+
+/// Locate the PE debug data directory (entry 6).
+fn pe_debug_directory(read: &dyn Fn(u64, usize) -> Vec<u8>) -> Option<(u64, u64)> {
+    let dos = read(0, 0x40);
+    if !super::pe::looks_like_mz(&dos) {
+        return None;
+    }
+    let e_lfanew = read_u32(&dos, 0x3C, true).ok()? as u64;
+    if read(e_lfanew, 4) != b"PE\0\0" {
+        return None;
+    }
+    let coff_at = e_lfanew.checked_add(4)?;
+    let coff = read(coff_at, 20);
+    let optional_size = read_u16(&coff, 16, true).ok()? as u64;
+    let optional_at = coff_at.checked_add(20)?;
+    let optional = read(optional_at, optional_size as usize);
+    let magic = read_u16(&optional, 0, true).ok()?;
+    let (count_at, dirs_at) = match magic {
+        0x10B => (92usize, 96usize),
+        0x20B => (108usize, 112usize),
+        _ => return None,
+    };
+    let count = read_u32(&optional, count_at, true).ok()? as usize;
+    if count <= 6 {
+        return None;
+    }
+    let entry = dirs_at.checked_add(6 * 8)?;
+    let rva = read_u32(&optional, entry, true).ok()? as u64;
+    let size = read_u32(&optional, entry + 4, true).ok()? as u64;
+    (rva != 0 && size != 0).then_some((rva, size))
+}
+
+fn rva_to_offset(sections: &[Section], rva: u64) -> Option<u64> {
+    sections.iter().find_map(|section| {
+        if rva >= section.address && rva < section.address.saturating_add(section.size) {
+            Some(section.offset + (rva - section.address))
+        } else {
+            None
+        }
+    })
 }
 
 fn find_stream<'a>(
@@ -1199,5 +1318,69 @@ mod tests {
         assert_eq!(pdb.sections[1].name, ".data");
         assert_eq!(pdb.sections[1].address, 0x2000);
         assert!(!pdb.sections[1].executable);
+    }
+
+    fn embedded_pe_fixture() -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let portable = portable_pdb_fixture();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&portable).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"MPDB");
+        payload.extend_from_slice(&(portable.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&compressed);
+
+        let data_rva = 0x1000u32;
+        let data_off = 0x200usize;
+        let mut section_data = vec![0u8; 28];
+        section_data.extend_from_slice(&payload);
+        section_data[12..16].copy_from_slice(&17u32.to_le_bytes());
+        section_data[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        section_data[20..24].copy_from_slice(&(data_rva + 28).to_le_bytes());
+        section_data[24..28].copy_from_slice(&((data_off + 28) as u32).to_le_bytes());
+
+        let mut bytes = vec![0u8; data_off + section_data.len()];
+        bytes[..2].copy_from_slice(b"MZ");
+        let e_lfanew = 0x80u32;
+        bytes[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes());
+        let optional = coff + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+        bytes[optional + 92..optional + 96].copy_from_slice(&16u32.to_le_bytes());
+        let debug_entry = optional + 96 + 6 * 8;
+        bytes[debug_entry..debug_entry + 4].copy_from_slice(&data_rva.to_le_bytes());
+        bytes[debug_entry + 4..debug_entry + 8].copy_from_slice(&28u32.to_le_bytes());
+        let table = optional + 0xE0;
+        bytes[table..table + 6].copy_from_slice(b".rdata");
+        bytes[table + 8..table + 12].copy_from_slice(&(section_data.len() as u32).to_le_bytes());
+        bytes[table + 12..table + 16].copy_from_slice(&data_rva.to_le_bytes());
+        bytes[table + 16..table + 20].copy_from_slice(&(section_data.len() as u32).to_le_bytes());
+        bytes[table + 20..table + 24].copy_from_slice(&(data_off as u32).to_le_bytes());
+        bytes[table + 36..table + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        bytes[data_off..data_off + section_data.len()].copy_from_slice(&section_data);
+        bytes
+    }
+
+    #[test]
+    fn parses_embedded_portable_pdb_in_pe() {
+        let fixture = embedded_pe_fixture();
+        let info = BinaryInfo::parse(&fixture).unwrap().unwrap();
+        assert_eq!(info.format, BinaryFormat::Pe32);
+        assert!(info.clr.is_none());
+        let pdb = info.pdb.expect("embedded portable PDB");
+        assert_eq!(pdb.kind, PdbKind::Portable);
+        assert_eq!(pdb.documents.len(), 1);
+        assert_eq!(pdb.documents[0].path, "src/Program.cs");
+        let method = pdb.method_info(1).expect("method 1 debug info");
+        assert_eq!(method.points.len(), 3);
+        assert_eq!(method.points[1].il_offset, 4);
+        assert_eq!(method.points[1].start_line, 11);
     }
 }

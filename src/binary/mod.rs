@@ -153,6 +153,9 @@ pub fn parse_file(
         if let Some(clr) = clr::parse_file(len, read, &info.sections)? {
             info.clr = Some(clr);
         }
+        if let Ok(Some(pdb)) = pdb::parse_embedded_portable(len, read, &info.sections) {
+            info.pdb = Some(pdb);
+        }
         return Ok(Some(info));
     }
     if pdb::looks_like_native(&head) || pdb::looks_like_portable(&head) {

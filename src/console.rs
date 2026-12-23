@@ -216,16 +216,23 @@ impl Console {
             && let Some(clr) = info.as_ref().and_then(|info| info.clr.as_ref())
             && !clr.methods.is_empty()
         {
-            let sibling_pdb = self.path.as_ref().and_then(|path| {
-                let pdb_path = path.with_extension("pdb");
-                let bytes = std::fs::read(&pdb_path).ok()?;
-                match binary::BinaryInfo::parse(&bytes) {
-                    Ok(Some(info)) if info.pdb.is_some() => Some((pdb_path, info)),
-                    _ => None,
-                }
-            });
+            let embedded_pdb = info.as_ref().and_then(|info| info.pdb.as_ref());
+            let sibling_pdb = if embedded_pdb.is_none() {
+                self.path.as_ref().and_then(|path| {
+                    let pdb_path = path.with_extension("pdb");
+                    let bytes = std::fs::read(&pdb_path).ok()?;
+                    match binary::BinaryInfo::parse(&bytes) {
+                        Ok(Some(info)) if info.pdb.is_some() => Some((pdb_path, info)),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             println!("== CLR assembly: {} methods ==", clr.methods.len());
-            if let Some((pdb_path, _)) = &sibling_pdb {
+            if embedded_pdb.is_some() {
+                println!("source PDB: embedded");
+            } else if let Some((pdb_path, _)) = &sibling_pdb {
                 println!("source PDB: {}", pdb_path.display());
             }
             for method in &clr.methods {
@@ -247,7 +254,11 @@ impl Console {
                 resolve_tokens(&mut instructions, &clr.token_names);
                 let mut names = BTreeMap::new();
                 names.insert(0u64, method.name.clone());
-                if let Some(pdb) = sibling_pdb.as_ref().and_then(|(_, info)| info.pdb.as_ref()) {
+                if let Some(pdb) = embedded_pdb.or_else(|| {
+                    sibling_pdb
+                        .as_ref()
+                        .and_then(|(_, info)| info.pdb.as_ref())
+                }) {
                     let rid = method.token & 0x00FF_FFFF;
                     if let Some(debug) = pdb.method_info(rid) {
                         println!("  source:");
