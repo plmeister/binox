@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::annotations::{Annotations, Location};
+use crate::binary::Symbol;
 
 use super::{Arch, Instruction, InstructionExt, disassemble};
 
@@ -34,13 +35,26 @@ impl Listing {
     }
 }
 
-/// Build a listing for `bytes` mapped at `address`.
+/// Build a listing for `bytes` mapped at `address` without binary symbols.
 pub fn build(
     arch: Arch,
     bytes: &[u8],
     address: u64,
     max_instructions: usize,
     annotations: &Annotations,
+) -> Result<Listing, String> {
+    build_with_symbols(arch, bytes, address, max_instructions, annotations, &[])
+}
+
+/// Build a listing for `bytes` mapped at `address`, using binary symbols as
+/// labels (user annotations still override them).
+pub fn build_with_symbols(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    max_instructions: usize,
+    annotations: &Annotations,
+    symbols: &[Symbol],
 ) -> Result<Listing, String> {
     let instructions = disassemble(arch, bytes, address, max_instructions)?;
     let end = address.saturating_add(bytes.len() as u64);
@@ -63,11 +77,23 @@ pub fn build(
         branches.push(target);
     }
 
-    // Auto labels for branch targets; user labels override them.
+    // Auto labels for branch targets; symbols replace auto labels, then user
+    // annotations override both.
     let mut labels: BTreeMap<u64, String> = targets
         .iter()
         .map(|&target| (target, format!("loc_{target:X}")))
         .collect();
+    for symbol in symbols {
+        if symbol.address < address || symbol.address >= end || symbol.name.is_empty() {
+            continue;
+        }
+        let replace = labels
+            .get(&symbol.address)
+            .is_none_or(|existing| existing.starts_with("loc_"));
+        if replace {
+            labels.insert(symbol.address, symbol.name.clone());
+        }
+    }
     for (address, label) in annotations.virtual_labels() {
         labels.insert(address, label.to_string());
     }
@@ -156,6 +182,52 @@ mod tests {
             annotated.rows[4].note.as_deref(),
             Some("falls through to the epilogue")
         );
+    }
+
+    #[test]
+    fn function_symbols_become_labels_and_user_annotations_override_them() {
+        use crate::binary::{Symbol, SymbolKind};
+        let bytes = [0xEB, 0x03, 0x90, 0x90, 0x90, 0xC3];
+        let symbols = vec![
+            Symbol {
+                name: "entry".into(),
+                address: 0x1000,
+                size: 6,
+                kind: SymbolKind::Function,
+            },
+            Symbol {
+                name: "helper".into(),
+                address: 0x1005,
+                size: 1,
+                kind: SymbolKind::Function,
+            },
+        ];
+        let listing = build_with_symbols(
+            Arch::X86_64,
+            &bytes,
+            0x1000,
+            16,
+            &Annotations::default(),
+            &symbols,
+        )
+        .unwrap();
+        assert_eq!(listing.rows[0].label.as_deref(), Some("entry"));
+        assert_eq!(listing.rows[0].target_label.as_deref(), Some("helper"));
+        assert_eq!(listing.rows[4].label.as_deref(), Some("helper"));
+
+        let mut annotations = Annotations::default();
+        annotations.set_label(Location::va(0x1005), "done");
+        let annotated = build_with_symbols(
+            Arch::X86_64,
+            &bytes,
+            0x1000,
+            16,
+            &annotations,
+            &symbols,
+        )
+        .unwrap();
+        assert_eq!(annotated.rows[0].target_label.as_deref(), Some("done"));
+        assert_eq!(annotated.rows[4].label.as_deref(), Some("done"));
     }
 
     #[test]

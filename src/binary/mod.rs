@@ -4,7 +4,9 @@
 //! Parsing is intentionally read-only and bounds-checked; malformed headers
 //! return an error instead of panicking.
 
+pub mod clr;
 pub mod elf;
+pub mod java;
 pub mod pe;
 
 /// Container format of an open file.
@@ -14,6 +16,7 @@ pub enum BinaryFormat {
     Elf64,
     Pe32,
     Pe32Plus,
+    JavaClass,
 }
 
 impl BinaryFormat {
@@ -23,6 +26,7 @@ impl BinaryFormat {
             BinaryFormat::Elf64 => "ELF64",
             BinaryFormat::Pe32 => "PE32",
             BinaryFormat::Pe32Plus => "PE32+",
+            BinaryFormat::JavaClass => "Java class",
         }
     }
 }
@@ -62,11 +66,34 @@ pub fn raw_section(len: u64) -> Section {
     }
 }
 
+/// What a named symbol refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Function,
+    Object,
+    Other,
+}
+
+/// A named address imported from a symbol/export table or managed metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub address: u64,
+    pub size: u64,
+    pub kind: SymbolKind,
+}
+
 /// Parsed view of a binary file.
 #[derive(Clone, Debug)]
 pub struct BinaryInfo {
     pub format: BinaryFormat,
     pub sections: Vec<Section>,
+    /// Named functions/objects from ELF/PE symbol or export tables.
+    pub symbols: Vec<Symbol>,
+    /// Parsed CLI metadata and IL method bodies, when the PE contains a CLR header.
+    pub clr: Option<clr::ClrInfo>,
+    /// Parsed Java class metadata and method bytecode, when the file is a class.
+    pub java: Option<java::JavaInfo>,
 }
 
 impl BinaryInfo {
@@ -109,8 +136,17 @@ pub fn parse_file(
     if head.starts_with(b"\x7fELF") {
         return elf::parse_file(len, read);
     }
+    if java::looks_like_class(&head) {
+        return java::parse_file(len, read);
+    }
     if pe::looks_like_mz(&head) {
-        return pe::parse_file(len, read);
+        let Some(mut info) = pe::parse_file(len, read)? else {
+            return Ok(None);
+        };
+        if let Some(clr) = clr::parse_file(len, read, &info.sections)? {
+            info.clr = Some(clr);
+        }
+        return Ok(Some(info));
     }
     Ok(None)
 }
@@ -177,6 +213,9 @@ mod tests {
     fn code_sections_are_listed_first() {
         let info = BinaryInfo {
             format: BinaryFormat::Elf64,
+            symbols: Vec::new(),
+            clr: None,
+            java: None,
             sections: vec![
                 Section {
                     name: ".data".into(),

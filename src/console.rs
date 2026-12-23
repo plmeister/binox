@@ -20,7 +20,8 @@ use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
 use crate::disasm::{self, InstructionExt};
 use inst_analysis::{
-    BlockId, ReferenceKind, ResolvedConstant, analyze_program, build_cfg, build_xrefs,
+    BlockId, ReferenceKind, ResolvedConstant, analyze_program_with_names, build_cfg,
+    build_xrefs,
 };
 
 struct Console {
@@ -181,8 +182,103 @@ impl Console {
         };
         let len = buffer.len();
         let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
-        let sections = match parsed {
-            Ok(Some(info)) => {
+        let info = match parsed {
+            Ok(info) => info,
+            Err(err) => {
+                println!("Could not parse binary: {err}");
+                return;
+            }
+        };
+
+        // .NET assemblies: analyze each method's IL extracted from metadata.
+        if arch == disasm::Arch::Clr
+            && let Some(clr) = info.as_ref().and_then(|info| info.clr.as_ref())
+            && !clr.methods.is_empty()
+        {
+            println!("== CLR assembly: {} methods ==", clr.methods.len());
+            for method in &clr.methods {
+                let mut instructions = match disasm::disassemble(
+                    disasm::Arch::Clr,
+                    &method.il,
+                    0,
+                    max_instructions,
+                ) {
+                    Ok(instructions) => instructions,
+                    Err(err) => {
+                        println!("== {} @ {:#x}: disassembly failed: {err} ==", method.name, method.rva);
+                        continue;
+                    }
+                };
+                if instructions.is_empty() {
+                    continue;
+                }
+                resolve_tokens(&mut instructions, &clr.token_names);
+                let mut names = BTreeMap::new();
+                names.insert(0u64, method.name.clone());
+                print_analysis(
+                    &format!("{} [RVA {:#x}]", method.name, method.rva),
+                    0,
+                    method.il.len(),
+                    &instructions,
+                    focus,
+                    &names,
+                );
+            }
+            return;
+        }
+
+        // Java class files: analyze each method's Code attribute bytecode.
+        if arch == disasm::Arch::Jvm
+            && let Some(java) = info.as_ref().and_then(|info| info.java.as_ref())
+            && !java.methods.is_empty()
+        {
+            println!("== Java class {}: {} methods ==", java.class_name, java.methods.len());
+            for method in &java.methods {
+                let mut instructions = match disasm::disassemble(
+                    disasm::Arch::Jvm,
+                    &method.code,
+                    0,
+                    max_instructions,
+                ) {
+                    Ok(instructions) => instructions,
+                    Err(err) => {
+                        println!(
+                            "== {} @ {:#x}: disassembly failed: {err} ==",
+                            method.name, method.code_offset
+                        );
+                        continue;
+                    }
+                };
+                if instructions.is_empty() {
+                    continue;
+                }
+                resolve_tokens(&mut instructions, &java.token_names);
+                let mut names = BTreeMap::new();
+                names.insert(0u64, method.name.clone());
+                print_analysis(
+                    &format!("{} [file {:#x}]", method.name, method.code_offset),
+                    0,
+                    method.code.len(),
+                    &instructions,
+                    focus,
+                    &names,
+                );
+            }
+            return;
+        }
+
+        let symbols = info
+            .as_ref()
+            .map(|info| info.symbols.clone())
+            .unwrap_or_default();
+        let mut symbol_names: BTreeMap<u64, String> = BTreeMap::new();
+        for symbol in &symbols {
+            symbol_names
+                .entry(symbol.address)
+                .or_insert_with(|| symbol.name.clone());
+        }
+        let sections = match info {
+            Some(info) => {
                 let mut executable: Vec<_> = info
                     .sections
                     .into_iter()
@@ -195,12 +291,11 @@ impl Console {
                     executable
                 }
             }
-            Ok(None) => vec![binary::raw_section(len)],
-            Err(err) => {
-                println!("Could not parse binary: {err}");
-                return;
-            }
+            None => vec![binary::raw_section(len)],
         };
+        if !symbol_names.is_empty() {
+            println!("symbols: {}", symbol_names.len());
+        }
         for section in sections {
             let size = section.size.min(8 * 1024 * 1024) as usize;
             let bytes = buffer.slice(section.offset, size);
@@ -215,7 +310,15 @@ impl Console {
             if instructions.is_empty() {
                 continue;
             }
-            print_analysis(&section.name, section.address, size, &instructions, focus);
+            let names: BTreeMap<u64, String> = symbol_names
+                .iter()
+                .filter(|(address, _)| {
+                    **address >= section.address
+                        && **address < section.address.saturating_add(section.size)
+                })
+                .map(|(address, name)| (*address, name.clone()))
+                .collect();
+            print_analysis(&section.name, section.address, size, &instructions, focus, &names);
         }
     }
 
@@ -254,19 +357,91 @@ fn constant_summary(constant: &ResolvedConstant) -> String {
     format!("{source}={:#x}", constant.value)
 }
 
+fn resolve_tokens(
+    instructions: &mut [inst_model::Instruction],
+    token_names: &BTreeMap<u32, String>,
+) {
+    for instruction in instructions {
+        let mut resolved: Vec<(u32, String)> = Vec::new();
+        for entry in &mut instruction.operands {
+            if let inst_model::Operand::MetadataRef(meta) = &mut entry.operand
+                && meta.name.is_none()
+                && let Some(name) = token_names.get(&meta.token)
+            {
+                meta.name = Some(name.as_str().into());
+                resolved.push((meta.token, name.clone()));
+            }
+        }
+        if resolved.is_empty() {
+            continue;
+        }
+        let mut text = instruction.text();
+        for (token, name) in resolved {
+            text = replace_token_text(&text, &format!("0x{token:08X}"), &name);
+            text = replace_token_text(&text, &format!("#{token}"), &name);
+        }
+        if let Some(new_text) = (!text.is_empty()).then_some(text) {
+            inst_decoders::set_syntax(instruction, new_text);
+        }
+    }
+}
+
+/// Replace a metadata token reference in rendered syntax without matching a
+/// longer decimal index (`#1` must not rewrite `#13`).
+fn replace_token_text(text: &str, needle: &str, replacement: &str) -> String {
+    if !text.contains(needle) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + needle.len()..];
+        if needle.starts_with('#') && after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            out.push_str(needle);
+        } else {
+            out.push_str(replacement);
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn metadata_name_at(
+    instructions: &[inst_model::Instruction],
+    address: u64,
+    token: u64,
+) -> Option<String> {
+    instructions
+        .iter()
+        .find(|instruction| addr_value(instruction.address) == address)?
+        .operands
+        .iter()
+        .find_map(|entry| match &entry.operand {
+            inst_model::Operand::MetadataRef(meta)
+                if meta.token as u64 == token && meta.name.is_some() =>
+            {
+                meta.name.as_ref().map(|name| name.to_string())
+            }
+            _ => None,
+        })
+}
+
 fn print_analysis(
     name: &str,
     base: u64,
     size: usize,
     instructions: &[inst_model::Instruction],
     focus: Option<u64>,
+    symbol_names: &BTreeMap<u64, String>,
 ) {
     println!(
         "== {name} @ {:#x} ({size} bytes, {} instructions) ==",
         base,
         instructions.len()
     );
-    let summary = analyze_program(instructions);
+    let summary = analyze_program_with_names(instructions, symbol_names);
     let categories: Vec<String> = summary
         .categories
         .iter()
@@ -342,7 +517,19 @@ fn print_analysis(
         println!("external calls ({}):", external.len());
         for edge in external.iter().take(16) {
             match edge.to {
-                Some(to) => println!("  from {:#x} -> {to:#x} ({:?})", edge.from, edge.kind),
+                Some(to) => {
+                    let name = if edge.kind == inst_analysis::CallKind::Metadata {
+                        metadata_name_at(instructions, edge.from, to).map(|name| format!("{name} "))
+                    } else {
+                        None
+                    };
+                    println!(
+                        "  from {:#x} -> {}{to:#x} ({:?})",
+                        edge.from,
+                        name.unwrap_or_default(),
+                        edge.kind
+                    );
+                }
                 None => println!("  from {:#x} -> indirect ({:?})", edge.from, edge.kind),
             }
         }

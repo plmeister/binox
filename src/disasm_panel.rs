@@ -24,7 +24,7 @@ use gpui_kit::*;
 
 use crate::annotations::{Annotations, Location};
 use crate::app_model::AppModel;
-use crate::binary::{self, BinaryFormat, Section, raw_section};
+use crate::binary::{self, BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{disassemble, Arch, InstructionExt};
 use crate::file_panel::FilePanel;
@@ -68,6 +68,8 @@ pub struct DisasmPanel {
     arch: Arch,
     format: Option<BinaryFormat>,
     sections: Vec<Section>,
+    /// Named functions/objects imported from the binary's symbol table.
+    symbols: Vec<Symbol>,
     show_all_sections: bool,
     selected_section: usize,
     address: u64,
@@ -149,6 +151,7 @@ impl DisasmPanel {
             arch,
             format: None,
             sections: Vec::new(),
+            symbols: Vec::new(),
             show_all_sections: false,
             selected_section: 0,
             address: 0,
@@ -198,6 +201,7 @@ impl DisasmPanel {
         match parsed {
             Ok(Some(info)) => {
                 self.format = Some(info.format);
+                self.symbols = info.symbols;
                 let mut sections: Vec<Section> = info
                     .sections
                     .into_iter()
@@ -212,10 +216,12 @@ impl DisasmPanel {
             }
             Ok(None) => {
                 self.format = None;
+                self.symbols = Vec::new();
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
             Err(err) => {
                 self.format = None;
+                self.symbols = Vec::new();
                 self.error = Some(err);
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
@@ -279,12 +285,13 @@ impl DisasmPanel {
 
     /// Re-decode the cached section bytes with the current arch and annotations.
     fn rebuild(&mut self) {
-        match listing::build(
+        match listing::build_with_symbols(
             self.arch,
             self.bytes.as_slice(),
             self.address,
             MAX_INSTRUCTIONS,
             &self.annotations,
+            &self.symbols,
         ) {
             Ok(listing) => {
                 let rows = listing.rows;
@@ -295,14 +302,16 @@ impl DisasmPanel {
                 self.row_strings = Rc::new(row_strings);
                 self.rows = Rc::new(rows);
                 self.refs = Rc::new(index_refs(&self.rows));
+                let symbol_names = symbol_names(&self.symbols);
                 let (overlays, bins) = analyze_rows(
                     &self.rows,
                     self.address,
                     self.bytes.len() as u64,
+                    &symbol_names,
                 );
                 self.overlays = Rc::new(overlays);
                 self.density_bins = Rc::new(bins);
-                self.graph = Rc::new(graph::build_graph(&self.rows));
+                self.graph = Rc::new(graph::build_graph(&self.rows, &symbol_names));
                 self.error = None;
                 if self.selected_row >= self.rows.len() {
                     self.selected_row = 0;
@@ -366,11 +375,26 @@ fn index_refs(rows: &[ListingRow]) -> BTreeMap<u64, Vec<usize>> {
     refs
 }
 
+fn symbol_names(symbols: &[Symbol]) -> BTreeMap<u64, String> {
+    let mut names = BTreeMap::new();
+    for symbol in symbols {
+        names
+            .entry(symbol.address)
+            .or_insert_with(|| symbol.name.clone());
+    }
+    names
+}
+
 /// Derive per-row analysis overlays and an instruction-density heatmap once
 /// per section, so all views reuse the same indexed results.
-fn analyze_rows(rows: &[ListingRow], base: u64, len: u64) -> (Vec<RowOverlay>, Vec<DensityBin>) {
+fn analyze_rows(
+    rows: &[ListingRow],
+    base: u64,
+    len: u64,
+    symbol_names: &BTreeMap<u64, String>,
+) -> (Vec<RowOverlay>, Vec<DensityBin>) {
     let instructions: Vec<_> = rows.iter().map(|row| row.instruction.clone()).collect();
-    let summary = ProgramSummary::build(&instructions);
+    let summary = ProgramSummary::build_with_names(&instructions, symbol_names);
     let overlays = rows
         .iter()
         .enumerate()

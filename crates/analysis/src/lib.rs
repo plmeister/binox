@@ -34,7 +34,7 @@ pub use classification::{
 };
 pub use compare::{Comparison, Difference, InstructionShape, compare_sequences, instruction_shape};
 pub use constants::{ConstantSource, ResolvedConstant, resolve_constants, resolve_sequence};
-pub use functions::{Function, CallEdge, CallKind, CallGraph, FunctionCallEdge, identify_functions, call_edges, function_call_edges, function_containing};
+pub use functions::{Function, CallEdge, CallKind, CallGraph, FunctionCallEdge, identify_functions, identify_functions_with_names, call_edges, function_call_edges, function_containing};
 pub use cfg::{
     BasicBlock, BlockId, CallSite, Cfg, Edge, EdgeKind, FunctionCfg, build_cfg,
     build_function_cfgs, group_by_function,
@@ -54,4 +54,4 @@ pub use references::{
 pub use stack::{
     StackAccess, StackDirection, StackEffect, StackState, stack_effect, track_stack,
 };
-pub use summary::{ProgramSummary, analyze_program};
+pub use summary::{ProgramSummary, analyze_program, analyze_program_with_names};

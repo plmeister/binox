@@ -162,7 +162,10 @@ fn sample_cubic(
 }
 
 /// Build the graph model for a listing's decoded rows.
-pub(crate) fn build_graph(rows: &[ListingRow]) -> Option<CfgGraph> {
+pub(crate) fn build_graph(
+    rows: &[ListingRow],
+    symbol_names: &std::collections::BTreeMap<u64, String>,
+) -> Option<CfgGraph> {
     if rows.is_empty() {
         return None;
     }
@@ -171,7 +174,7 @@ pub(crate) fn build_graph(rows: &[ListingRow]) -> Option<CfgGraph> {
     if cfg.blocks.is_empty() {
         return None;
     }
-    let functions = inst_analysis::identify_functions(&instructions);
+    let functions = inst_analysis::identify_functions_with_names(&instructions, symbol_names);
 
     let block_count = cfg.blocks.len();
     let mut adjacency: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
@@ -538,7 +541,7 @@ mod tests {
         let bytes = [0x90, 0x74, 0x02, 0x90, 0xC3];
         let listing =
             listing::build(Arch::X86_64, &bytes, 0x1000, 16, &Annotations::default()).unwrap();
-        let graph = build_graph(&listing.rows).expect("graph");
+        let graph = build_graph(&listing.rows, &std::collections::BTreeMap::new()).expect("graph");
         assert!(!graph.nodes.is_empty());
         assert!(!graph.edges.is_empty());
         assert!(graph.width > 0.0 && graph.height > 0.0);
@@ -552,6 +555,6 @@ mod tests {
 
     #[test]
     fn empty_rows_produce_no_graph() {
-        assert!(build_graph(&[]).is_none());
+        assert!(build_graph(&[], &std::collections::BTreeMap::new()).is_none());
     }
 }

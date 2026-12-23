@@ -33,6 +33,8 @@ pub enum CallKind {
     Direct,
     /// Target is register/memory indirect.
     Indirect,
+    /// Target is a metadata token (managed method reference), not a code address.
+    Metadata,
 }
 
 /// One call edge from an instruction to its target.
@@ -68,7 +70,16 @@ pub struct CallGraph {
 impl CallGraph {
     /// Build the function list and call graph from decoded instructions.
     pub fn build(instructions: &[Instruction]) -> Self {
-        let functions = identify_functions(instructions);
+        Self::build_with_names(instructions, &BTreeMap::new())
+    }
+
+    /// Build the function list and call graph, naming functions from an
+    /// address -> symbol map where metadata does not supply a name.
+    pub fn build_with_names(
+        instructions: &[Instruction],
+        names: &BTreeMap<u64, String>,
+    ) -> Self {
+        let functions = identify_functions_with_names(instructions, names);
         let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut callees: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut external_calls = Vec::new();
@@ -76,6 +87,10 @@ impl CallGraph {
             let Some(from) = function_id_at(&functions, edge.from) else {
                 continue;
             };
+            if edge.kind == CallKind::Metadata {
+                external_calls.push(edge);
+                continue;
+            }
             match edge.to.and_then(|to| function_id_at(&functions, to)) {
                 Some(to) => {
                     callees.entry(from).or_default().insert(to);
@@ -157,14 +172,6 @@ fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
         if let Some(address) = direct_call_target(instruction) {
             out.insert(address);
         }
-        // Method metadata references (managed calls) also delimit functions.
-        for entry in &instruction.operands {
-            if let Operand::MetadataRef(meta) = &entry.operand
-                && meta.kind == MetadataKind::Method
-            {
-                out.insert(meta.token as u64);
-            }
-        }
     }
     out
 }
@@ -186,8 +193,16 @@ fn conditional_branch_targets(instructions: &[Instruction]) -> BTreeSet<u64> {
     out
 }
 
-/// Method name carried by a metadata reference at or near a function start.
-fn function_name(slice: &[Instruction], start: u64) -> String {
+/// Method name carried by a metadata reference at or near a function start,
+/// then a symbol-table name at the start address, else `sub_<addr>`.
+fn function_name(
+    slice: &[Instruction],
+    start: u64,
+    names: &BTreeMap<u64, String>,
+) -> String {
+    if let Some(name) = names.get(&start) {
+        return name.clone();
+    }
     for instruction in slice {
         for entry in &instruction.operands {
             if let Operand::MetadataRef(meta) = &entry.operand
@@ -209,6 +224,14 @@ fn function_id_at(functions: &[Function], address: u64) -> Option<u64> {
 
 /// Identify functions in a decoded instruction sequence.
 pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
+    identify_functions_with_names(instructions, &BTreeMap::new())
+}
+
+/// Identify functions, applying symbol names at function start addresses.
+pub fn identify_functions_with_names(
+    instructions: &[Instruction],
+    names: &BTreeMap<u64, String>,
+) -> Vec<Function> {
     if instructions.is_empty() {
         return Vec::new();
     }
@@ -216,10 +239,19 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
     let branch_targets = conditional_branch_targets(instructions);
     let mut starts: Vec<usize> = vec![0];
     for index in 1..instructions.len() {
-        let address = address_of(&instructions[index]);
-        let after_terminal =
-            is_terminal(&instructions[index - 1]) && !branch_targets.contains(&address);
-        if call_targets.contains(&address) || after_terminal {
+        let current = &instructions[index];
+        let address = address_of(current);
+        let previous = &instructions[index - 1];
+        // Runs of traps are padding between functions (e.g. Go's `int3`),
+        // not separate one-instruction functions.
+        let padding_run = matches!(previous.control_flow, ControlFlow::Trap)
+            && matches!(current.control_flow, ControlFlow::Trap);
+        let after_terminal = is_terminal(previous)
+            && !branch_targets.contains(&address)
+            && !padding_run;
+        // Imported function symbols delimit functions even without calls.
+        let symbol_boundary = names.contains_key(&address);
+        if call_targets.contains(&address) || after_terminal || symbol_boundary {
             starts.push(index);
         }
     }
@@ -238,7 +270,7 @@ pub fn identify_functions(instructions: &[Instruction]) -> Vec<Function> {
         let start = address_of(slice.first().unwrap());
         out.push(Function {
             id: i as u64,
-            name: function_name(slice, start),
+            name: function_name(slice, start, names),
             start,
             end: address_of(slice.last().unwrap()),
             instruction_count: slice.len(),
@@ -264,7 +296,7 @@ pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
                 out.push(CallEdge {
                     from: address_of(instruction),
                     to: Some(meta.token as u64),
-                    kind: CallKind::Direct,
+                    kind: CallKind::Metadata,
                 });
             }
         }
@@ -309,7 +341,11 @@ pub fn function_call_edges(instructions: &[Instruction]) -> Vec<FunctionCallEdge
     let mut ordered = Vec::new();
     for edge in call_edges(instructions) {
         let from = function_id_at(&graph.functions, edge.from);
-        let to = edge.to.and_then(|t| function_id_at(&graph.functions, t));
+        let to = if edge.kind == CallKind::Metadata {
+            None
+        } else {
+            edge.to.and_then(|t| function_id_at(&graph.functions, t))
+        };
         if let Some(from) = from {
             ordered.push(FunctionCallEdge { from, to });
         }
@@ -437,6 +473,55 @@ mod tests {
         assert_eq!(funcs.len(), 2);
         assert_eq!(funcs[0].start, 0x1000);
         assert_eq!(funcs[1].start, 0x1010);
+    }
+
+    #[test]
+    fn symbol_names_start_functions_and_name_them() {
+        let insns = vec![
+            insn(0x1000, ControlFlow::Sequential),
+            insn(
+                0x1004,
+                ControlFlow::Call {
+                    target: Target::Direct(Address::Virtual(0x2000)),
+                },
+            ),
+            insn(0x1008, ControlFlow::Return),
+            insn(0x2000, ControlFlow::Return),
+        ];
+        let names = BTreeMap::from([
+            (0x1000, "caller".to_string()),
+            (0x1004, "callee".to_string()),
+            (0x2000, "external".to_string()),
+        ]);
+        let funcs = identify_functions_with_names(&insns, &names);
+        assert_eq!(funcs.len(), 3);
+        assert_eq!(funcs[0].name, "caller");
+        assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[1].name, "callee");
+        assert_eq!(funcs[1].start, 0x1004);
+        assert_eq!(funcs[2].name, "external");
+
+        let graph = CallGraph::build_with_names(&insns, &names);
+        assert_eq!(graph.callees_of(1), [2]);
+        assert_eq!(graph.callers_of(2), [1]);
+    }
+
+    #[test]
+    fn consecutive_traps_form_one_padding_function() {
+        let trap = |address| insn(address, ControlFlow::Trap);
+        let insns = vec![
+            insn(0x1000, ControlFlow::Return),
+            trap(0x1001),
+            trap(0x1002),
+            trap(0x1003),
+            insn(0x1004, ControlFlow::Return),
+        ];
+        let funcs = identify_functions(&insns);
+        assert_eq!(funcs.len(), 3);
+        assert_eq!(funcs[0].start, 0x1000);
+        assert_eq!(funcs[1].start, 0x1001);
+        assert_eq!(funcs[2].start, 0x1004);
+        assert_eq!(funcs[1].instruction_count, 3);
     }
 
     #[test]

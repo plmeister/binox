@@ -58,8 +58,19 @@ pub fn disassemble(
     }
 }
 
-/// Store exact rendered syntax (`"mnemonic operands"`) on an instruction.
-pub(crate) fn set_syntax(insn: &mut Instruction, text: String) {
+/// Store exact rendered syntax (`"mnemonic operands"`) on an instruction,
+/// replacing any syntax already present.
+pub fn set_syntax(insn: &mut Instruction, text: String) {
+    insn.extensions.retain(|ext| {
+        !matches!(
+            ext,
+            ArchExtension::Custom {
+                namespace,
+                tag,
+                ..
+            } if namespace.as_ref() == "decoder" && tag.as_ref() == "syntax"
+        )
+    });
     insn.extensions.push(ArchExtension::Custom {
         namespace: Arc::from("decoder"),
         tag: Arc::from("syntax"),

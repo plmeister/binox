@@ -84,7 +84,7 @@ fn analyze_rows_produces_categories_stack_and_function_overlays() {
         },
         row(0x1004, None),
     ];
-    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10);
+    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10, &std::collections::BTreeMap::new());
     assert_eq!(overlays.len(), 2);
     assert!(overlays[0].categories.contains(&inst_analysis::Category::Stack));
     assert_eq!(overlays[0].stack_depth, Some(-8));

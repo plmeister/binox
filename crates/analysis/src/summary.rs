@@ -34,11 +34,19 @@ pub struct ProgramSummary {
 impl ProgramSummary {
     /// Build all summaries for an instruction sequence in one pass.
     pub fn build(instructions: &[Instruction]) -> Self {
+        Self::build_with_names(instructions, &BTreeMap::new())
+    }
+
+    /// Build all summaries, naming functions from a symbol address map.
+    pub fn build_with_names(
+        instructions: &[Instruction],
+        names: &BTreeMap<u64, String>,
+    ) -> Self {
         let effects = analyze_sequence(instructions);
         let (stack_effects, stack_state) = track_stack(instructions);
         let constants = resolve_sequence(instructions);
         let categories = classify_sequence(instructions);
-        let call_graph = CallGraph::build(instructions);
+        let call_graph = CallGraph::build_with_names(instructions, names);
         Self {
             effects,
             stack_effects,
@@ -66,6 +74,14 @@ impl ProgramSummary {
 /// Build a combined summary for an instruction sequence.
 pub fn analyze_program(instructions: &[Instruction]) -> ProgramSummary {
     ProgramSummary::build(instructions)
+}
+
+/// Build a combined summary, naming functions from symbol addresses.
+pub fn analyze_program_with_names(
+    instructions: &[Instruction],
+    names: &BTreeMap<u64, String>,
+) -> ProgramSummary {
+    ProgramSummary::build_with_names(instructions, names)
 }
 
 #[cfg(test)]
