@@ -119,6 +119,71 @@ impl Render for ToolsPanel {
                 .text_color(rgb(theme::MUTED))
                 .child(text)
         };
+        // Symbols/imports from the active binary, clickable for navigation.
+        let symbol_entries: Vec<(SharedString, u64)> = {
+            let app = self.app.read(cx);
+            app.active_doc()
+                .and_then(|doc| {
+                    let panel = doc.panel.read(cx);
+                    let info = panel.binary_info.as_ref()?;
+                    let mut entries: Vec<(String, u64)> = Vec::new();
+                    for symbol in &info.symbols {
+                        if let Some(offset) = info
+                            .describe_address(symbol.address)
+                            .offset
+                        {
+                            entries.push((symbol.display_name().into_owned(), offset));
+                        }
+                    }
+                    for import in &info.imports {
+                        let address = import.stub.or(import.slot);
+                        if let Some(address) = address
+                            && let Some(offset) =
+                                info.describe_address(address).offset
+                        {
+                            entries.push((import.display_name().into_owned(), offset));
+                        }
+                    }
+                    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                    Some(
+                        entries
+                            .into_iter()
+                            .take(96)
+                            .map(|(name, offset)| (SharedString::from(name), offset))
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let mut symbols_row = h_flex().gap_1().items_center().flex_wrap();
+        if symbol_entries.is_empty() {
+            symbols_row = symbols_row.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme::FAINT))
+                    .child("No symbols or imports in the active binary"),
+            );
+        } else {
+            for (ix, (name, offset)) in symbol_entries.into_iter().enumerate() {
+                let root = self.root.clone();
+                let raw = format!("file:{offset:#x}");
+                symbols_row = symbols_row.child(
+                    Button::new(("tool-symbol", ix))
+                        .xsmall()
+                        .ghost()
+                        .label(format!("{name} @ {offset:#x}"))
+                        .tooltip("Jump the active hex tab to this symbol/import")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let root = root.clone();
+                            let raw = raw.clone();
+                            run_in_root(&root, window, cx, |root, window, cx| {
+                                root.goto_offset(&raw, window, cx);
+                            });
+                        })),
+                );
+            }
+        }
 
         panel_shell()
             .p_3()
@@ -249,6 +314,14 @@ impl Render for ToolsPanel {
                             .text_color(rgb(theme::FAINT))
                             .child("Del deletes · Ins inserts 0x00 · Tab switches HEX/ASCII · Shift+arrows selects"),
                     ),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(label("Symbols / imports (click to jump):"))
+                    .child(symbols_row),
             )
     }
 }

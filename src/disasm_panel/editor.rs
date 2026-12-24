@@ -69,6 +69,23 @@ pub(super) fn annotation_editor(panel: &DisasmPanel, cx: &mut Context<DisasmPane
                 .on_click(cx.listener(|this, _, _window, cx| this.nop_selected(cx))),
         )
         .child(
+            Button::new("disasm-jump-target")
+                .xsmall()
+                .ghost()
+                .label("Jump target")
+                .tooltip("Jump to the selected instruction's branch/call target")
+                .disabled(
+                    panel
+                        .rows
+                        .get(panel.selected_row)
+                        .and_then(|row| row.target)
+                        .is_none(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.goto_selected_target(window, cx)
+                })),
+        )
+        .child(
             Button::new("disasm-copy-addr")
                 .xsmall()
                 .ghost()

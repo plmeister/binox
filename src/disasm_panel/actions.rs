@@ -25,6 +25,60 @@ impl DisasmPanel {
         cx.notify();
     }
 
+    /// Jump to the selected instruction's branch/call target, switching
+    /// sections when the target lies outside the current one.
+    pub(super) fn goto_selected_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.rows.get(self.selected_row).and_then(|row| row.target) else {
+            self.status = "Selected instruction has no in-binary target".into();
+            cx.notify();
+            return;
+        };
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| row.instruction.address_u64() == target)
+        {
+            self.select_row(row, window, cx);
+            self.status = format!("Jumped to target {}", hex_offset(target)).into();
+            cx.notify();
+            return;
+        }
+        let target_section = self.sections.iter().enumerate().find_map(|(index, section)| {
+            let base = if section.address != 0 {
+                section.address
+            } else {
+                section.offset
+            };
+            (target >= base && target < base.saturating_add(section.size))
+                .then(|| (index, section.name.clone()))
+        });
+        if let Some((index, section_name)) = target_section {
+            if index != self.selected_section {
+                self.selected_section = index;
+                self.load_section(cx);
+            }
+            if let Some(row) = self
+                .rows
+                .iter()
+                .position(|row| row.instruction.address_u64() == target)
+            {
+                self.select_row(row, window, cx);
+                self.status = format!("Jumped to target {}", hex_offset(target)).into();
+            } else {
+                self.status = format!(
+                    "Target {} is in {} but not on a decoded instruction",
+                    hex_offset(target),
+                    section_name
+                )
+                .into();
+            }
+            cx.notify();
+            return;
+        }
+        self.status = format!("Target {} is outside mapped code sections", hex_offset(target)).into();
+        cx.notify();
+    }
+
     pub(super) fn apply_annotation(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.rows.get(self.selected_row) else {
             self.status = "Select an instruction row first".into();
