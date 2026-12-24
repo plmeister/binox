@@ -68,6 +68,7 @@ pub struct DisasmPanel {
     root: WeakEntity<Binox>,
     arch: Arch,
     format: Option<BinaryFormat>,
+    image_base: u64,
     sections: Vec<Section>,
     /// Named functions/objects imported from the binary's symbol table.
     symbols: Vec<Symbol>,
@@ -151,6 +152,7 @@ impl DisasmPanel {
             root,
             arch,
             format: None,
+            image_base: 0,
             sections: Vec::new(),
             symbols: Vec::new(),
             show_all_sections: false,
@@ -202,6 +204,7 @@ impl DisasmPanel {
         match parsed {
             Ok(Some(info)) => {
                 self.format = Some(info.format);
+                self.image_base = info.image_base;
                 let mut symbols = info.symbols;
                 for import in &info.imports {
                     for address in [import.slot, import.stub].into_iter().flatten() {
@@ -230,11 +233,13 @@ impl DisasmPanel {
             }
             Ok(None) => {
                 self.format = None;
+                self.image_base = 0;
                 self.symbols = Vec::new();
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
             Err(err) => {
                 self.format = None;
+                self.image_base = 0;
                 self.symbols = Vec::new();
                 self.error = Some(err);
                 self.sections = vec![raw_section(self.document_len(cx))];

@@ -42,10 +42,13 @@ fn swatch(color: u32, label: &'static str) -> AnyElement {
 impl Render for DisasmPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
-        let format_label = self
-            .format
-            .map(|format| format.label())
-            .unwrap_or("raw bytes");
+        let format_label = match (self.format, self.image_base) {
+            (Some(format), base) if base != 0 => {
+                format!("{} · base {base:#x}", format.label())
+            }
+            (Some(format), _) => format.label().to_string(),
+            (None, _) => "raw bytes".to_string(),
+        };
         let section_count = self.sections.len();
 
         // Section selector (executable sections first).
@@ -71,14 +74,26 @@ impl Render for DisasmPanel {
         for (ix, section) in self.sections.iter().take(shown_sections).enumerate() {
             let selected = ix == self.selected_section;
             let label = format!("{} · {}", section.name, human_size(section.size));
-            let tooltip = format!(
-                "{} @ file {:#X} .. {:#X}, VA {:#X}{}",
-                section.name,
-                section.offset,
-                section.offset.saturating_add(section.size),
-                section.address,
-                if section.executable { " · code" } else { "" }
-            );
+            let tooltip = if self.image_base != 0 {
+                let rva = section.address;
+                let va = self.image_base.saturating_add(rva);
+                format!(
+                    "{} @ file {:#X} .. {:#X}, RVA {rva:#X}, VA {va:#X}{}",
+                    section.name,
+                    section.offset,
+                    section.offset.saturating_add(section.size),
+                    if section.executable { " · code" } else { "" }
+                )
+            } else {
+                format!(
+                    "{} @ file {:#X} .. {:#X}, VA {:#X}{}",
+                    section.name,
+                    section.offset,
+                    section.offset.saturating_add(section.size),
+                    section.address,
+                    if section.executable { " · code" } else { "" }
+                )
+            };
             section_row = section_row.child(
                 Button::new(("disasm-section", ix))
                     .xsmall()

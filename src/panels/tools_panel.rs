@@ -132,7 +132,7 @@ impl Render for ToolsPanel {
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(label("Go to offset"))
+                    .child(label("Go to offset/address/symbol"))
                     .child(div().w(px(190.0)).child(Input::new(&self.goto_input).small()))
                     .child(
                         Button::new("goto-run")

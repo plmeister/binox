@@ -24,7 +24,7 @@ use crate::file_panel::{FilePanel, HexLayout};
 use crate::panels::{FilesPanel, ToolsPanel};
 use crate::strings_panel::StringsPanel;
 use crate::theme;
-use crate::util::{hex_offset, human_size, parse_hex_pattern, parse_offset, resolve_path};
+use crate::util::{hex_offset, human_size, parse_offset, resolve_path};
 
 actions!(
     binox,
@@ -116,10 +116,12 @@ impl Binox {
                 .placeholder("Path to open or save, e.g. ~/file.bin")
         });
         let goto_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Offset: 0x100 or 256")
+            InputState::new(window, cx)
+                .placeholder("Offset, va:/rva: address or symbol (e.g. main)")
         });
         let find_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Hex bytes: DE AD BE EF")
+            InputState::new(window, cx)
+                .placeholder("Find: DE AD BE EF · text:hi · utf16:ok · imm:0x1234")
         });
 
         let mut this = Self {
@@ -637,13 +639,22 @@ impl Binox {
         let Some(panel) = self.active_panel(cx) else {
             return;
         };
-        match parse_offset(raw) {
+        let resolved = panel.read(cx).resolve_goto(raw);
+        match resolved {
             Ok(offset) => {
                 let result = panel.update(cx, |panel, cx| panel.goto_offset(offset, cx));
                 match result {
                     Ok(()) => {
+                        let label = panel
+                            .read(cx)
+                            .cursor_address_text()
+                            .map(|text| format!(" ({text})"))
+                            .unwrap_or_default();
                         window.focus(&panel.read(cx).focus_handle(cx), cx);
-                        self.set_status(format!("Jumped to {}", hex_offset(offset)), cx);
+                        self.set_status(
+                            format!("Jumped to {}{label}", hex_offset(offset)),
+                            cx,
+                        );
                     }
                     Err(err) => self.set_status(err, cx),
                 }
@@ -1336,7 +1347,7 @@ impl Binox {
 impl Render for Binox {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.app.read(cx).status.clone();
-        let active_info: Option<(SharedString, bool, u64, u64, usize, u64)> = {
+        let active_info: Option<(SharedString, bool, u64, u64, usize, u64, Option<String>)> = {
             let app = self.app.read(cx);
             app.active_doc().map(|doc| {
                 let panel = doc.panel.read(cx);
@@ -1347,6 +1358,7 @@ impl Render for Binox {
                     doc.cursor,
                     panel.buffer().undo_depth(),
                     panel.buffer().owned_bytes(),
+                    panel.cursor_address_text(),
                 )
             })
         };
@@ -1388,41 +1400,49 @@ impl Render for Binox {
                     .child(status),
             );
 
-        if let Some((name, dirty, len, cursor, undo_depth, owned)) = active_info {
-            bar = bar.right(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme::MUTED))
-                    .child(format!(
-                        "{} · cursor {} · {} bytes ({})",
-                        name,
-                        if len == 0 { "—".to_string() } else { hex_offset(cursor) },
-                        len,
-                        human_size(len)
-                    ))
-                    .child(
-                        div()
-                            .text_color(rgb(if dirty { theme::DIRTY } else { theme::SUCCESS }))
-                            .child(if dirty { "unsaved" } else { "saved" }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::FAINT))
-                            .child(format!(
-                                "undo {} · overlay {} · {} pieces",
-                                undo_depth,
-                                human_size(owned),
-                                self.app
-                                    .read(cx)
-                                    .active_doc()
-                                    .map(|doc| doc.panel.read(cx).buffer().piece_count())
-                                    .unwrap_or(0)
-                            )),
-                    ),
-            );
+        if let Some((name, dirty, len, cursor, undo_depth, owned, address_text)) = active_info {
+            let mut right = h_flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.5))
+                .text_color(rgb(theme::MUTED))
+                .child(format!(
+                    "{} · cursor {} · {} bytes ({})",
+                    name,
+                    if len == 0 { "—".to_string() } else { hex_offset(cursor) },
+                    len,
+                    human_size(len)
+                ));
+            if let Some(address_text) = address_text {
+                right = right.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::ACCENT))
+                        .child(address_text),
+                );
+            }
+            right = right
+                .child(
+                    div()
+                        .text_color(rgb(if dirty { theme::DIRTY } else { theme::SUCCESS }))
+                        .child(if dirty { "unsaved" } else { "saved" }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::FAINT))
+                        .child(format!(
+                            "undo {} · overlay {} · {} pieces",
+                            undo_depth,
+                            human_size(owned),
+                            self.app
+                                .read(cx)
+                                .active_doc()
+                                .map(|doc| doc.panel.read(cx).buffer().piece_count())
+                                .unwrap_or(0)
+                        )),
+                );
+            bar = bar.right(right);
         }
 
         v_flex()

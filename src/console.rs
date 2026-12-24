@@ -15,6 +15,7 @@
 //! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
 //! - `addr <value>` — describe as VA/RVA/file offset/section
+//! - `rebase <base>|reset` — override the image base for address conversions
 //! - `search <text|utf16|utf16le|utf16be|hex|imm> <query>` — search contents
 //! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
@@ -49,6 +50,8 @@ struct Console {
     json: bool,
     /// Effective JSON mode for the command currently being executed.
     json_now: bool,
+    /// Optional rebased image base/load bias for address conversion commands.
+    rebase: Option<u64>,
 }
 
 impl Console {
@@ -58,6 +61,7 @@ impl Console {
             path: None,
             json,
             json_now: json,
+            rebase: None,
         }
     }
 
@@ -719,6 +723,8 @@ impl Console {
                 "format": info.format.label(),
                 "size": size,
                 "image_base": info.image_base,
+                "rebase": self.rebase,
+                "effective_base": info.effective_image_base(self.rebase),
                 "sections": sections,
                 "symbols": info.symbols.len(),
                 "imports": info.imports.len(),
@@ -729,8 +735,11 @@ impl Console {
         }
         println!("format: {}", info.format.label());
         println!("size: {size} bytes ({size:#x})");
-        if info.image_base != 0 {
+        if info.image_base != 0 || self.rebase.is_some() {
             println!("image base: {:#x}", info.image_base);
+            if let Some(rebase) = self.rebase {
+                println!("rebased base: {rebase:#x} (effective {:#x})", info.effective_image_base(self.rebase));
+            }
         }
         println!(
             "sections: {}  symbols: {}  imports: {}",
@@ -896,6 +905,54 @@ impl Console {
         }
     }
 
+    fn set_rebase(&mut self, args: &[String]) {
+        match args.first().map(String::as_str) {
+            Some("reset" | "off" | "none" | "clear") => {
+                self.rebase = None;
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "rebase",
+                        "ok": true,
+                        "rebase": null,
+                    }));
+                } else {
+                    println!("Rebase cleared");
+                }
+            }
+            Some(raw) => match parse_number(raw) {
+                Some(base) => {
+                    self.rebase = Some(base);
+                    if self.json_now {
+                        emit_json(json!({
+                            "command": "rebase",
+                            "ok": true,
+                            "rebase": base,
+                        }));
+                    } else {
+                        println!("Rebased image base: {base:#x}");
+                    }
+                }
+                None => self.emit_fail("rebase", &format!("Bad base address: {raw}")),
+            },
+            None => {
+                let message = match self.rebase {
+                    Some(base) => format!("Current rebase: {base:#x}"),
+                    None => "No rebase active (use rebase <base> or rebase reset)".to_string(),
+                };
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "rebase",
+                        "ok": true,
+                        "rebase": self.rebase,
+                        "message": message,
+                    }));
+                } else {
+                    println!("{message}");
+                }
+            }
+        }
+    }
+
     fn address_info(&mut self, args: &[String]) {
         let Some(raw) = args.first() else {
             self.emit_fail("addr", "Usage: addr <value>");
@@ -911,7 +968,7 @@ impl Console {
         let Some(info) = self.parsed_info_or_fail("addr") else {
             return;
         };
-        let description = info.describe_address(value);
+        let description = info.describe_address_with_base(value, self.rebase);
         if self.json_now {
             emit_json(json!({
                 "command": "addr",
@@ -922,11 +979,16 @@ impl Console {
                 "offset": description.offset,
                 "section": description.section,
                 "image_base": info.image_base,
+                "effective_base": info.effective_image_base(self.rebase),
+                "rebase": self.rebase,
             }));
         } else {
             println!("input: {value:#x}");
             println!("format: {}", info.format.label());
             println!("image base: {:#x}", info.image_base);
+            if let Some(rebase) = self.rebase {
+                println!("rebased base: {rebase:#x}");
+            }
             if let Some(va) = description.va {
                 println!("va: {va:#x}");
             } else {
@@ -1367,7 +1429,7 @@ impl Console {
             return;
         };
         if to_offset {
-            match info.address_to_offset(value) {
+            match info.address_to_offset_with_base(value, self.rebase) {
                 Some(offset) => {
                     if json_mode {
                         emit_json(json!({
@@ -1375,6 +1437,8 @@ impl Console {
                             "ok": true,
                             "address": value,
                             "offset": offset,
+                            "image_base": info.image_base,
+                            "rebase": self.rebase,
                         }));
                     } else {
                         println!("{value:#x} -> file offset {offset:#x} ({offset})");
@@ -1398,9 +1462,10 @@ impl Console {
         } else {
             match info.offset_to_address(value) {
                 Some(address) => {
+                    let described = info.describe_offset_with_base(value, self.rebase);
+                    let rva = described.as_ref().and_then(|d| d.rva);
+                    let va = described.as_ref().and_then(|d| d.va);
                     if json_mode {
-                        let rva = (info.image_base != 0).then_some(address);
-                        let va = (info.image_base != 0).then(|| info.image_base.saturating_add(address));
                         emit_json(json!({
                             "command": "f2v",
                             "ok": true,
@@ -1408,12 +1473,16 @@ impl Console {
                             "address": address,
                             "rva": rva,
                             "va": va,
+                            "image_base": info.image_base,
+                            "rebase": self.rebase,
                         }));
-                    } else if info.image_base != 0 {
-                        let va = info.image_base.saturating_add(address);
+                    } else if let Some(rva) = rva {
                         println!(
-                            "file offset {value:#x} -> RVA {address:#x} (VA {va:#x})"
+                            "file offset {value:#x} -> RVA {rva:#x} (VA {:#x})",
+                            va.unwrap_or(rva)
                         );
+                    } else if let Some(va) = va {
+                        println!("file offset {value:#x} -> address {va:#x}");
                     } else {
                         println!("file offset {value:#x} -> address {address:#x}");
                     }
@@ -1452,6 +1521,7 @@ impl Console {
             "  v2f <address>    address (VA/RVA) -> file offset",
             "  f2v <offset>     file offset -> address (RVA/VA for PE)",
             "  addr <value>     describe value as VA, RVA, file offset and section",
+            "  rebase <base>|reset  set/clear an image base override for v2f/f2v/addr",
             "  search text|utf16|utf16le|utf16be <text>  find encoded text",
             "  search hex <bytes>  find raw bytes (e.g. DE AD BE EF)",
             "  search imm <value> [1|2|4|8] [be]  find an immediate in LE/BE",
@@ -2228,6 +2298,7 @@ impl Console {
             "v2f" => self.convert_address(&parts[1..], true),
             "f2v" => self.convert_address(&parts[1..], false),
             "addr" => self.address_info(&parts[1..]),
+            "rebase" => self.set_rebase(&parts[1..]),
             "search" | "find" => self.search(&parts[1..]),
             "patch" | "write" => self.patch_bytes(&parts[1..]),
             "nop" => self.patch_nop(&parts[1..]),

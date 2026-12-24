@@ -161,47 +161,126 @@ pub struct AddressDescription {
 }
 
 impl BinaryInfo {
+    /// Effective image base after applying an optional rebase override.
+    pub fn effective_image_base(&self, base_override: Option<u64>) -> u64 {
+        base_override.unwrap_or(self.image_base)
+    }
+
+    fn stored_address(&self, value: u64, base_override: Option<u64>) -> Option<u64> {
+        if self.image_base != 0 {
+            let base = self.effective_image_base(base_override);
+            if let Some(rva) = value.checked_sub(base)
+                && self.address_to_offset(rva).is_some()
+            {
+                return Some(rva);
+            }
+            self.address_to_offset(value).is_some().then_some(value)
+        } else {
+            let bias = base_override.unwrap_or(0);
+            if bias != 0
+                && let Some(stored) = value.checked_sub(bias)
+                && self.address_to_offset(stored).is_some()
+            {
+                return Some(stored);
+            }
+            self.address_to_offset(value).is_some().then_some(value)
+        }
+    }
+
+    fn offset_for_stored(&self, stored: u64) -> Option<u64> {
+        self.sections.iter().find_map(|section| {
+            (stored >= section.address
+                && stored < section.address.saturating_add(section.size))
+            .then(|| section.offset + (stored - section.address))
+        })
+    }
+
     /// Describe `value` as a file offset, RVA and/or VA. Both PE-style virtual
     /// addresses and stored RVAs are accepted.
     pub fn describe_address(&self, value: u64) -> AddressDescription {
-        let stored = if self.image_base != 0 {
-            let relocated = value.checked_sub(self.image_base);
-            match relocated {
-                Some(rva) if self.address_to_offset(rva).is_some() => Some(rva),
-                _ if self.address_to_offset(value).is_some() => Some(value),
-                _ => relocated,
-            }
-        } else if self.address_to_offset(value).is_some() {
-            Some(value)
-        } else {
-            None
-        };
+        self.describe_address_with_base(value, None)
+    }
+
+    /// Like [`describe_address`](Self::describe_address), interpreting PE
+    /// addresses relative to `base_override` (or adding it as a load bias for
+    /// formats without an image base).
+    pub fn describe_address_with_base(
+        &self,
+        value: u64,
+        base_override: Option<u64>,
+    ) -> AddressDescription {
+        let stored = self.stored_address(value, base_override);
         let Some(stored) = stored else {
             return AddressDescription {
                 input: value,
-                va: (self.image_base == 0).then_some(value),
+                va: (self.image_base == 0 && base_override.is_none()).then_some(value),
                 rva: None,
                 offset: None,
                 section: None,
             };
         };
-        let offset = self.address_to_offset(stored);
+        let offset = self.offset_for_stored(stored);
         let section = self.sections.iter().find_map(|section| {
             (stored >= section.address
                 && stored < section.address.saturating_add(section.size))
                 .then(|| section.name.clone())
         });
+        let (va, rva) = if self.image_base != 0 {
+            let base = self.effective_image_base(base_override);
+            (Some(base.saturating_add(stored)), Some(stored))
+        } else {
+            (
+                Some(stored.saturating_add(base_override.unwrap_or(0))),
+                None,
+            )
+        };
         AddressDescription {
             input: value,
-            va: Some(if self.image_base != 0 {
-                self.image_base.saturating_add(stored)
-            } else {
-                stored
-            }),
-            rva: (self.image_base != 0).then_some(stored),
+            va,
+            rva,
             offset,
             section,
         }
+    }
+
+    /// Describe a file offset, including both stored and effective addresses.
+    pub fn describe_offset_with_base(
+        &self,
+        offset: u64,
+        base_override: Option<u64>,
+    ) -> Option<AddressDescription> {
+        let section = self.sections.iter().find(|section| {
+            offset >= section.offset
+                && offset < section.offset.saturating_add(section.size)
+        })?;
+        let stored = section.address + (offset - section.offset);
+        let (va, rva) = if self.image_base != 0 {
+            let base = self.effective_image_base(base_override);
+            (Some(base.saturating_add(stored)), Some(stored))
+        } else {
+            (
+                Some(stored.saturating_add(base_override.unwrap_or(0))),
+                None,
+            )
+        };
+        Some(AddressDescription {
+            input: offset,
+            va,
+            rva,
+            offset: Some(offset),
+            section: Some(section.name.clone()),
+        })
+    }
+
+    /// Convert an address (VA or stored RVA) to a file offset, applying an
+    /// optional rebase override.
+    pub fn address_to_offset_with_base(
+        &self,
+        address: u64,
+        base_override: Option<u64>,
+    ) -> Option<u64> {
+        self.stored_address(address, base_override)
+            .and_then(|stored| self.offset_for_stored(stored))
     }
 
     /// Parse a binary container, returning `Ok(None)` for unrecognized files.
@@ -461,5 +540,19 @@ mod tests {
         assert_eq!(described.rva, None);
         assert_eq!(described.offset, Some(0x14));
         assert_eq!(described.section.as_deref(), Some(".text"));
+
+        // Rebase a PE to a different preferred load address.
+        let rebased = info.describe_address_with_base(0x2000_1010, Some(0x2000_0000));
+        assert_eq!(rebased.rva, Some(0x1010));
+        assert_eq!(rebased.va, Some(0x2000_1010));
+        assert_eq!(rebased.offset, Some(0x410));
+        assert_eq!(
+            info.address_to_offset_with_base(0x2000_1010, Some(0x2000_0000)),
+            Some(0x410)
+        );
+        // Load-bias rebase for an ELF image.
+        let biased = elf.describe_address_with_base(0x401004 + 0x1000, Some(0x1000));
+        assert_eq!(biased.va, Some(0x402004));
+        assert_eq!(biased.offset, Some(0x14));
     }
 }

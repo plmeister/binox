@@ -226,6 +226,8 @@ pub struct FilePanel {
     scrollbar: HexScrollHandle,
     view_height: f32,
     pub cursor_endian: EndianTab,
+    /// Cached binary-container metadata for address conversion/goto helpers.
+    pub binary_info: Option<crate::binary::BinaryInfo>,
 }
 
 impl FilePanel {
@@ -241,6 +243,11 @@ impl FilePanel {
             Some(path) => display_name(path).into(),
             None => format!("untitled-{id}").into(),
         };
+        let binary_info = crate::binary::parse_file(buffer.len(), &|off, len| {
+            buffer.slice(off, len)
+        })
+        .ok()
+        .flatten();
         Self {
             id,
             app,
@@ -257,6 +264,7 @@ impl FilePanel {
             scrollbar: HexScrollHandle::new(),
             view_height: 640.0,
             cursor_endian: EndianTab::Little,
+            binary_info,
         }
     }
 
@@ -532,6 +540,117 @@ impl FilePanel {
     }
 
     /// Jump to an absolute offset. Empty buffers reject every offset.
+    /// Human-readable address for the cursor (VA/RVA/section) when the
+    /// document is a recognised binary format.
+    pub fn cursor_address_text(&self) -> Option<String> {
+        let info = self.binary_info.as_ref()?;
+        let described = info.describe_offset_with_base(self.cursor, None)?;
+        let mut parts = Vec::new();
+        if let Some(va) = described.va {
+            parts.push(format!("VA {va:#x}"));
+        }
+        if let Some(rva) = described.rva {
+            parts.push(format!("RVA {rva:#x}"));
+        }
+        if let Some(section) = described.section {
+            parts.push(section);
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Resolve a go-to input: a plain file offset, `va:`, `rva:`, `file:`,
+    /// or a symbol/import name (exact match, or unique substring).
+    pub fn resolve_goto(&self, raw: &str) -> Result<u64, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Enter an offset, address (va:/rva:) or symbol name".into());
+        }
+        let (spec, rest) = match trimmed.split_once(':') {
+            Some((prefix, value))
+                if matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "va" | "v" | "rva" | "r" | "file" | "f" | "off" | "offset"
+                ) =>
+            {
+                (Some(prefix.to_ascii_lowercase()), value.trim())
+            }
+            _ => (None, trimmed),
+        };
+        match spec.as_deref() {
+            Some("file" | "f" | "off" | "offset") => crate::util::parse_offset(rest),
+            Some("va" | "v") => {
+                let info = self
+                    .binary_info
+                    .as_ref()
+                    .ok_or_else(|| "No recognised binary format for VA lookup".to_string())?;
+                let value = crate::util::parse_offset(rest)?;
+                info.describe_address(value)
+                    .offset
+                    .ok_or_else(|| format!("VA {value:#x} is not inside a mapped section"))
+            }
+            Some("rva" | "r") => {
+                let info = self
+                    .binary_info
+                    .as_ref()
+                    .ok_or_else(|| "No recognised binary format for RVA lookup".to_string())?;
+                let value = crate::util::parse_offset(rest)?;
+                info.address_to_offset(value)
+                    .ok_or_else(|| format!("RVA {value:#x} is not inside a mapped section"))
+            }
+            _ => match crate::util::parse_offset(trimmed) {
+                Ok(offset) => Ok(offset),
+                Err(parse_err) => {
+                    let Some(info) = self.binary_info.as_ref() else {
+                        return Err(parse_err);
+                    };
+                    let needle = trimmed.to_ascii_lowercase();
+                    let mut addresses = Vec::new();
+                    for symbol in &info.symbols {
+                        let display = symbol.display_name().to_ascii_lowercase();
+                        if display == needle || symbol.name.to_ascii_lowercase() == needle {
+                            addresses.push(symbol.address);
+                        }
+                    }
+                    if addresses.is_empty() {
+                        for import in &info.imports {
+                            if import.name.to_ascii_lowercase() == needle
+                                || import
+                                    .display_name()
+                                    .to_ascii_lowercase()
+                                    == needle
+                            {
+                                if let Some(address) = import.stub.or(import.slot) {
+                                    addresses.push(address);
+                                }
+                            }
+                        }
+                    }
+                    if addresses.is_empty() {
+                        for symbol in &info.symbols {
+                            if symbol.display_name().to_ascii_lowercase().contains(&needle) {
+                                addresses.push(symbol.address);
+                            }
+                        }
+                        addresses.sort_unstable();
+                        addresses.dedup();
+                        if addresses.len() > 1 {
+                            return Err(format!(
+                                "{} symbols match '{trimmed}'; refine the name",
+                                addresses.len()
+                            ));
+                        }
+                    }
+                    let address = *addresses
+                        .first()
+                        .ok_or_else(|| format!("{parse_err} (and no symbol matches '{trimmed}')"))?;
+                    info.describe_address(address)
+                        .offset
+                        .ok_or_else(|| format!("Symbol '{trimmed}' has no file-backed bytes"))
+                }
+            },
+        }
+    }
+
     pub fn goto_offset(&mut self, offset: u64, cx: &mut Context<Self>) -> Result<(), String> {
         if self.buffer.is_empty() {
             return Err("The file is empty; there is no offset to jump to".to_string());
