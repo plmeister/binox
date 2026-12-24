@@ -680,6 +680,7 @@ version = "0.1.0"
 dependencies = [
  "cpp_demangle",
  "flate2",
+ "gimli",
  "gpui-kit",
  "image",
  "inst-analysis",

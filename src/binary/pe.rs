@@ -93,6 +93,15 @@ pub fn parse_file(
     let mut imports = Vec::new();
     if optional_size_read >= 0x70 {
         parse_imports(len, read, &optional, magic, &sections, &mut imports);
+        parse_import_thunks(
+            len,
+            read,
+            magic,
+            image_base,
+            &sections,
+            &mut imports,
+            &mut symbols,
+        );
         parse_pdata(len, read, &optional, magic, &sections, &mut symbols);
     }
     sort_dedupe_symbols(&mut symbols);
@@ -220,6 +229,74 @@ fn parse_imports(
                 library: library.clone(),
                 slot: Some(first_thunk as u64 + (index * ptr_size) as u64),
                 stub: None,
+                kind: SymbolKind::Function,
+            });
+        }
+    }
+}
+
+fn parse_import_thunks(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    magic: u16,
+    image_base: u64,
+    sections: &[Section],
+    imports: &mut [Import],
+    symbols: &mut Vec<Symbol>,
+) {
+    use std::collections::BTreeMap;
+    let mut slots: BTreeMap<u64, usize> = BTreeMap::new();
+    for (index, import) in imports.iter().enumerate() {
+        if import.kind == SymbolKind::Function
+            && let Some(slot) = import.slot
+        {
+            slots.insert(slot, index);
+        }
+    }
+    if slots.is_empty() {
+        return;
+    }
+    let is_64 = magic == 0x20B;
+    for section in sections.iter().filter(|section| section.executable) {
+        if section.size == 0 {
+            continue;
+        }
+        let take = section.size.min(16 * 1024 * 1024) as usize;
+        if section.offset >= len {
+            continue;
+        }
+        let take = take.min((len - section.offset) as usize);
+        let data = read(section.offset, take);
+        for at in 0..data.len().saturating_sub(5) {
+            // x64: FF 25 disp32 (jmp qword ptr [rip+disp]); x86: FF 25 abs32.
+            if data[at] != 0xFF || data[at + 1] != 0x25 {
+                continue;
+            }
+            let raw = u32::from_le_bytes([
+                data[at + 2],
+                data[at + 3],
+                data[at + 4],
+                data[at + 5],
+            ]) as u64;
+            let target = if is_64 {
+                let next = section.address + at as u64 + 6;
+                next.wrapping_add((raw as u32 as i32) as i64 as u64)
+            } else if raw >= image_base && image_base != 0 {
+                raw - image_base
+            } else {
+                raw
+            };
+            let Some(&index) = slots.get(&target) else {
+                continue;
+            };
+            let stub = section.address + at as u64;
+            if imports[index].stub.is_none() {
+                imports[index].stub = Some(stub);
+            }
+            symbols.push(Symbol {
+                name: imports[index].name.clone(),
+                address: stub,
+                size: 0,
                 kind: SymbolKind::Function,
             });
         }
@@ -676,7 +753,7 @@ mod tests {
         bytes[dirs + 8..dirs + 12].copy_from_slice(&0x2000u32.to_le_bytes());
         bytes[dirs + 12..dirs + 16].copy_from_slice(&0x40u32.to_le_bytes());
         bytes[dirs + 24..dirs + 28].copy_from_slice(&0x20A0u32.to_le_bytes());
-        bytes[dirs + 28..dirs + 32].copy_from_slice(&12u32.to_le_bytes());
+        bytes[dirs + 28..dirs + 32].copy_from_slice(&24u32.to_le_bytes());
 
         let table = optional + 0xE0;
         let mut write_section = |index: usize,
@@ -696,7 +773,9 @@ mod tests {
         };
         write_section(0, b".text\0\0\0", 0x1000, 0x40, 0x40, 0x200, 0x6000_0020);
         write_section(1, b".idata\0\0", 0x2000, 0x100, 0x100, 0x280, 0xC000_0040);
-        bytes[0x200..0x204].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
+        // x86 import thunk at RVA 0x1000: FF 25 abs32 -> [VA 0x402040] (IAT slot).
+        bytes[0x200..0x206].copy_from_slice(&[0xFF, 0x25, 0x40, 0x20, 0x40, 0x00]);
+        bytes[0x206..0x208].copy_from_slice(&[0xC3, 0x90]);
 
         // `.idata` at file 0x280, RVA 0x2000.
         let descriptor = 0x280;
@@ -709,9 +788,11 @@ mod tests {
         bytes[0x2E0..0x2E0 + 13].copy_from_slice(b"KERNEL32.dll\0");
         // Hint/name at RVA 0x2080 (file 0x300).
         bytes[0x302..0x302 + 12].copy_from_slice(b"CreateFileA\0");
-        // RUNTIME_FUNCTION at RVA 0x20A0 (file 0x320).
+        // RUNTIME_FUNCTIONs at RVA 0x20A0 (file 0x320): thunk + plain function.
         bytes[0x320..0x324].copy_from_slice(&0x1000u32.to_le_bytes());
-        bytes[0x324..0x328].copy_from_slice(&0x1010u32.to_le_bytes());
+        bytes[0x324..0x328].copy_from_slice(&0x1008u32.to_le_bytes());
+        bytes[0x32C..0x330].copy_from_slice(&0x1010u32.to_le_bytes());
+        bytes[0x330..0x334].copy_from_slice(&0x1020u32.to_le_bytes());
         bytes
     }
 
@@ -735,14 +816,28 @@ mod tests {
             .collect();
         assert_eq!(
             imports,
-            vec![("CreateFileA", Some("KERNEL32.dll"), Some(0x2040), SymbolKind::Function)]
+            vec![(
+                "CreateFileA",
+                Some("KERNEL32.dll"),
+                Some(0x2040),
+                SymbolKind::Function
+            )]
         );
-        let pdata_symbol = info
+        assert_eq!(info.imports[0].stub, Some(0x1000));
+        let thunk_symbol = info
             .symbols
             .iter()
             .find(|symbol| symbol.address == 0x1000)
+            .expect("import thunk symbol");
+        assert_eq!(thunk_symbol.name, "CreateFileA");
+        assert_eq!(thunk_symbol.size, 0x8);
+        assert_eq!(thunk_symbol.kind, SymbolKind::Function);
+        let pdata_symbol = info
+            .symbols
+            .iter()
+            .find(|symbol| symbol.address == 0x1010)
             .expect("pdata function symbol");
-        assert_eq!(pdata_symbol.name, "sub_1000");
+        assert_eq!(pdata_symbol.name, "sub_1010");
         assert_eq!(pdata_symbol.size, 0x10);
         assert_eq!(pdata_symbol.kind, SymbolKind::Function);
         assert_eq!(info.address_to_offset(0x1000), Some(0x200));

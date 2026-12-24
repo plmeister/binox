@@ -99,6 +99,14 @@ pub fn parse_file(
         read,
         &mut symbols,
     );
+    parse_eh_frame(
+        &headers,
+        names.as_deref(),
+        is_64,
+        le,
+        read,
+        &mut symbols,
+    );
     sort_symbols(&mut symbols);
 
     Ok(Some(BinaryInfo {
@@ -111,6 +119,96 @@ pub fn parse_file(
         java: None,
         pdb: None,
     }))
+}
+
+fn parse_eh_frame(
+    headers: &[RawSection],
+    names: Option<&[u8]>,
+    is_64: bool,
+    le: bool,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    symbols: &mut Vec<Symbol>,
+) {
+    let Some(header) = headers.iter().find(|header| {
+        header.kind == 1 && header.size > 0 && section_name(header, names) == ".eh_frame"
+    }) else {
+        return;
+    };
+    if header.size > 64 * 1024 * 1024 {
+        return;
+    }
+    let data = read(header.offset, header.size as usize);
+    let mut ranges = Vec::new();
+    let bases = gimli::BaseAddresses::default().set_eh_frame(header.address);
+    if le {
+        collect_eh_frame_ranges(
+            &data,
+            gimli::LittleEndian,
+            is_64,
+            &bases,
+            &mut ranges,
+        );
+    } else {
+        collect_eh_frame_ranges(&data, gimli::BigEndian, is_64, &bases, &mut ranges);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (start, len) in ranges {
+        if start == 0 || len == 0 || !seen.insert(start) {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        let in_code = headers.iter().any(|section| {
+            section.flags & SHF_EXECINSTR != 0
+                && start >= section.address
+                && end <= section.address.saturating_add(section.size)
+        });
+        if !in_code {
+            continue;
+        }
+        if let Some(symbol) = symbols
+            .iter_mut()
+            .find(|symbol| symbol.address == start && symbol.kind == SymbolKind::Function)
+        {
+            if symbol.size == 0 {
+                symbol.size = len;
+            }
+            continue;
+        }
+        if symbols.iter().any(|symbol| symbol.address == start) {
+            continue;
+        }
+        symbols.push(Symbol {
+            name: format!("sub_{start:x}"),
+            address: start,
+            size: len,
+            kind: SymbolKind::Function,
+        });
+    }
+}
+
+fn collect_eh_frame_ranges<E: gimli::Endianity>(
+    data: &[u8],
+    endian: E,
+    is_64: bool,
+    bases: &gimli::BaseAddresses,
+    out: &mut Vec<(u64, u64)>,
+) {
+    use gimli::{CieOrFde, EhFrame, UnwindSection};
+    let mut eh_frame = EhFrame::new(data, endian);
+    eh_frame.set_address_size(if is_64 { 8 } else { 4 });
+    let mut entries = eh_frame.entries(bases);
+    while let Ok(Some(entry)) = entries.next() {
+        if out.len() >= 200_000 {
+            break;
+        }
+        if let CieOrFde::Fde(partial) = entry
+            && let Ok(fde) = partial.parse(|section, bases, offset| {
+                section.cie_from_offset(bases, offset)
+            })
+        {
+            out.push((fde.initial_address(), fde.len()));
+        }
+    }
 }
 
 fn section_name(header: &RawSection, names: Option<&[u8]>) -> String {
@@ -588,6 +686,68 @@ mod tests {
                 (0x2000, "global_data", SymbolKind::Object, 16),
             ]
         );
+    }
+
+    /// Append a `.eh_frame` carrying one CIE/FDE for `0x1000..0x1010`.
+    fn elf64_with_eh_frame() -> Vec<u8> {
+        let mut bytes = elf64_fixture();
+        bytes[0x3C..0x3E].copy_from_slice(&7u16.to_le_bytes()); // shnum
+        let base_len = b"\0.text\0.data\0.strtab\0.symtab\0.shstrtab\0".len();
+        let extra = b".eh_frame\0";
+        bytes[0x40 + base_len..0x40 + base_len + extra.len()].copy_from_slice(extra);
+        let shstr_size = (base_len + extra.len()) as u64;
+        let shstr_at = 0x100 + 5 * 64;
+        bytes[shstr_at + 32..shstr_at + 40].copy_from_slice(&shstr_size.to_le_bytes());
+
+        let eh_offset = 0x300usize;
+        let mut eh = Vec::new();
+        // CIE: length=9, id=0, version=1, aug="", code_align=1,
+        // data_align=-8, return_reg=16.
+        eh.extend_from_slice(&9u32.to_le_bytes());
+        eh.extend_from_slice(&0u32.to_le_bytes());
+        eh.extend_from_slice(&[1, 0, 1, 0x78, 16]);
+        // FDE: length=20, CIE pointer=17 (offset of pointer field),
+        // initial_location=0x1000, address_range=0x10.
+        eh.extend_from_slice(&20u32.to_le_bytes());
+        eh.extend_from_slice(&17u32.to_le_bytes());
+        eh.extend_from_slice(&0x1000u64.to_le_bytes());
+        eh.extend_from_slice(&0x10u64.to_le_bytes());
+        eh.extend_from_slice(&0u32.to_le_bytes());
+        bytes[eh_offset..eh_offset + eh.len()].copy_from_slice(&eh);
+
+        let at = 0x100 + 6 * 64;
+        bytes[at..at + 4].copy_from_slice(&(base_len as u32).to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes()); // PROGBITS
+        bytes[at + 8..at + 16].copy_from_slice(&2u64.to_le_bytes()); // SHF_ALLOC
+        bytes[at + 16..at + 24].copy_from_slice(&0x1100u64.to_le_bytes());
+        bytes[at + 24..at + 32].copy_from_slice(&(eh_offset as u64).to_le_bytes());
+        bytes[at + 32..at + 40].copy_from_slice(&(eh.len() as u64).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_eh_frame_function_boundaries_for_stripped_functions() {
+        let info = BinaryInfo::parse(&elf64_with_eh_frame()).unwrap().unwrap();
+        let text = info
+            .symbols
+            .iter()
+            .find(|symbol| symbol.address == 0x1000 && symbol.kind == SymbolKind::Function)
+            .expect("function from eh_frame");
+        assert_eq!(text.name, "main");
+        assert_eq!(text.size, 8); // existing symtab size is kept
+
+        let mut stripped = elf64_with_eh_frame();
+        // Remove `.symtab` and `.strtab` names/content by zeroing symtab size.
+        let symtab_at = 0x100 + 4 * 64;
+        stripped[symtab_at + 32..symtab_at + 40].copy_from_slice(&0u64.to_le_bytes());
+        let info = BinaryInfo::parse(&stripped).unwrap().unwrap();
+        let synthesized = info
+            .symbols
+            .iter()
+            .find(|symbol| symbol.address == 0x1000 && symbol.kind == SymbolKind::Function)
+            .expect("synthesized eh_frame function");
+        assert_eq!(synthesized.name, "sub_1000");
+        assert_eq!(synthesized.size, 0x10);
     }
 
     #[test]

@@ -91,8 +91,8 @@ independent of any particular architecture or view.
 - [x] **Symbol demangling**: C++ Itanium, MSVC, Rust legacy/v0 names are demangled for listings, symbols, call graphs and PDB output (`src/binary/demangle.rs`); raw names remain available for filtering.
 - [x] **Imports and relocations**: ELF `.dynsym`/`.rela.plt`/`.rela.dyn` (including PLT stub symbols) and PE import directory/IAT descriptors are parsed into `BinaryInfo.imports` with slot/stub addresses, library and kind; console `imports` command prints them.
 - [x] **Unwind-table function boundaries (PE)**: PE `.pdata` `RUNTIME_FUNCTION` entries add/annotate real function ranges, replacing heuristic fragments where available.
-- [ ] **ELF `.eh_frame` function boundaries**: parse CIE/FDE records (or `gimli`) to recover exact function starts/sizes on Linux/BSD/macOS binaries.
-- [ ] **Resolve imported calls in analysis**: ELF PLT calls now resolve through synthetic PLT symbols; PE IAT/thunk call operands still need to report the imported symbol name (not only memory/slot address) in xrefs/call graph.
+- [x] **ELF `.eh_frame` function boundaries**: `gimli` parses CIE/FDE records to recover function starts/sizes on stripped Linux/BSD/macOS binaries, filling unnamed functions and sizes where symbols lack them.
+- [ ] **Resolve GOT/IAT indirect calls in analysis**: direct PLT/thunk calls already resolve through synthetic import symbols (ELF PLT and PE `FF 25` thunk scan); remaining `call qword ptr [rip+disp]`/GOT operand calls should report imported symbol names in xrefs/call graph.
 - [ ] **Address-space helpers in GUI/CLI**: `v2f`/`f2v` implemented in console; add VA/RVA/file-offset display, image-base readout and rebase option throughout UI/listing.
 - [x] **Scriptable/headless commands**: `binox --script <file>` and `binox --exec "<cmd>; ..."` run console commands without a prompt; script comments (`#`) and `quit` supported.
 - [ ] **Structured JSON output**: `--json` variants for `info`, `symbols`, `imports`, `analyze` for tooling pipelines.
