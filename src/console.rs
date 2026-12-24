@@ -11,16 +11,22 @@
 //!   (classification, functions, call graph, constants, CFG, xrefs); PDB
 //!   files print documents/sequence points or native symbols
 //! - `pdb` — show debug info/symbols for an open PDB file
-//! - `info` — format, image base, sections, symbol/import/PDB counts
-//! - `symbols [filter]` / `imports [filter]` — list demangled symbols/imports
+//! - `info [--json]` — format, image base, sections, symbol/import/PDB counts
+//! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
+//! - `--json` (or a per-command `--json` suffix) emits one compact JSON object
+//!   per command for `analyze`, `info`, `symbols`, `imports`, `v2f`, `f2v`,
+//!   `inspect`, `hex`, `disasm`, `open` and `pdb` (NDJSON)
+//! - `json [on|off]` toggles JSON output for subsequent interactive commands
 //! - `quit` / `help`
 
 use std::io::{self, BufRead, Write};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use serde_json::{Value, json};
 
 use crate::binary;
 use crate::buffer::DocumentBuffer;
@@ -34,13 +40,27 @@ use inst_analysis::{
 struct Console {
     buffer: Option<DocumentBuffer>,
     path: Option<PathBuf>,
+    /// Default JSON mode (`--json` on the command line or `json on`).
+    json: bool,
+    /// Effective JSON mode for the command currently being executed.
+    json_now: bool,
 }
 
 impl Console {
-    fn new() -> Self {
+    fn new(json: bool) -> Self {
         Self {
             buffer: None,
             path: None,
+            json,
+            json_now: json,
+        }
+    }
+
+    fn emit_fail(&self, command: &str, message: &str) {
+        if self.json_now {
+            emit_json(json!({"command": command, "ok": false, "error": message}));
+        } else {
+            println!("{message}");
         }
     }
 
@@ -48,13 +68,22 @@ impl Console {
         match crate::util::resolve_path(raw) {
             Ok(path) => match DocumentBuffer::open(&path) {
                 Ok(buffer) => {
+                    let display_path = path.display().to_string();
                     self.buffer = Some(buffer);
-                    self.path = Some(path.clone());
-                    println!("Opened {}", path.display());
+                    self.path = Some(path);
+                    if self.json_now {
+                        emit_json(json!({
+                            "command": "open",
+                            "ok": true,
+                            "path": display_path,
+                        }));
+                    } else {
+                        println!("Opened {display_path}");
+                    }
                 }
-                Err(err) => println!("Could not open {raw}: {err}"),
+                Err(err) => self.emit_fail("open", &format!("Could not open {raw}: {err}")),
             },
-            Err(err) => println!("Bad path: {err}"),
+            Err(err) => self.emit_fail("open", &format!("Bad path: {err}")),
         }
     }
 
@@ -68,25 +97,58 @@ impl Console {
             _ => (0, 8),
         };
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("inspect", "No file open");
             return;
         };
         let len = buffer.len();
         if offset >= len {
-            println!("offset {offset} beyond end ({len})");
+            self.emit_fail(
+                "inspect",
+                &format!("offset {offset} beyond end ({len})"),
+            );
             return;
         }
         let count = count.min((len - offset) as usize);
         let bytes = buffer.slice(offset, count);
         if bytes.is_empty() {
-            println!("(no bytes)");
+            if self.json_now {
+                emit_json(json!({
+                    "command": "inspect",
+                    "offset": offset,
+                    "count": count,
+                    "rows": [],
+                }));
+            } else {
+                println!("(no bytes)");
+            }
             return;
         }
-        for row in decode_table(&bytes) {
-            println!(
-                "{:<10} {:>20} {:<20} {:<21}",
-                row.format, row.decimal, row.hex, row.oct
-            );
+        let rows = decode_table(&bytes);
+        if self.json_now {
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "format": row.format,
+                        "decimal": row.decimal,
+                        "hex": row.hex,
+                        "oct": row.oct,
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "inspect",
+                "offset": offset,
+                "count": count,
+                "rows": rows,
+            }));
+        } else {
+            for row in rows {
+                println!(
+                    "{:<10} {:>20} {:<20} {:<21}",
+                    row.format, row.decimal, row.hex, row.oct
+                );
+            }
         }
     }
 
@@ -100,15 +162,43 @@ impl Console {
             _ => (0, 16),
         };
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("hex", "No file open");
             return;
         };
         if offset >= buffer.len() {
-            println!("offset {offset} beyond end");
+            self.emit_fail("hex", &format!("offset {offset} beyond end"));
             return;
         }
         let count = count.min((buffer.len() - offset) as usize);
-        for (row_ix, chunk) in buffer.slice(offset, count).chunks(16).enumerate() {
+        let data = buffer.slice(offset, count);
+        if self.json_now {
+            let rows: Vec<Value> = data
+                .chunks(16)
+                .enumerate()
+                .map(|(row_ix, chunk)| {
+                    let addr = offset + (row_ix * 16) as u64;
+                    let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
+                    let ascii: String = chunk
+                        .iter()
+                        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                        .collect();
+                    json!({
+                        "address": addr,
+                        "hex": hex.join(" "),
+                        "ascii": ascii,
+                        "bytes": chunk,
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "hex",
+                "offset": offset,
+                "count": count,
+                "rows": rows,
+            }));
+            return;
+        }
+        for (row_ix, chunk) in data.chunks(16).enumerate() {
             let addr = offset + (row_ix * 16) as u64;
             let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
             let ascii: String = chunk
@@ -130,15 +220,15 @@ impl Console {
         let arch = match disasm::Arch::parse(arch_raw) {
             Some(arch) => arch,
             None => {
-                println!("Unknown architecture: {arch_raw}");
-                println!(
-                    "Available: {}",
+                let message = format!(
+                    "Unknown architecture: {arch_raw}; available: {}",
                     disasm::Arch::ALL
                         .iter()
                         .map(|a| a.label())
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                self.emit_fail("disasm", &message);
                 return;
             }
         };
@@ -150,21 +240,41 @@ impl Console {
             _ => (0, 16),
         };
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("disasm", "No file open");
             return;
         };
         if offset >= buffer.len() {
-            println!("offset {offset} beyond end");
+            self.emit_fail("disasm", &format!("offset {offset} beyond end"));
             return;
         }
         let count = count.min((buffer.len() - offset) as usize);
         match disasm::disassemble(arch, &buffer.slice(offset, count), offset, count) {
             Ok(insns) => {
-                for insn in insns {
-                    println!("{}: {}", format!("{:08X}", insn.address_u64()), insn.text());
+                if self.json_now {
+                    let instructions: Vec<Value> = insns
+                        .iter()
+                        .map(|insn| {
+                            json!({
+                                "address": insn.address_u64(),
+                                "size": insn.size,
+                                "text": insn.text(),
+                            })
+                        })
+                        .collect();
+                    emit_json(json!({
+                        "command": "disasm",
+                        "arch": arch.label(),
+                        "offset": offset,
+                        "count": count,
+                        "instructions": instructions,
+                    }));
+                } else {
+                    for insn in insns {
+                        println!("{}: {}", format!("{:08X}", insn.address_u64()), insn.text());
+                    }
                 }
             }
-            Err(err) => println!("Disassembly failed: {err}"),
+            Err(err) => self.emit_fail("disasm", &format!("Disassembly failed: {err}")),
         }
     }
 
@@ -173,7 +283,7 @@ impl Console {
         let arch = match disasm::Arch::parse(arch_raw) {
             Some(arch) => arch,
             None => {
-                println!("Unknown architecture: {arch_raw}");
+                self.emit_fail("analyze", &format!("Unknown architecture: {arch_raw}"));
                 return;
             }
         };
@@ -188,8 +298,9 @@ impl Console {
                 raw.parse::<u64>().ok()
             }
         });
+        let json_mode = self.json_now;
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("analyze", "No file open");
             return;
         };
         let len = buffer.len();
@@ -197,10 +308,15 @@ impl Console {
         let info = match parsed {
             Ok(info) => info,
             Err(err) => {
-                println!("Could not parse binary: {err}");
+                self.emit_fail("analyze", &format!("Could not parse binary: {err}"));
                 return;
             }
         };
+        let format_label = info
+            .as_ref()
+            .map(|info| info.format.label())
+            .unwrap_or("unknown");
+        let image_base = info.as_ref().map(|info| info.image_base).unwrap_or(0);
 
         // Standalone PDB files: report symbols and/or source debug info.
         if let Some(format) = info.as_ref().map(|info| info.format)
@@ -210,7 +326,17 @@ impl Console {
             )
         {
             if let Some(info) = info.as_ref() {
-                print_pdb_info(info);
+                if json_mode {
+                    emit_json(json!({
+                        "command": "analyze",
+                        "kind": "pdb",
+                        "arch": arch.label(),
+                        "format": format_label,
+                        "pdb": info.pdb.as_ref().map(pdb_json),
+                    }));
+                } else {
+                    print_pdb_info(info);
+                }
             }
             return;
         }
@@ -233,12 +359,15 @@ impl Console {
             } else {
                 None
             };
-            println!("== CLR assembly: {} methods ==", clr.methods.len());
-            if embedded_pdb.is_some() {
-                println!("source PDB: embedded");
-            } else if let Some((pdb_path, _)) = &sibling_pdb {
-                println!("source PDB: {}", pdb_path.display());
+            if !json_mode {
+                println!("== CLR assembly: {} methods ==", clr.methods.len());
+                if embedded_pdb.is_some() {
+                    println!("source PDB: embedded");
+                } else if let Some((pdb_path, _)) = &sibling_pdb {
+                    println!("source PDB: {}", pdb_path.display());
+                }
             }
+            let mut methods_json = Vec::new();
             for method in &clr.methods {
                 let mut instructions = match disasm::disassemble(
                     disasm::Arch::Clr,
@@ -248,7 +377,19 @@ impl Console {
                 ) {
                     Ok(instructions) => instructions,
                     Err(err) => {
-                        println!("== {} @ {:#x}: disassembly failed: {err} ==", method.name, method.rva);
+                        if json_mode {
+                            methods_json.push(json!({
+                                "name": method.name,
+                                "rva": method.rva,
+                                "token": method.token,
+                                "error": err,
+                            }));
+                        } else {
+                            println!(
+                                "== {} @ {:#x}: disassembly failed: {err} ==",
+                                method.name, method.rva
+                            );
+                        }
                         continue;
                     }
                 };
@@ -258,6 +399,10 @@ impl Console {
                 resolve_tokens(&mut instructions, &clr.token_names);
                 let mut names = BTreeMap::new();
                 names.insert(0u64, method.name.clone());
+                let title = format!("{} [RVA {:#x}]", method.name, method.rva);
+                let mut method_json = json_mode.then(|| {
+                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names)
+                });
                 if let Some(pdb) = embedded_pdb.or_else(|| {
                     sibling_pdb
                         .as_ref()
@@ -265,23 +410,49 @@ impl Console {
                 }) {
                     let rid = method.token & 0x00FF_FFFF;
                     if let Some(debug) = pdb.method_info(rid) {
-                        println!("  source:");
-                        for point in debug.points.iter().take(16) {
-                            println!("    {}", format_sequence_point(pdb, point));
-                        }
-                        if debug.points.len() > 16 {
-                            println!("    … {} more points", debug.points.len() - 16);
+                        if json_mode {
+                            if let Some(method_json) = method_json.as_mut() {
+                                method_json["token"] = json!(method.token);
+                                method_json["rva"] = json!(method.rva);
+                                method_json["source"] = json!({
+                                    "document": pdb.document_path(debug.document),
+                                    "points": debug.points.iter().map(|point| {
+                                        sequence_point_json(pdb, point)
+                                    }).collect::<Vec<_>>(),
+                                });
+                            }
+                        } else {
+                            println!("  source:");
+                            for point in debug.points.iter().take(16) {
+                                println!("    {}", format_sequence_point(pdb, point));
+                            }
+                            if debug.points.len() > 16 {
+                                println!("    … {} more points", debug.points.len() - 16);
+                            }
                         }
                     }
                 }
-                print_analysis(
-                    &format!("{} [RVA {:#x}]", method.name, method.rva),
-                    0,
-                    method.il.len(),
-                    &instructions,
-                    focus,
-                    &names,
-                );
+                if let Some(method_json) = method_json {
+                    methods_json.push(method_json);
+                } else {
+                    print_analysis(
+                        &title,
+                        0,
+                        method.il.len(),
+                        &instructions,
+                        focus,
+                        &names,
+                    );
+                }
+            }
+            if json_mode {
+                emit_json(json!({
+                    "command": "analyze",
+                    "kind": "clr",
+                    "arch": arch.label(),
+                    "format": format_label,
+                    "methods": methods_json,
+                }));
             }
             return;
         }
@@ -291,7 +462,14 @@ impl Console {
             && let Some(java) = info.as_ref().and_then(|info| info.java.as_ref())
             && !java.methods.is_empty()
         {
-            println!("== Java class {}: {} methods ==", java.class_name, java.methods.len());
+            if !json_mode {
+                println!(
+                    "== Java class {}: {} methods ==",
+                    java.class_name,
+                    java.methods.len()
+                );
+            }
+            let mut methods_json = Vec::new();
             for method in &java.methods {
                 let mut instructions = match disasm::disassemble(
                     disasm::Arch::Jvm,
@@ -301,10 +479,18 @@ impl Console {
                 ) {
                     Ok(instructions) => instructions,
                     Err(err) => {
-                        println!(
-                            "== {} @ {:#x}: disassembly failed: {err} ==",
-                            method.name, method.code_offset
-                        );
+                        if json_mode {
+                            methods_json.push(json!({
+                                "name": method.name,
+                                "code_offset": method.code_offset,
+                                "error": err,
+                            }));
+                        } else {
+                            println!(
+                                "== {} @ {:#x}: disassembly failed: {err} ==",
+                                method.name, method.code_offset
+                            );
+                        }
                         continue;
                     }
                 };
@@ -314,14 +500,36 @@ impl Console {
                 resolve_tokens(&mut instructions, &java.token_names);
                 let mut names = BTreeMap::new();
                 names.insert(0u64, method.name.clone());
-                print_analysis(
-                    &format!("{} [file {:#x}]", method.name, method.code_offset),
-                    0,
-                    method.code.len(),
-                    &instructions,
-                    focus,
-                    &names,
-                );
+                let title = format!("{} [file {:#x}]", method.name, method.code_offset);
+                if json_mode {
+                    methods_json.push(analysis_json(
+                        &title,
+                        0,
+                        method.code.len(),
+                        &instructions,
+                        focus,
+                        &names,
+                    ));
+                } else {
+                    print_analysis(
+                        &title,
+                        0,
+                        method.code.len(),
+                        &instructions,
+                        focus,
+                        &names,
+                    );
+                }
+            }
+            if json_mode {
+                emit_json(json!({
+                    "command": "analyze",
+                    "kind": "java",
+                    "arch": arch.label(),
+                    "format": format_label,
+                    "class_name": java.class_name,
+                    "methods": methods_json,
+                }));
             }
             return;
         }
@@ -356,12 +564,15 @@ impl Console {
             }
             None => vec![binary::raw_section(len)],
         };
-        if !symbol_names.is_empty() {
-            println!("symbols: {}", symbol_names.len());
+        if !json_mode {
+            if !symbol_names.is_empty() {
+                println!("symbols: {}", symbol_names.len());
+            }
+            if !imports.is_empty() {
+                println!("imports: {}", imports.len());
+            }
         }
-        if !imports.is_empty() {
-            println!("imports: {}", imports.len());
-        }
+        let mut sections_json = Vec::new();
         for section in sections {
             let size = section.size.min(8 * 1024 * 1024) as usize;
             let bytes = buffer.slice(section.offset, size);
@@ -369,59 +580,149 @@ impl Console {
                 match disasm::disassemble(arch, &bytes, section.address, max_instructions) {
                     Ok(instructions) => instructions,
                     Err(err) => {
-                        println!("== {}: disassembly failed: {err} ==", section.name);
+                        if json_mode {
+                            sections_json.push(json!({
+                                "name": section.name,
+                                "base": section.address,
+                                "size": size,
+                                "error": err,
+                            }));
+                        } else {
+                            println!("== {}: disassembly failed: {err} ==", section.name);
+                        }
                         continue;
                     }
                 };
             if instructions.is_empty() {
                 continue;
             }
-            print_analysis(
-                &section.name,
-                section.address,
-                size,
-                &instructions,
-                focus,
-                &symbol_names,
-            );
+            if json_mode {
+                sections_json.push(analysis_json(
+                    &section.name,
+                    section.address,
+                    size,
+                    &instructions,
+                    focus,
+                    &symbol_names,
+                ));
+            } else {
+                print_analysis(
+                    &section.name,
+                    section.address,
+                    size,
+                    &instructions,
+                    focus,
+                    &symbol_names,
+                );
+            }
+        }
+        if json_mode {
+            emit_json(json!({
+                "command": "analyze",
+                "kind": "binary",
+                "arch": arch.label(),
+                "format": format_label,
+                "image_base": image_base,
+                "size": len,
+                "symbols": symbols.len(),
+                "imports": imports.len(),
+                "focus": focus,
+                "sections": sections_json,
+            }));
         }
     }
 
     fn show_pdb(&mut self) {
+        let json_mode = self.json_now;
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("pdb", "No file open");
             return;
         };
         let len = buffer.len();
         let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
         match parsed {
-            Ok(Some(info)) if info.pdb.is_some() => print_pdb_info(&info),
-            Ok(_) => println!("Not a PDB file"),
-            Err(err) => println!("Could not parse PDB: {err}"),
+            Ok(Some(info)) if info.pdb.is_some() => {
+                if json_mode {
+                    emit_json(json!({
+                        "command": "pdb",
+                        "ok": true,
+                        "format": info.format.label(),
+                        "pdb": info.pdb.as_ref().map(pdb_json),
+                    }));
+                } else {
+                    print_pdb_info(&info);
+                }
+            }
+            Ok(_) => self.emit_fail("pdb", "Not a PDB file"),
+            Err(err) => self.emit_fail("pdb", &format!("Could not parse PDB: {err}")),
         }
     }
 
-    fn parse_info(&self) -> Option<binary::BinaryInfo> {
-        let buffer = self.buffer.as_ref()?;
+    fn parse_info(&self) -> Result<Option<binary::BinaryInfo>, String> {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return Err("No file open".to_string());
+        };
         let len = buffer.len();
-        match binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len)) {
-            Ok(info) => info,
+        binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len))
+    }
+
+    fn parsed_info_or_fail(&self, command: &str) -> Option<binary::BinaryInfo> {
+        match self.parse_info() {
+            Ok(Some(info)) => Some(info),
+            Ok(None) => {
+                self.emit_fail(command, "Unrecognised or unreadable binary format");
+                None
+            }
             Err(err) => {
-                println!("Could not parse binary: {err}");
+                self.emit_fail(command, &err);
                 None
             }
         }
     }
 
     fn show_info(&mut self) {
+        let json_mode = self.json_now;
         let Some(buffer) = self.buffer.as_ref() else {
-            println!("No file open");
+            self.emit_fail("info", "No file open");
             return;
         };
         let size = buffer.len();
-        let Some(info) = self.parse_info() else {
+        let Some(info) = self.parsed_info_or_fail("info") else {
             return;
         };
+        let sections: Vec<&binary::Section> = if info.sections.is_empty() {
+            info.pdb
+                .as_ref()
+                .map(|pdb| pdb.sections.iter().collect())
+                .unwrap_or_default()
+        } else {
+            info.sections.iter().collect()
+        };
+        if json_mode {
+            let sections: Vec<Value> = sections
+                .iter()
+                .map(|section| {
+                    json!({
+                        "name": section.name,
+                        "address": section.address,
+                        "offset": section.offset,
+                        "size": section.size,
+                        "executable": section.executable,
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "info",
+                "format": info.format.label(),
+                "size": size,
+                "image_base": info.image_base,
+                "sections": sections,
+                "symbols": info.symbols.len(),
+                "imports": info.imports.len(),
+                "pdb": info.pdb.as_ref().map(pdb_summary_json),
+            }));
+            return;
+        }
         println!("format: {}", info.format.label());
         println!("size: {size} bytes ({size:#x})");
         if info.image_base != 0 {
@@ -445,14 +746,6 @@ impl Console {
                 }
             }
         }
-        let sections: Vec<&binary::Section> = if info.sections.is_empty() {
-            info.pdb
-                .as_ref()
-                .map(|pdb| pdb.sections.iter().collect())
-                .unwrap_or_default()
-        } else {
-            info.sections.iter().collect()
-        };
         for section in sections.iter().take(64) {
             println!(
                 "  {:<16} addr {:#x}..{:#x} file {:#x}..{:#x} {}",
@@ -470,25 +763,33 @@ impl Console {
     }
 
     fn show_symbols(&mut self, args: &[String]) {
-        let Some(info) = self.parse_info() else {
-            if self.buffer.is_some() {
-                println!("Unrecognised or unreadable binary format");
-            } else {
-                println!("No file open");
-            }
+        let json_mode = self.json_now;
+        let Some(info) = self.parsed_info_or_fail("symbols") else {
             return;
         };
-        let filter = args.first().map(|raw| raw.to_lowercase());
+        let filter_raw = args.first().map(String::as_str);
+        let filter = filter_raw.map(|raw| raw.to_lowercase());
         let mut shown = 0usize;
         let total = info.symbols.len();
+        let mut entries = Vec::new();
         for symbol in &info.symbols {
             let name = symbol.display_name();
-            if let Some(filter) = &filter {
-                if !name.to_lowercase().contains(filter)
-                    && !symbol.name.to_lowercase().contains(filter)
-                {
-                    continue;
-                }
+            if let Some(filter) = &filter
+                && !name.to_lowercase().contains(filter)
+                && !symbol.name.to_lowercase().contains(filter)
+            {
+                continue;
+            }
+            if json_mode {
+                entries.push(json!({
+                    "address": symbol.address,
+                    "name": name.as_ref(),
+                    "raw_name": symbol.name,
+                    "size": symbol.size,
+                    "kind": symbol_kind_label(symbol.kind),
+                }));
+                shown += 1;
+                continue;
             }
             if shown >= 200 {
                 break;
@@ -506,28 +807,48 @@ impl Console {
             );
             shown += 1;
         }
-        println!("symbols: {total} (shown {shown})");
+        if json_mode {
+            emit_json(json!({
+                "command": "symbols",
+                "filter": filter_raw,
+                "total": total,
+                "shown": shown,
+                "symbols": entries,
+            }));
+        } else {
+            println!("symbols: {total} (shown {shown})");
+        }
     }
 
     fn show_imports(&mut self, args: &[String]) {
-        let Some(info) = self.parse_info() else {
-            if self.buffer.is_some() {
-                println!("Unrecognised or unreadable binary format");
-            } else {
-                println!("No file open");
-            }
+        let json_mode = self.json_now;
+        let Some(info) = self.parsed_info_or_fail("imports") else {
             return;
         };
-        let filter = args.first().map(|raw| raw.to_lowercase());
+        let filter_raw = args.first().map(String::as_str);
+        let filter = filter_raw.map(|raw| raw.to_lowercase());
         let mut shown = 0usize;
+        let total = info.imports.len();
+        let mut entries = Vec::new();
         for import in &info.imports {
             let name = import.display_name();
-            if let Some(filter) = &filter {
-                if !name.to_lowercase().contains(filter)
-                    && !import.name.to_lowercase().contains(filter)
-                {
-                    continue;
-                }
+            if let Some(filter) = &filter
+                && !name.to_lowercase().contains(filter)
+                && !import.name.to_lowercase().contains(filter)
+            {
+                continue;
+            }
+            if json_mode {
+                entries.push(json!({
+                    "name": name.as_ref(),
+                    "raw_name": import.name,
+                    "library": import.library,
+                    "slot": import.slot,
+                    "stub": import.stub,
+                    "kind": symbol_kind_label(import.kind),
+                }));
+                shown += 1;
+                continue;
             }
             if shown >= 200 {
                 break;
@@ -545,37 +866,87 @@ impl Console {
             println!("  {:<8} {}{}", format!("{:?}", import.kind), name, details);
             shown += 1;
         }
-        println!("imports: {} (shown {shown})", info.imports.len());
+        if json_mode {
+            emit_json(json!({
+                "command": "imports",
+                "filter": filter_raw,
+                "total": total,
+                "shown": shown,
+                "imports": entries,
+            }));
+        } else {
+            println!("imports: {total} (shown {shown})");
+        }
     }
 
     fn convert_address(&mut self, args: &[String], to_offset: bool) {
+        let json_mode = self.json_now;
+        let command = if to_offset { "v2f" } else { "f2v" };
         let Some(raw) = args.first() else {
-            println!(
-                "Usage: {} <{}>",
-                if to_offset { "v2f" } else { "f2v" },
-                if to_offset { "address" } else { "file-offset" }
+            self.emit_fail(
+                command,
+                &format!(
+                    "Usage: {} <{}>",
+                    command,
+                    if to_offset { "address" } else { "file-offset" }
+                ),
             );
             return;
         };
         let Some(value) = parse_number(raw) else {
-            println!("Bad number: {raw} (use decimal or 0x-prefixed hex)");
+            self.emit_fail(
+                command,
+                &format!("Bad number: {raw} (use decimal or 0x-prefixed hex)"),
+            );
             return;
         };
-        let Some(info) = self.parse_info() else {
-            if self.buffer.is_none() {
-                println!("No file open");
-            }
+        let Some(info) = self.parsed_info_or_fail(command) else {
             return;
         };
         if to_offset {
             match info.address_to_offset(value) {
-                Some(offset) => println!("{value:#x} -> file offset {offset:#x} ({offset})"),
-                None => println!("Address {value:#x} is not inside a file-backed section"),
+                Some(offset) => {
+                    if json_mode {
+                        emit_json(json!({
+                            "command": "v2f",
+                            "ok": true,
+                            "address": value,
+                            "offset": offset,
+                        }));
+                    } else {
+                        println!("{value:#x} -> file offset {offset:#x} ({offset})");
+                    }
+                }
+                None => {
+                    let message = format!("Address {value:#x} is not inside a file-backed section");
+                    if json_mode {
+                        emit_json(json!({
+                            "command": "v2f",
+                            "ok": false,
+                            "address": value,
+                            "offset": null,
+                            "error": message,
+                        }));
+                    } else {
+                        println!("{message}");
+                    }
+                }
             }
         } else {
             match info.offset_to_address(value) {
                 Some(address) => {
-                    if info.image_base != 0 {
+                    if json_mode {
+                        let rva = (info.image_base != 0).then_some(address);
+                        let va = (info.image_base != 0).then(|| info.image_base.saturating_add(address));
+                        emit_json(json!({
+                            "command": "f2v",
+                            "ok": true,
+                            "offset": value,
+                            "address": address,
+                            "rva": rva,
+                            "va": va,
+                        }));
+                    } else if info.image_base != 0 {
                         let va = info.image_base.saturating_add(address);
                         println!(
                             "file offset {value:#x} -> RVA {address:#x} (VA {va:#x})"
@@ -584,32 +955,309 @@ impl Console {
                         println!("file offset {value:#x} -> address {address:#x}");
                     }
                 }
-                None => println!("File offset {value:#x} is not inside a mapped section"),
+                None => {
+                    let message = format!("File offset {value:#x} is not inside a mapped section");
+                    if json_mode {
+                        emit_json(json!({
+                            "command": "f2v",
+                            "ok": false,
+                            "offset": value,
+                            "address": null,
+                            "rva": null,
+                            "va": null,
+                            "error": message,
+                        }));
+                    } else {
+                        println!("{message}");
+                    }
+                }
             }
         }
     }
 
     fn help(&self) {
-        println!("Commands:");
-        println!("  open <path>      open a file");
-        println!(
-            "  inspect [off] [n]  print the data-format table for bytes at off (default 0, 8)"
-        );
-        println!("  hex [off] [n]   print a hex dump from off (default 0, 16)");
-        println!(
-            "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)"
-        );
-        println!(
-            "  analyze <arch> [max]     decode executable sections and print classification, functions, call graph, constants, CFG, xrefs"
-        );
-        println!("  pdb              show PDB documents/sequence points or native symbols");
-        println!("  info             show format, image base, sections, symbols/imports/PDB counts");
-        println!("  symbols [filter]  list symbols (demangled), optionally substring-filtered");
-        println!("  imports [filter]  list imports with library, slot and PLT stub");
-        println!("  v2f <address>    address (VA/RVA) -> file offset");
-        println!("  f2v <offset>     file offset -> address (RVA/VA for PE)");
-        println!("  quit");
+        let lines = [
+            "  open <path>      open a file",
+            "  inspect [off] [n]  print the data-format table for bytes at off (default 0, 8)",
+            "  hex [off] [n]   print a hex dump from off (default 0, 16)",
+            "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)",
+            "  analyze <arch> [max] [focus]  decode executable sections and print classification, functions, call graph, constants, CFG, xrefs",
+            "  pdb              show PDB documents/sequence points or native symbols",
+            "  info             show format, image base, sections, symbols/imports/PDB counts",
+            "  symbols [filter]  list symbols (demangled), optionally substring-filtered",
+            "  imports [filter]  list imports with library, slot and PLT stub",
+            "  v2f <address>    address (VA/RVA) -> file offset",
+            "  f2v <offset>     file offset -> address (RVA/VA for PE)",
+            "  json [on|off]    toggle JSON output for subsequent commands",
+            "  (append --json to supported commands or pass --json globally for NDJSON)",
+            "  quit",
+        ];
+        if self.json_now {
+            emit_json(json!({"command": "help", "commands": lines}));
+        } else {
+            println!("Commands:");
+            for line in lines {
+                println!("{line}");
+            }
+        }
     }
+}
+
+fn emit_json(value: Value) {
+    println!("{value}");
+}
+
+fn symbol_kind_label(kind: binary::SymbolKind) -> &'static str {
+    match kind {
+        binary::SymbolKind::Function => "function",
+        binary::SymbolKind::Object => "object",
+        binary::SymbolKind::Other => "other",
+    }
+}
+
+fn constant_source_label(source: inst_analysis::ConstantSource) -> &'static str {
+    match source {
+        inst_analysis::ConstantSource::Immediate => "immediate",
+        inst_analysis::ConstantSource::BranchTarget => "branch-target",
+        inst_analysis::ConstantSource::MemoryPcRelative => "pc-relative",
+        inst_analysis::ConstantSource::MemoryAbsolute => "absolute",
+        inst_analysis::ConstantSource::Metadata => "metadata",
+    }
+}
+
+fn reference_kind_label(kind: ReferenceKind) -> &'static str {
+    match kind {
+        ReferenceKind::BranchTarget => "branch",
+        ReferenceKind::CallTarget => "call",
+        ReferenceKind::MemoryAddress => "memory",
+        ReferenceKind::Constant => "constant",
+        ReferenceKind::String => "string",
+        ReferenceKind::Metadata => "metadata",
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn pdb_summary_json(pdb: &binary::pdb::PdbInfo) -> Value {
+    json!({
+        "kind": match pdb.kind {
+            binary::pdb::PdbKind::Portable => "portable",
+            binary::pdb::PdbKind::Native => "native",
+        },
+        "documents": pdb.documents.len(),
+        "methods": pdb.methods.len(),
+        "sections": pdb.sections.len(),
+    })
+}
+
+fn sequence_point_json(
+    pdb: &binary::pdb::PdbInfo,
+    point: &binary::pdb::SequencePoint,
+) -> Value {
+    json!({
+        "il_offset": point.il_offset,
+        "document": point.document,
+        "source": pdb.document_path(point.document),
+        "start_line": point.start_line,
+        "start_column": point.start_column,
+        "end_line": point.end_line,
+        "end_column": point.end_column,
+        "hidden": point.hidden,
+    })
+}
+
+fn pdb_json(pdb: &binary::pdb::PdbInfo) -> Value {
+    let documents: Vec<Value> = pdb
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(index, document)| {
+            json!({
+                "row": index + 1,
+                "path": document.path,
+                "hash_algorithm": document.hash_algorithm,
+                "hash": hex_bytes(&document.hash),
+                "language": document.language,
+            })
+        })
+        .collect();
+    let methods: Vec<Value> = pdb
+        .methods
+        .iter()
+        .map(|method| {
+            json!({
+                "method_index": method.method_index,
+                "document": method.document,
+                "document_path": pdb.document_path(method.document),
+                "points": method
+                    .points
+                    .iter()
+                    .map(|point| sequence_point_json(pdb, point))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let sections: Vec<Value> = pdb
+        .sections
+        .iter()
+        .map(|section| {
+            json!({
+                "name": section.name,
+                "address": section.address,
+                "size": section.size,
+                "executable": section.executable,
+            })
+        })
+        .collect();
+    json!({
+        "kind": match pdb.kind {
+            binary::pdb::PdbKind::Portable => "portable",
+            binary::pdb::PdbKind::Native => "native",
+        },
+        "documents": documents,
+        "methods": methods,
+        "sections": sections,
+    })
+}
+
+fn analysis_json(
+    name: &str,
+    base: u64,
+    size: usize,
+    instructions: &[inst_model::Instruction],
+    focus: Option<u64>,
+    symbol_names: &BTreeMap<u64, String>,
+) -> Value {
+    let summary = analyze_program_with_names(instructions, symbol_names);
+    let categories: BTreeMap<String, usize> = summary
+        .categories
+        .iter()
+        .map(|(category, count)| (format!("{category:?}"), *count))
+        .collect();
+    let functions: Vec<Value> = summary
+        .functions()
+        .iter()
+        .map(|function| {
+            json!({
+                "id": function.id,
+                "name": function.name,
+                "start": function.start,
+                "end": function.end,
+                "instruction_count": function.instruction_count,
+                "callers": summary.call_graph.callers_of(function.id),
+                "callees": summary.call_graph.callees_of(function.id),
+            })
+        })
+        .collect();
+    let external_calls: Vec<Value> = summary
+        .call_graph
+        .external_calls
+        .iter()
+        .map(|edge| {
+            let target_name = match edge.to {
+                Some(to) if edge.kind == inst_analysis::CallKind::Metadata => {
+                    metadata_name_at(instructions, edge.from, to)
+                }
+                Some(to) => symbol_names.get(&to).cloned(),
+                None => None,
+            };
+            json!({
+                "from": edge.from,
+                "to": edge.to,
+                "target_name": target_name,
+                "kind": match edge.kind {
+                    inst_analysis::CallKind::Direct => "direct",
+                    inst_analysis::CallKind::Indirect => "indirect",
+                    inst_analysis::CallKind::Metadata => "metadata",
+                },
+            })
+        })
+        .collect();
+    let mut constant_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut constants = Vec::new();
+    for (address, resolved) in &summary.constants {
+        for constant in resolved {
+            *constant_sources
+                .entry(constant_source_label(constant.source))
+                .or_insert(0) += 1;
+            constants.push(json!({
+                "address": address,
+                "value": constant.value,
+                "source": constant_source_label(constant.source),
+                "operand_index": constant.operand_index,
+                "signed": constant.signed,
+            }));
+        }
+    }
+    let cfg = build_cfg(instructions);
+    let blocks: Vec<Value> = cfg
+        .blocks
+        .iter()
+        .map(|block| {
+            json!({
+                "id": block.id,
+                "start": addr_value(block.start),
+                "end": addr_value(block.end),
+                "instructions": block.instructions.len(),
+                "successors": block.successors,
+                "predecessors": block.predecessors,
+                "indirect": block.has_indirect_successor,
+            })
+        })
+        .collect();
+    let edges: Vec<Value> = cfg
+        .edges
+        .iter()
+        .map(|edge| {
+            json!({
+                "from": edge.from,
+                "to": edge.to,
+                "kind": format!("{:?}", edge.kind),
+            })
+        })
+        .collect();
+    let xrefs = build_xrefs(instructions);
+    let mut xref_kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut xref_entries = Vec::new();
+    for (_, refs) in xrefs.iter() {
+        for reference in refs {
+            *xref_kinds
+                .entry(reference_kind_label(reference.kind))
+                .or_insert(0) += 1;
+            xref_entries.push(json!({
+                "from": reference.from,
+                "to": reference.to,
+                "kind": reference_kind_label(reference.kind),
+            }));
+        }
+    }
+    json!({
+        "name": name,
+        "base": base,
+        "size": size,
+        "focus": focus,
+        "instructions": instructions.len(),
+        "categories": categories,
+        "functions": functions,
+        "external_calls": external_calls,
+        "constants": constants,
+        "constant_sources": constant_sources,
+        "cfg": {
+            "blocks": blocks,
+            "edges": edges,
+        },
+        "xrefs": {
+            "targets": xrefs.iter().count(),
+            "by_kind": xref_kinds,
+            "entries": xref_entries,
+        },
+        "stack": {
+            "final_depth": summary.stack_state.depth,
+            "unresolved": summary.stack_state.unresolved,
+        },
+    })
 }
 
 fn parse_number(raw: &str) -> Option<u64> {
@@ -1011,11 +1659,26 @@ impl Console {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return true;
         }
-        let parts: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+        let mut force_json = false;
+        let parts: Vec<String> = trimmed
+            .split_whitespace()
+            .filter_map(|part| {
+                if part == "--json" {
+                    force_json = true;
+                    None
+                } else {
+                    Some(part.to_string())
+                }
+            })
+            .collect();
+        if parts.is_empty() {
+            return true;
+        }
+        self.json_now = self.json || force_json;
         match parts[0].as_str() {
             "open" => {
                 if parts.len() < 2 {
-                    println!("Usage: open <path>");
+                    self.emit_fail("open", "Usage: open <path>");
                 } else {
                     self.open(&parts[1..].join(" "));
                 }
@@ -1030,17 +1693,31 @@ impl Console {
             "imports" => self.show_imports(&parts[1..]),
             "v2f" => self.convert_address(&parts[1..], true),
             "f2v" => self.convert_address(&parts[1..], false),
+            "json" => {
+                let enabled = match parts.get(1).map(String::as_str) {
+                    Some("on" | "true") => true,
+                    Some("off" | "false") => false,
+                    _ => !self.json,
+                };
+                self.json = enabled;
+                self.json_now = enabled;
+                if enabled {
+                    emit_json(json!({"command": "json", "enabled": true}));
+                } else {
+                    println!("JSON output off");
+                }
+            }
             "help" => self.help(),
             "quit" | "exit" => return false,
-            other => println!("Unknown command: {other}"),
+            other => self.emit_fail("unknown", &format!("Unknown command: {other}")),
         }
         true
     }
 }
-
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut console = Console::new();
+    let default_json = args.iter().any(|arg| arg == "--json");
+    let mut console = Console::new(default_json);
 
     if let Some(pos) = args.iter().position(|arg| arg == "--script" || arg == "-f") {
         let Some(path) = args.get(pos + 1) else {

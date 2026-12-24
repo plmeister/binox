@@ -95,7 +95,7 @@ independent of any particular architecture or view.
 - [ ] **Resolve GOT/IAT indirect calls in analysis**: direct PLT/thunk calls already resolve through synthetic import symbols (ELF PLT and PE `FF 25` thunk scan); remaining `call qword ptr [rip+disp]`/GOT operand calls should report imported symbol names in xrefs/call graph.
 - [ ] **Address-space helpers in GUI/CLI**: `v2f`/`f2v` implemented in console; add VA/RVA/file-offset display, image-base readout and rebase option throughout UI/listing.
 - [x] **Scriptable/headless commands**: `binox --script <file>` and `binox --exec "<cmd>; ..."` run console commands without a prompt; script comments (`#`) and `quit` supported.
-- [ ] **Structured JSON output**: `--json` variants for `info`, `symbols`, `imports`, `analyze` for tooling pipelines.
+- [x] **Structured JSON output**: `--json` (global or per-command) emits NDJSON objects for `info`, `symbols`, `imports`, `analyze`, `v2f`/`f2v`, `inspect`, `hex`, `disasm`, `open`, `pdb` and `help`; `analyze` includes sections/functions/call graph/constants/CFG/xrefs, plus CLR/JVM methods and PDB sequence points.
 - [x] **Basic section/info inspection**: console `info`, `symbols [filter]`, `imports [filter]`, `v2f`, `f2v`.
 - [ ] **GUI navigation wiring**: clickable call targets/xrefs, Functions/Imports/Symbols side panels, go-to-address/function, jump-to-source-line from PDBs.
 - [ ] **Expanded search**: find text/UTF-8/UTF-16, immediates, and references-to-address interactively; reuse existing xref index.
