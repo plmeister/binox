@@ -201,7 +201,20 @@ impl DisasmPanel {
         match parsed {
             Ok(Some(info)) => {
                 self.format = Some(info.format);
-                self.symbols = info.symbols;
+                let mut symbols = info.symbols;
+                for import in &info.imports {
+                    for address in [import.slot, import.stub].into_iter().flatten() {
+                        if !symbols.iter().any(|symbol| symbol.address == address) {
+                            symbols.push(Symbol {
+                                name: import.name.clone(),
+                                address,
+                                size: 0,
+                                kind: import.kind,
+                            });
+                        }
+                    }
+                }
+                self.symbols = symbols;
                 let mut sections: Vec<Section> = info
                     .sections
                     .into_iter()

@@ -538,12 +538,10 @@ impl Console {
             .as_ref()
             .map(|info| info.symbols.clone())
             .unwrap_or_default();
-        let mut symbol_names: BTreeMap<u64, String> = BTreeMap::new();
-        for symbol in &symbols {
-            symbol_names
-                .entry(symbol.address)
-                .or_insert_with(|| symbol.display_name().into_owned());
-        }
+        let symbol_names: BTreeMap<u64, String> = info
+            .as_ref()
+            .map(binary::BinaryInfo::named_addresses)
+            .unwrap_or_default();
         let imports = info
             .as_ref()
             .map(|info| info.imports.clone())
@@ -1230,6 +1228,7 @@ fn analysis_json(
                 "from": reference.from,
                 "to": reference.to,
                 "kind": reference_kind_label(reference.kind),
+                "target_name": symbol_names.get(&reference.to),
             }));
         }
     }
@@ -1650,6 +1649,26 @@ fn print_analysis(
             .collect::<Vec<_>>()
             .join(" ")
     );
+    let named: Vec<_> = xrefs
+        .iter()
+        .flat_map(|(_, refs)| refs.iter())
+        .filter_map(|reference| {
+            symbol_names
+                .get(&reference.to)
+                .map(|name| (reference, name))
+        })
+        .collect();
+    for (reference, name) in named.iter().take(16) {
+        println!(
+            "  xref {:#x} -> {name} {:#x} ({})",
+            reference.from,
+            reference.to,
+            reference_kind_label(reference.kind)
+        );
+    }
+    if named.len() > 16 {
+        println!("  … {} more named xrefs", named.len() - 16);
+    }
 }
 
 impl Console {

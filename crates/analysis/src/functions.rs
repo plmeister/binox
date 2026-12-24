@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use inst_model::{Address, ControlFlow, Instruction, MetadataKind, Operand, Target};
 
+use crate::references::{ReferenceKind, references};
+
 /// One function: a contiguous run of instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
@@ -310,13 +312,28 @@ pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
                 _ if metadata_calls => {}
                 _ => out.push(CallEdge {
                     from: address_of(instruction),
-                    to: None,
+                    to: indirect_call_target(instruction),
                     kind: CallKind::Indirect,
                 }),
             }
         }
     }
     out
+}
+
+/// For an indirect call through a memory operand (`call [rip+disp]` / IAT
+/// slot), resolve the referenced slot address from the common operand facts.
+fn indirect_call_target(instruction: &Instruction) -> Option<u64> {
+    if !matches!(
+        &instruction.control_flow,
+        ControlFlow::Call { target } if !matches!(target, Target::Direct(_))
+    ) {
+        return None;
+    }
+    references(instruction)
+        .into_iter()
+        .find(|reference| reference.kind == ReferenceKind::CallTarget)
+        .map(|reference| reference.address)
 }
 
 /// Function id containing `address`, if any.
@@ -431,6 +448,36 @@ mod tests {
         // which lies outside the analyzed set.
         assert_eq!(graph.callees_of(0), [1]);
         assert_eq!(graph.external_calls.len(), 1);
+    }
+
+    #[test]
+    fn indirect_memory_call_resolves_slot_and_import_name() {
+        use inst_model::{
+            AddressingMode, InstructionSet, Memory, Register, RegisterClass,
+        };
+        let rip = Register::new(InstructionSet::X86_64, RegisterClass::InstructionPointer, 0, 64);
+        let call = Instruction::new(Address::Virtual(0x1000), 6, InstructionSet::X86_64, "call", 0)
+            .with_control_flow(ControlFlow::Call {
+                target: Target::Indirect,
+            })
+            .with_operand(OperandEntry::explicit(
+                Operand::Memory(
+                    Memory::new(AddressingMode::PcRelative)
+                        .base(rip)
+                        .displacement(0x100),
+                ),
+                OperandAccess::READ,
+            ));
+        let ret = insn(0x1006, ControlFlow::Return);
+        let names = BTreeMap::from([(0x1106, "__libc_start_main".to_string())]);
+        let graph = CallGraph::build_with_names(&[call, ret], &names);
+        let edge = graph
+            .external_calls
+            .iter()
+            .find(|edge| edge.from == 0x1000)
+            .expect("indirect external call recorded");
+        assert_eq!(edge.kind, CallKind::Indirect);
+        assert_eq!(edge.to, Some(0x1106));
     }
 
     #[test]

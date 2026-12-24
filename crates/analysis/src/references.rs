@@ -91,6 +91,11 @@ fn address_value(address: inst_model::Address) -> u64 {
 /// emitted once, preserving first-seen order and kind.
 pub fn references(instruction: &Instruction) -> Vec<Reference> {
     let next = address_value(instruction.address).saturating_add(instruction.size as u64);
+    let indirect_call_memory = matches!(
+        &instruction.control_flow,
+        ControlFlow::Call { target } if !matches!(target, Target::Direct(_))
+    )
+    .then_some(ReferenceKind::CallTarget);
     let mut out = Vec::new();
     let mut push = |address: u64, kind: ReferenceKind, access: OperandAccess| {
         if !out.iter().any(|existing: &Reference| existing.address == address) {
@@ -136,7 +141,7 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
                 {
                     push(
                         next.wrapping_add(mem.displacement as u64),
-                        ReferenceKind::MemoryAddress,
+                        indirect_call_memory.unwrap_or(ReferenceKind::MemoryAddress),
                         entry.access,
                     );
                 }
@@ -144,7 +149,7 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
                     if mem.displacement >= 0 {
                         push(
                             mem.displacement as u64,
-                            ReferenceKind::MemoryAddress,
+                            indirect_call_memory.unwrap_or(ReferenceKind::MemoryAddress),
                             entry.access,
                         );
                     }
@@ -251,6 +256,27 @@ mod tests {
         assert_eq!(index.references_to(0x1008)[0].from, 0x1000);
         assert_eq!(index.references_to(0x2000)[0].kind, ReferenceKind::CallTarget);
         assert!(index.references_to(0xDEAD).is_empty());
+    }
+
+    #[test]
+    fn indirect_call_memory_operand_is_a_call_target_reference() {
+        let rip = reg(RegisterClass::InstructionPointer, 0, 64);
+        let call = Instruction::new(Address::Virtual(0x1000), 6, InstructionSet::X86_64, "call", 0)
+            .with_control_flow(ControlFlow::Call {
+                target: Target::Indirect,
+            })
+            .with_operand(OperandEntry::explicit(
+                Operand::Memory(
+                    Memory::new(AddressingMode::PcRelative)
+                        .base(rip)
+                        .displacement(0x100),
+                ),
+                OperandAccess::READ,
+            ));
+        let refs = references(&call);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].address, 0x1106);
+        assert_eq!(refs[0].kind, ReferenceKind::CallTarget);
     }
 
     #[test]

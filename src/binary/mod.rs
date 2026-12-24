@@ -4,6 +4,8 @@
 //! Parsing is intentionally read-only and bounds-checked; malformed headers
 //! return an error instead of panicking.
 
+use std::collections::BTreeMap;
+
 pub mod clr;
 pub mod demangle;
 pub mod elf;
@@ -187,6 +189,24 @@ impl BinaryInfo {
             return map(address - self.image_base);
         }
         None
+    }
+
+    /// Address -> display name map including symbols plus import slot/stub
+    /// names, used by listings and analysis to label GOT/IAT calls.
+    pub fn named_addresses(&self) -> BTreeMap<u64, String> {
+        let mut names = BTreeMap::new();
+        for symbol in &self.symbols {
+            names
+                .entry(symbol.address)
+                .or_insert_with(|| symbol.display_name().into_owned());
+        }
+        for import in &self.imports {
+            let label = import.display_name().into_owned();
+            for address in [import.slot, import.stub].into_iter().flatten() {
+                names.entry(address).or_insert_with(|| label.clone());
+            }
+        }
+        names
     }
 
     /// Convert a file offset to its stored image address (RVA for PE, VA for ELF).
