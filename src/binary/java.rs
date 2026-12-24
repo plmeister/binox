@@ -138,6 +138,8 @@ pub fn parse_file(
         format: BinaryFormat::JavaClass,
         sections,
         image_base: 0,
+        entry: None,
+        little_endian: true,
         symbols,
         imports: Vec::new(),
         clr: None,

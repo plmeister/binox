@@ -198,6 +198,9 @@ pub fn disassemble(
             }
         }
 
+        if insn.rflags_modified() != 0 {
+            flags = flags.union(InstructionFlags::SET_FLAGS);
+        }
         let (flow, flow_flag) = classify_flow(&insn);
         flags = flags.union(flow_flag);
         if model.operands.iter().all(|e| e.implicit) {

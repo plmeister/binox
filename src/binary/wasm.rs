@@ -351,6 +351,8 @@ pub fn parse_file(
         format: BinaryFormat::Wasm,
         sections,
         image_base: 0,
+        entry: None,
+        little_endian: true,
         symbols,
         imports,
         clr: None,

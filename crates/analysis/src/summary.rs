@@ -11,7 +11,7 @@ use inst_model::Instruction;
 use crate::classification::{Category, classify_sequence};
 use crate::constants::{ResolvedConstant, resolve_sequence};
 use crate::effects::{SequenceEffects, analyze_sequence};
-use crate::functions::{CallGraph, Function};
+use crate::functions::{CallGraph, Function, FunctionHints};
 use crate::stack::{StackEffect, StackState, track_stack};
 
 /// All sequence-level analysis results for one decoded instruction slice.
@@ -42,11 +42,20 @@ impl ProgramSummary {
         instructions: &[Instruction],
         names: &BTreeMap<u64, String>,
     ) -> Self {
+        Self::build_with_hints(instructions, names, &FunctionHints::default())
+    }
+
+    /// Build all summaries with discovery hints for function boundaries.
+    pub fn build_with_hints(
+        instructions: &[Instruction],
+        names: &BTreeMap<u64, String>,
+        hints: &FunctionHints,
+    ) -> Self {
         let effects = analyze_sequence(instructions);
         let (stack_effects, stack_state) = track_stack(instructions);
         let constants = resolve_sequence(instructions);
         let categories = classify_sequence(instructions);
-        let call_graph = CallGraph::build_with_names(instructions, names);
+        let call_graph = CallGraph::build_with_hints(instructions, names, hints);
         Self {
             effects,
             stack_effects,
@@ -82,6 +91,15 @@ pub fn analyze_program_with_names(
     names: &BTreeMap<u64, String>,
 ) -> ProgramSummary {
     ProgramSummary::build_with_names(instructions, names)
+}
+
+/// Build a combined summary with discovery hints for function boundaries.
+pub fn analyze_program_with_hints(
+    instructions: &[Instruction],
+    names: &BTreeMap<u64, String>,
+    hints: &FunctionHints,
+) -> ProgramSummary {
+    ProgramSummary::build_with_hints(instructions, names, hints)
 }
 
 #[cfg(test)]

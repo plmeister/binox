@@ -105,7 +105,7 @@ independent of any particular architecture or view.
 
 ### Medium effort
 - [x] **DWARF parser** (`gimli`): functions, inlines and line tables for ELF `.debug_*` and Mach-O `__DWARF` sections; DWARF names enrich stripped symbols, `dwarf`/`info`/`analyze`/JSON surface files/functions/inlines/lines, and the disassembly listing shows source file:line (`src/binary/dwarf.rs`).
-- [ ] **Recursive-descent function discovery**: follow call/jump targets, resolve switch/jump tables, split code from data, reduce false functions.
+- [x] **Recursive-descent function discovery**: follow call/jump targets, resolve switch/jump tables, skip unreachable data and seed from entry/symbols/DWARF/imports; `analyze` and `discover` consume the hints, and JSON reports roots/jump tables (`crates/analysis/src/discovery.rs`, `src/discovery.rs`).
 - [ ] **Go `pclntab`**: recover function names and source lines on stripped Go binaries.
 - [ ] **DEX/APK support**: DEX header, classes/methods/strings, method bytecode via JVM-like decoder contract.
 - [ ] **COFF `.obj` and `ar` archives**: object file sections/symbols/relocs and archive member browsing.

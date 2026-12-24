@@ -69,6 +69,18 @@ pub struct CallGraph {
     pub external_calls: Vec<CallEdge>,
 }
 
+/// Extra structure discovered before function identification: known entry
+/// points and branch targets that belong to an existing function (for example
+/// switch/jump-table case labels).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionHints {
+    pub starts: BTreeSet<u64>,
+    pub internal_targets: BTreeSet<u64>,
+    /// Split functions at address holes in the instruction list (recursive
+    /// discovery omits unreachable data between functions).
+    pub split_gaps: bool,
+}
+
 impl CallGraph {
     /// Build the function list and call graph from decoded instructions.
     pub fn build(instructions: &[Instruction]) -> Self {
@@ -81,7 +93,16 @@ impl CallGraph {
         instructions: &[Instruction],
         names: &BTreeMap<u64, String>,
     ) -> Self {
-        let functions = identify_functions_with_names(instructions, names);
+        Self::build_with_hints(instructions, names, &FunctionHints::default())
+    }
+
+    /// Build the function list and call graph using discovery hints.
+    pub fn build_with_hints(
+        instructions: &[Instruction],
+        names: &BTreeMap<u64, String>,
+        hints: &FunctionHints,
+    ) -> Self {
+        let functions = identify_functions_with_hints(instructions, names, hints);
         let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut callees: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut external_calls = Vec::new();
@@ -234,16 +255,31 @@ pub fn identify_functions_with_names(
     instructions: &[Instruction],
     names: &BTreeMap<u64, String>,
 ) -> Vec<Function> {
+    identify_functions_with_hints(instructions, names, &FunctionHints::default())
+}
+
+/// Identify functions with explicit discovery hints for entry points and
+/// intra-function branch targets.
+pub fn identify_functions_with_hints(
+    instructions: &[Instruction],
+    names: &BTreeMap<u64, String>,
+    hints: &FunctionHints,
+) -> Vec<Function> {
     if instructions.is_empty() {
         return Vec::new();
     }
     let call_targets = target_addresses(instructions);
-    let branch_targets = conditional_branch_targets(instructions);
+    let mut branch_targets = conditional_branch_targets(instructions);
+    branch_targets.extend(hints.internal_targets.iter().copied());
     let mut starts: Vec<usize> = vec![0];
     for index in 1..instructions.len() {
         let current = &instructions[index];
         let address = address_of(current);
         let previous = &instructions[index - 1];
+        // A hole between decoded instructions (data or unreachable padding)
+        // always separates functions.
+        let previous_end = address_of(previous).saturating_add(previous.size as u64);
+        let gap = hints.split_gaps && address > previous_end && !branch_targets.contains(&address);
         // Runs of traps are padding between functions (e.g. Go's `int3`),
         // not separate one-instruction functions.
         let padding_run = matches!(previous.control_flow, ControlFlow::Trap)
@@ -251,9 +287,10 @@ pub fn identify_functions_with_names(
         let after_terminal = is_terminal(previous)
             && !branch_targets.contains(&address)
             && !padding_run;
-        // Imported function symbols delimit functions even without calls.
-        let symbol_boundary = names.contains_key(&address);
-        if call_targets.contains(&address) || after_terminal || symbol_boundary {
+        // Imported function symbols and discovered roots delimit functions
+        // even without calls.
+        let symbol_boundary = names.contains_key(&address) || hints.starts.contains(&address);
+        if call_targets.contains(&address) || after_terminal || symbol_boundary || gap {
             starts.push(index);
         }
     }

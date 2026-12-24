@@ -135,6 +135,11 @@ pub struct BinaryInfo {
     /// Preferred image load address (PE `ImageBase`; 0 for formats whose
     /// section addresses are already absolute or bytecode-relative).
     pub image_base: u64,
+    /// Entry point address in the same addressing scheme as `sections`.
+    pub entry: Option<u64>,
+    /// True when the file's scalar fields and instruction/data tables use
+    /// little-endian byte order.
+    pub little_endian: bool,
     /// Named functions/objects from ELF/PE symbol or export tables.
     pub symbols: Vec<Symbol>,
     /// Imported functions/objects resolved through ELF relocations / PE IAT.
@@ -463,6 +468,8 @@ mod tests {
         let info = BinaryInfo {
             format: BinaryFormat::Elf64,
             image_base: 0,
+            entry: None,
+            little_endian: true,
             symbols: Vec::new(),
             imports: Vec::new(),
             clr: None,
@@ -498,6 +505,8 @@ mod tests {
         let info = BinaryInfo {
             format: BinaryFormat::Pe32Plus,
             image_base: 0x1_4000_0000,
+            entry: None,
+            little_endian: true,
             symbols: Vec::new(),
             imports: Vec::new(),
             clr: None,
@@ -526,6 +535,8 @@ mod tests {
         let elf = BinaryInfo {
             format: BinaryFormat::Elf64,
             image_base: 0,
+            entry: None,
+            little_endian: true,
             symbols: Vec::new(),
             imports: Vec::new(),
             clr: None,

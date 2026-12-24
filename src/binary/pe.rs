@@ -90,6 +90,10 @@ pub fn parse_file(
     } else {
         read_u32(&optional, 28, true).unwrap_or(0) as u64
     };
+    let entry = read_u32(&optional, 16, true)
+        .ok()
+        .filter(|rva| *rva != 0)
+        .map(u64::from);
     let mut imports = Vec::new();
     if optional_size_read >= 0x70 {
         parse_imports(len, read, &optional, magic, &sections, &mut imports);
@@ -109,6 +113,8 @@ pub fn parse_file(
         format,
         sections,
         image_base,
+        entry,
+        little_endian: true,
         symbols,
         imports,
         clr: None,

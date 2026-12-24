@@ -8,6 +8,7 @@ mod binary;
 mod buffer;
 mod console;
 mod decode;
+mod discovery;
 mod disasm_panel;
 mod disasm;
 mod file_panel;

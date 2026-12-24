@@ -7,12 +7,14 @@
 //!   the cursor (default: offset 0, count 8)
 //! - `hex [offset] [count]` — print a hex dump from offset
 //! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
-//! - `analyze <arch> [max] [focus]` — decode executable sections and run inst-analysis
-//!   (classification, functions, call graph, constants, CFG, xrefs); PDB
-//!   files print documents/sequence points or native symbols
+//! - `analyze <arch> [max] [focus]` — recursively discover reachable code in
+//!   executable sections and run inst-analysis (classification, functions,
+//!   call graph, constants, CFG, xrefs, jump tables); PDB files print
+//!   documents/sequence points or native symbols
+//! - `discover <arch> [max]` — recursively discover functions and jump tables
 //! - `pdb` — show debug info/symbols for an open PDB file
 //! - `dwarf [summary|files|functions|inlines|lines] [filter]` — show DWARF debug info
-//! - `info [--json]` — format, image base, sections, symbol/import/PDB/DWARF counts
+//! - `info [--json]` — format, entry point, image base, sections, symbol/import/PDB/DWARF counts
 //! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
 //! - `addr <value>` — describe as VA/RVA/file offset/section
@@ -21,7 +23,7 @@
 //! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
 //! - `--json` (or a per-command `--json` suffix) emits one compact JSON object
-//!   per command for `analyze`, `info`, `symbols`, `imports`, `v2f`, `f2v`,
+//!   per command for `analyze`, `discover`, `info`, `symbols`, `imports`, `v2f`, `f2v`,
 //!   `inspect`, `hex`, `disasm`, `open`, `pdb` and `dwarf` (NDJSON)
 //! - `json [on|off]` toggles JSON output for subsequent interactive commands
 //! - `quit` / `help`
@@ -36,12 +38,13 @@ use serde_json::{Value, json};
 use crate::binary;
 use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
+use crate::discovery;
 use crate::disasm::{self, InstructionExt};
 use crate::patch;
 use crate::search::{self, SearchMode};
 use inst_analysis::{
-    BlockId, ReferenceKind, ResolvedConstant, analyze_program_with_names, build_cfg,
-    build_xrefs,
+    BlockId, FunctionHints, ReferenceKind, ResolvedConstant, analyze_program_with_hints,
+    build_cfg, build_xrefs,
 };
 
 struct Console {
@@ -411,7 +414,7 @@ impl Console {
                 names.insert(0u64, method.name.clone());
                 let title = format!("{} [RVA {:#x}]", method.name, method.rva);
                 let mut method_json = json_mode.then(|| {
-                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None)
+                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None)
                 });
                 if let Some(pdb) = embedded_pdb.or_else(|| {
                     sibling_pdb
@@ -452,6 +455,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                     );
                 }
@@ -521,6 +525,7 @@ impl Console {
                         focus,
                         &names,
                         None,
+                        None,
                     ));
                 } else {
                     print_analysis(
@@ -530,6 +535,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                     );
                 }
@@ -577,6 +583,10 @@ impl Console {
             }
             None => vec![binary::raw_section(len)],
         };
+        let discovered = discovery::discover(arch, info.as_ref(), buffer, max_instructions);
+        let use_discovery = discovered
+            .as_ref()
+            .is_some_and(|result| !result.instructions.is_empty());
         if !json_mode {
             if !symbol_names.is_empty() {
                 println!("symbols: {}", symbol_names.len());
@@ -587,12 +597,82 @@ impl Console {
             if let Some(dwarf) = dwarf {
                 print_dwarf_summary(dwarf);
             }
+            if let Some(result) = discovered.as_ref().filter(|_| use_discovery) {
+                println!(
+                    "recursive discovery: {} instructions, {} functions, {} jump tables, {} roots",
+                    result.instructions.len(),
+                    result.functions.len(),
+                    result.jump_tables.len(),
+                    result.roots.len(),
+                );
+                for table in &result.jump_tables {
+                    let targets = table
+                        .targets
+                        .iter()
+                        .map(|target| format!("{target:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "  jump table @ {:#x}: branch {:#x}, {} byte {} entries -> [{targets}]",
+                        table.table,
+                        table.branch,
+                        table.entry_size,
+                        if table.relative { "relative" } else { "absolute" },
+                    );
+                }
+            }
         }
         let mut sections_json = Vec::new();
         for section in sections {
             let size = section.size.min(8 * 1024 * 1024) as usize;
-            let bytes = buffer.slice(section.offset, size);
-            let instructions =
+            let section_start = section.address;
+            let section_end = section.address.saturating_add(size as u64);
+            let section_instructions = use_discovery
+                .then(|| {
+                    discovered.as_ref().map(|result| {
+                        result
+                            .instructions
+                            .iter()
+                            .filter(|instruction| {
+                                let address = instruction.address_u64();
+                                address >= section_start && address < section_end
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .flatten();
+            let mut hints = FunctionHints::default();
+            let mut discovered_here = false;
+            let instructions = if let Some(result) = discovered.as_ref().filter(|_| use_discovery)
+                && let Some(section_instructions) = section_instructions
+                && !section_instructions.is_empty()
+            {
+                let in_section = |address: &u64| *address >= section_start && *address < section_end;
+                hints.starts = result
+                    .hints
+                    .starts
+                    .iter()
+                    .filter(|address| in_section(address))
+                    .copied()
+                    .collect();
+                hints.internal_targets = result
+                    .hints
+                    .internal_targets
+                    .iter()
+                    .filter(|address| in_section(address))
+                    .copied()
+                    .collect();
+                for function in &result.functions {
+                    if in_section(&function.start) {
+                        hints.starts.insert(function.start);
+                    }
+                }
+                hints.split_gaps = result.hints.split_gaps;
+                discovered_here = true;
+                section_instructions
+            } else {
+                let bytes = buffer.slice(section.offset, size);
                 match disasm::disassemble(arch, &bytes, section.address, max_instructions) {
                     Ok(instructions) => instructions,
                     Err(err) => {
@@ -608,10 +688,12 @@ impl Console {
                         }
                         continue;
                     }
-                };
+                }
+            };
             if instructions.is_empty() {
                 continue;
             }
+            let hints_ref = discovered_here.then_some(&hints);
             if json_mode {
                 sections_json.push(analysis_json(
                     &section.name,
@@ -621,6 +703,7 @@ impl Console {
                     focus,
                     &symbol_names,
                     dwarf,
+                    hints_ref,
                 ));
             } else {
                 print_analysis(
@@ -631,23 +714,160 @@ impl Console {
                     focus,
                     &symbol_names,
                     dwarf,
+                    hints_ref,
                 );
             }
         }
         if json_mode {
+            let discovery_json = match discovered.as_ref().filter(|_| use_discovery) {
+                Some(result) => json!({
+                    "used": true,
+                    "instructions": result.instructions.len(),
+                    "functions": result.functions.len(),
+                    "roots": result.roots,
+                    "jump_tables": result.jump_tables.iter().map(jump_table_json).collect::<Vec<_>>(),
+                }),
+                None => json!({
+                    "used": false,
+                    "instructions": 0,
+                    "functions": 0,
+                    "roots": Vec::<u64>::new(),
+                    "jump_tables": Vec::<Value>::new(),
+                }),
+            };
             emit_json(json!({
                 "command": "analyze",
                 "kind": "binary",
                 "arch": arch.label(),
                 "format": format_label,
+                "entry": info.as_ref().and_then(|info| info.entry),
                 "image_base": image_base,
+                "little_endian": info.as_ref().map_or(true, |info| info.little_endian),
                 "size": len,
                 "symbols": symbols.len(),
                 "imports": imports.len(),
                 "focus": focus,
                 "dwarf": dwarf.map(dwarf_summary_json),
+                "discovery": discovery_json,
                 "sections": sections_json,
             }));
+        }
+    }
+
+    fn discover(&mut self, args: &[String]) {
+        let arch_raw = args.first().map(|s| s.as_str()).unwrap_or("x86-64");
+        let arch = match disasm::Arch::parse(arch_raw) {
+            Some(arch) => arch,
+            None => {
+                self.emit_fail("discover", &format!("Unknown architecture: {arch_raw}"));
+                return;
+            }
+        };
+        let max_instructions = args
+            .get(1)
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(100_000);
+        let json_mode = self.json_now;
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("discover", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
+        let info = match parsed {
+            Ok(info) => info,
+            Err(err) => {
+                self.emit_fail("discover", &format!("Could not parse binary: {err}"));
+                return;
+            }
+        };
+        let format_label = info
+            .as_ref()
+            .map(|info| info.format.label())
+            .unwrap_or("unknown");
+        let Some(result) = discovery::discover(arch, info.as_ref(), buffer, max_instructions) else {
+            self.emit_fail(
+                "discover",
+                &format!(
+                    "Recursive discovery is not available for {} ({format_label})",
+                    arch.label()
+                ),
+            );
+            return;
+        };
+        if json_mode {
+            emit_json(json!({
+                "command": "discover",
+                "ok": true,
+                "arch": arch.label(),
+                "format": format_label,
+                "entry": info.as_ref().and_then(|info| info.entry),
+                "instruction_count": result.instructions.len(),
+                "function_count": result.functions.len(),
+                "jump_table_count": result.jump_tables.len(),
+                "roots": result.roots,
+                "functions": result.functions.iter().map(function_json).collect::<Vec<_>>(),
+                "jump_tables": result.jump_tables.iter().map(jump_table_json).collect::<Vec<_>>(),
+            }));
+            return;
+        }
+        println!(
+            "== recursive discovery @ {} ({format_label}, {len} bytes) ==",
+            arch.label()
+        );
+        println!(
+            "instructions: {}, functions: {}, jump tables: {}, roots: {}",
+            result.instructions.len(),
+            result.functions.len(),
+            result.jump_tables.len(),
+            result.roots.len(),
+        );
+        if !result.roots.is_empty() {
+            let roots = result
+                .roots
+                .iter()
+                .take(16)
+                .map(|root| format!("{root:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = result.roots.len().saturating_sub(16);
+            if more > 0 {
+                println!("roots: {roots}, … {more} more");
+            } else {
+                println!("roots: {roots}");
+            }
+        }
+        println!("functions ({}):", result.functions.len());
+        for function in result.functions.iter().take(64) {
+            println!(
+                "  [{}] {} {:#x}..{:#x} ({} insns)",
+                function.id,
+                function.name,
+                function.start,
+                function.end,
+                function.instruction_count,
+            );
+        }
+        if result.functions.len() > 64 {
+            println!("  … {} more functions", result.functions.len() - 64);
+        }
+        if !result.jump_tables.is_empty() {
+            println!("jump tables ({}):", result.jump_tables.len());
+            for table in &result.jump_tables {
+                let targets = table
+                    .targets
+                    .iter()
+                    .map(|target| format!("{target:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "  branch {:#x} -> table {:#x} ({} byte, {}) targets [{targets}]",
+                    table.branch,
+                    table.table,
+                    table.entry_size,
+                    if table.relative { "relative" } else { "absolute" },
+                );
+            }
         }
     }
 
@@ -734,7 +954,9 @@ impl Console {
                 "command": "info",
                 "format": info.format.label(),
                 "size": size,
+                "entry": info.entry,
                 "image_base": info.image_base,
+                "little_endian": info.little_endian,
                 "rebase": self.rebase,
                 "effective_base": info.effective_image_base(self.rebase),
                 "sections": sections,
@@ -748,6 +970,14 @@ impl Console {
         }
         println!("format: {}", info.format.label());
         println!("size: {size} bytes ({size:#x})");
+        if let Some(entry) = info.entry {
+            let described = info.describe_address_with_base(entry, self.rebase);
+            if let Some(va) = described.va.filter(|va| *va != entry) {
+                println!("entry: {entry:#x} (RVA; VA {va:#x})");
+            } else {
+                println!("entry: {entry:#x}");
+            }
+        }
         if info.image_base != 0 || self.rebase.is_some() {
             println!("image base: {:#x}", info.image_base);
             if let Some(rebase) = self.rebase {
@@ -1758,7 +1988,8 @@ impl Console {
             "  inspect [off] [n]  print the data-format table for bytes at off (default 0, 8)",
             "  hex [off] [n]   print a hex dump from off (default 0, 16)",
             "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)",
-            "  analyze <arch> [max] [focus]  decode executable sections and print classification, functions, call graph, constants, CFG, xrefs",
+            "  analyze <arch> [max] [focus]  recursively discover code and print classification, functions, call graph, constants, CFG, xrefs, jump tables",
+            "  discover <arch> [max]  recursively discover reachable functions and jump tables",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
             "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
@@ -2041,6 +2272,26 @@ fn pdb_json(pdb: &binary::pdb::PdbInfo) -> Value {
     })
 }
 
+fn function_json(function: &inst_analysis::Function) -> Value {
+    json!({
+        "id": function.id,
+        "name": function.name,
+        "start": function.start,
+        "end": function.end,
+        "instruction_count": function.instruction_count,
+    })
+}
+
+fn jump_table_json(table: &inst_analysis::JumpTable) -> Value {
+    json!({
+        "branch": table.branch,
+        "table": table.table,
+        "entry_size": table.entry_size,
+        "relative": table.relative,
+        "targets": table.targets,
+    })
+}
+
 fn analysis_json(
     name: &str,
     base: u64,
@@ -2049,8 +2300,14 @@ fn analysis_json(
     focus: Option<u64>,
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
+    hints: Option<&FunctionHints>,
 ) -> Value {
-    let summary = analyze_program_with_names(instructions, symbol_names);
+    let default_hints = FunctionHints::default();
+    let summary = analyze_program_with_hints(
+        instructions,
+        symbol_names,
+        hints.unwrap_or(&default_hints),
+    );
     let categories: BTreeMap<String, usize> = summary
         .categories
         .iter()
@@ -2369,13 +2626,19 @@ fn print_analysis(
     focus: Option<u64>,
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
+    hints: Option<&FunctionHints>,
 ) {
     println!(
         "== {name} @ {:#x} ({size} bytes, {} instructions) ==",
         base,
         instructions.len()
     );
-    let summary = analyze_program_with_names(instructions, symbol_names);
+    let default_hints = FunctionHints::default();
+    let summary = analyze_program_with_hints(
+        instructions,
+        symbol_names,
+        hints.unwrap_or(&default_hints),
+    );
     let categories: Vec<String> = summary
         .categories
         .iter()
@@ -2637,6 +2900,7 @@ impl Console {
             "hex" => self.hex(&parts[1..]),
             "disasm" => self.disasm(&parts[1..]),
             "analyze" => self.analyze(&parts[1..]),
+            "discover" => self.discover(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),

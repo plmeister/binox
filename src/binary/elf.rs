@@ -31,6 +31,12 @@ pub fn parse_file(
         other => return Err(format!("unknown ELF class {other}")),
     };
 
+    let entry = if is_64 {
+        read_u64(&head, 0x18, le).ok()
+    } else {
+        read_u32(&head, 0x18, le).ok().map(u64::from)
+    }
+    .filter(|value| *value != 0);
     let (format, shoff, shentsize, shnum, shstrndx) = if is_64 {
         (
             BinaryFormat::Elf64,
@@ -54,6 +60,8 @@ pub fn parse_file(
             format,
             sections: Vec::new(),
             image_base: 0,
+            entry,
+            little_endian: le,
             symbols: Vec::new(),
             imports: Vec::new(),
             clr: None,
@@ -140,6 +148,8 @@ pub fn parse_file(
         format,
         sections,
         image_base: 0,
+        entry,
+        little_endian: le,
         symbols,
         imports,
         clr: None,

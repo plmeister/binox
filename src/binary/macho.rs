@@ -400,19 +400,18 @@ fn parse_thin(
             .map(|section| section.address)
             .min()
     });
-    if let Some(offset) = entryoff
-        && offset > 0
-        && let Some(base) = text_base
+    let entry = entryoff
+        .filter(|offset| *offset > 0)
+        .and_then(|offset| text_base.map(|base| base.saturating_add(offset)));
+    if let Some(address) = entry
+        && !symbols.iter().any(|symbol| symbol.address == address)
     {
-        let address = base.saturating_add(offset);
-        if !symbols.iter().any(|symbol| symbol.address == address) {
-            symbols.push(Symbol {
-                name: "entry".into(),
-                address,
-                size: 0,
-                kind: SymbolKind::Function,
-            });
-        }
+        symbols.push(Symbol {
+            name: "entry".into(),
+            address,
+            size: 0,
+            kind: SymbolKind::Function,
+        });
     }
 
     if let Some((dataoff, datasize)) = function_starts
@@ -532,6 +531,8 @@ fn parse_thin(
         format,
         sections,
         image_base: 0,
+        entry,
+        little_endian: le,
         symbols,
         imports,
         clr: None,
