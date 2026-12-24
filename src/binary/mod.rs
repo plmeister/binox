@@ -8,6 +8,7 @@ pub mod clr;
 pub mod demangle;
 pub mod elf;
 pub mod java;
+pub mod macho;
 pub mod pdb;
 pub mod pe;
 
@@ -18,6 +19,8 @@ pub enum BinaryFormat {
     Elf64,
     Pe32,
     Pe32Plus,
+    MachO32,
+    MachO64,
     JavaClass,
     PortablePdb,
     NativePdb,
@@ -30,6 +33,8 @@ impl BinaryFormat {
             BinaryFormat::Elf64 => "ELF64",
             BinaryFormat::Pe32 => "PE32",
             BinaryFormat::Pe32Plus => "PE32+",
+            BinaryFormat::MachO32 => "Mach-O 32",
+            BinaryFormat::MachO64 => "Mach-O 64",
             BinaryFormat::JavaClass => "Java class",
             BinaryFormat::PortablePdb => "Portable PDB",
             BinaryFormat::NativePdb => "Windows PDB",
@@ -203,8 +208,14 @@ pub fn parse_file(
     if head.starts_with(b"\x7fELF") {
         return elf::parse_file(len, read);
     }
+    if macho::looks_like_macho(&head) {
+        return macho::parse_file(len, read);
+    }
     if java::looks_like_class(&head) {
         return java::parse_file(len, read);
+    }
+    if macho::looks_like_fat(&head) {
+        return macho::parse_file(len, read);
     }
     if pe::looks_like_mz(&head) {
         let Some(mut info) = pe::parse_file(len, read)? else {

@@ -90,7 +90,11 @@ impl<'a> Reader<'a> {
 }
 
 pub fn looks_like_class(head: &[u8]) -> bool {
-    head.len() >= 4 && read_u32(head, 0, false) == Ok(MAGIC)
+    // Java class major versions start at 45 (JDK 1.1); this also keeps a
+    // universal Mach-O header (`CA FE BA BE` + nfat_arch) from matching.
+    head.len() >= 8
+        && read_u32(head, 0, false) == Ok(MAGIC)
+        && read_u16(head, 6, false).is_ok_and(|major| major >= 45)
 }
 
 /// Parse a class file. Returns `Ok(None)` when the header is not a class file.
@@ -101,7 +105,7 @@ pub fn parse_file(
     if len < 10 {
         return Ok(None);
     }
-    let head = read(0, 4);
+    let head = read(0, len.min(64) as usize);
     if !looks_like_class(&head) {
         return Ok(None);
     }
