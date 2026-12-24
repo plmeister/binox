@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 pub mod clr;
 pub mod demangle;
+pub mod dwarf;
 pub mod elf;
 pub mod java;
 pub mod macho;
@@ -146,6 +147,8 @@ pub struct BinaryInfo {
     pub pdb: Option<pdb::PdbInfo>,
     /// Parsed WebAssembly module details when the file is a wasm module.
     pub wasm: Option<wasm::WasmInfo>,
+    /// Parsed DWARF line tables, functions and inlines (ELF/Mach-O).
+    pub dwarf: Option<dwarf::DwarfInfo>,
 }
 
 /// Address-space interpretation of a numeric value: file offset, RVA and VA.
@@ -466,6 +469,7 @@ mod tests {
             java: None,
             pdb: None,
             wasm: None,
+            dwarf: None,
             sections: vec![
                 Section {
                     name: ".data".into(),
@@ -500,6 +504,7 @@ mod tests {
             java: None,
             pdb: None,
             wasm: None,
+            dwarf: None,
             sections: vec![Section {
                 name: ".text".into(),
                 offset: 0x400,
@@ -527,6 +532,7 @@ mod tests {
             java: None,
             pdb: None,
             wasm: None,
+            dwarf: None,
             sections: vec![Section {
                 name: ".text".into(),
                 offset: 0x10,

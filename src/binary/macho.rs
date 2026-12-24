@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use super::{
-    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32,
-    read_u64,
+    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, read_u16,
+    read_u32, read_u64,
 };
 
 const MH_MAGIC_32: [u8; 4] = [0xCE, 0xFA, 0xED, 0xFE]; // little-endian 0xfeedface
@@ -478,6 +478,29 @@ fn parse_thin(
         parse_chained_fixups(dataoff, datasize, len, read, &segments, &dylibs, &mut imports);
     }
 
+    let debug_sections: Vec<(String, u64, u64)> = all_sections
+        .iter()
+        .filter(|section| {
+            !section.zerofill && section.size > 0 && section.name.starts_with("__DWARF,")
+        })
+        .map(|section| (section.name.clone(), section.offset, section.size))
+        .collect();
+    let dwarf = if debug_sections.is_empty() {
+        None
+    } else {
+        let endian = if le {
+            gimli::RunTimeEndian::Little
+        } else {
+            gimli::RunTimeEndian::Big
+        };
+        let loaded = dwarf::load_sections(&debug_sections, read);
+        let dwarf = dwarf::parse(&loaded, endian);
+        if let Some(info) = dwarf.as_ref() {
+            dwarf::apply_symbols(info, &mut symbols);
+        }
+        dwarf
+    };
+
     symbols.sort_by(|a, b| {
         a.address
             .cmp(&b.address)
@@ -515,6 +538,7 @@ fn parse_thin(
         java: None,
         pdb: None,
         wasm: None,
+        dwarf,
     }))
 }
 
@@ -976,6 +1000,90 @@ mod tests {
             Some("/usr/lib/libSystem.B.dylib")
         );
         assert_eq!(imports[0].slot, Some(0x1_0000_0010));
+    }
+
+    /// Mach-O 64 with `__TEXT,__text` and a `__DWARF` segment carrying the
+    /// synthetic DWARF fixture sections.
+    fn macho64_with_dwarf_fixture() -> Vec<u8> {
+        let base = 0x1000u64;
+        let text_offset = 0x200u32;
+        let mut bytes = vec![0u8; 0x600];
+        bytes[..4].copy_from_slice(&MH_MAGIC_64);
+        bytes[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        bytes[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds
+        bytes[20..24].copy_from_slice(&464u32.to_le_bytes()); // sizeofcmds
+
+        let cmd = 32usize;
+        bytes[cmd..cmd + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bytes[cmd + 4..cmd + 8].copy_from_slice(&152u32.to_le_bytes());
+        bytes[cmd + 8..cmd + 14].copy_from_slice(b"__TEXT");
+        bytes[cmd + 24..cmd + 32].copy_from_slice(&base.to_le_bytes());
+        bytes[cmd + 40..cmd + 48].copy_from_slice(&0x200u64.to_le_bytes());
+        bytes[cmd + 56..cmd + 60].copy_from_slice(&7u32.to_le_bytes());
+        bytes[cmd + 60..cmd + 64].copy_from_slice(&5u32.to_le_bytes());
+        bytes[cmd + 64..cmd + 68].copy_from_slice(&1u32.to_le_bytes());
+        let sect = cmd + 72;
+        bytes[sect..sect + 6].copy_from_slice(b"__text");
+        bytes[sect + 16..sect + 22].copy_from_slice(b"__TEXT");
+        bytes[sect + 32..sect + 40].copy_from_slice(&base.to_le_bytes());
+        bytes[sect + 40..sect + 48].copy_from_slice(&0x40u64.to_le_bytes());
+        bytes[sect + 48..sect + 52].copy_from_slice(&text_offset.to_le_bytes());
+        bytes[sect + 64..sect + 68].copy_from_slice(&0x8000_0400u32.to_le_bytes());
+        bytes[0x200..0x204].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
+
+        let sections = dwarf::tests::fixture_sections();
+        let entries = [
+            ("__debug_abbrev", sections.get(".debug_abbrev").unwrap()),
+            ("__debug_info", sections.get(".debug_info").unwrap()),
+            ("__debug_line", sections.get(".debug_line").unwrap()),
+        ];
+        let dw_cmd = cmd + 152;
+        bytes[dw_cmd..dw_cmd + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bytes[dw_cmd + 4..dw_cmd + 8].copy_from_slice(&312u32.to_le_bytes());
+        bytes[dw_cmd + 8..dw_cmd + 15].copy_from_slice(b"__DWARF");
+        bytes[dw_cmd + 64..dw_cmd + 68].copy_from_slice(&3u32.to_le_bytes());
+
+        let mut cursor = 0x300usize;
+        for (index, (name, data)) in entries.iter().enumerate() {
+            let at = dw_cmd + 72 + index * 80;
+            bytes[at..at + name.len()].copy_from_slice(name.as_bytes());
+            bytes[at + 16..at + 23].copy_from_slice(b"__DWARF");
+            bytes[at + 40..at + 48].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            bytes[at + 48..at + 52].copy_from_slice(&(cursor as u32).to_le_bytes());
+            bytes[cursor..cursor + data.len()].copy_from_slice(data);
+            cursor += data.len();
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_macho_dwarf_segments_and_enriches_symbols() {
+        let info = BinaryInfo::parse(&macho64_with_dwarf_fixture())
+            .unwrap()
+            .unwrap();
+        let dwarf = info.dwarf.as_ref().expect("dwarf info");
+        assert_eq!(dwarf.files, vec!["/src/test.c".to_string()]);
+        assert_eq!(dwarf.functions.len(), 1);
+        assert_eq!(dwarf.functions[0].name, "foo");
+        assert_eq!(
+            info.symbols
+                .iter()
+                .find(|symbol| symbol.name == "foo")
+                .map(|symbol| (symbol.address, symbol.size)),
+            Some((0x1000, 0x20))
+        );
+        assert!(info.sections.iter().any(|section| {
+            section.name == "__DWARF,__debug_info" && !section.executable
+        }));
+        assert_eq!(
+            info.dwarf
+                .as_ref()
+                .and_then(|dwarf| dwarf.line_for(0x1000))
+                .map(|line| line.line),
+            Some(5)
+        );
     }
 
     #[test]

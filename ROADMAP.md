@@ -104,7 +104,7 @@ independent of any particular architecture or view.
 - [x] **WASM parser**: logical sections, types, imports/exports, function bodies (locals, code offsets/sizes), symbols and the custom `name` section; `info` reports module details and `symbols`/`imports` consume wasm entries (`src/binary/wasm.rs`).
 
 ### Medium effort
-- [ ] **DWARF parser** (`gimli`): functions, inlines, line tables for ELF/Mach-O (directories/files/lines shown in the listing).
+- [x] **DWARF parser** (`gimli`): functions, inlines and line tables for ELF `.debug_*` and Mach-O `__DWARF` sections; DWARF names enrich stripped symbols, `dwarf`/`info`/`analyze`/JSON surface files/functions/inlines/lines, and the disassembly listing shows source file:line (`src/binary/dwarf.rs`).
 - [ ] **Recursive-descent function discovery**: follow call/jump targets, resolve switch/jump tables, split code from data, reduce false functions.
 - [ ] **Go `pclntab`**: recover function names and source lines on stripped Go binaries.
 - [ ] **DEX/APK support**: DEX header, classes/methods/strings, method bytecode via JVM-like decoder contract.

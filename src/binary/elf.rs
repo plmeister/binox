@@ -1,6 +1,6 @@
 //! ELF section-table parser (32- and 64-bit, little- and big-endian).
 
-use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, read_u16, read_u32, read_u64};
 
 const SHF_EXECINSTR: u64 = 0x4;
 const MAX_SECTIONS: usize = 65_536;
@@ -60,6 +60,7 @@ pub fn parse_file(
             java: None,
             pdb: None,
             wasm: None,
+            dwarf: None,
         }));
     }
     if shnum > MAX_SECTIONS {
@@ -108,6 +109,31 @@ pub fn parse_file(
         read,
         &mut symbols,
     );
+    let endian = if le {
+        gimli::RunTimeEndian::Little
+    } else {
+        gimli::RunTimeEndian::Big
+    };
+    let mut debug_sections = Vec::new();
+    for header in &headers {
+        if header.size == 0 || header.kind == 8 {
+            continue;
+        }
+        let name = section_name(header, names.as_deref());
+        if dwarf::canonical_section_name(&name).is_some() {
+            debug_sections.push((name, header.offset, header.size));
+        }
+    }
+    let dwarf = if debug_sections.is_empty() {
+        None
+    } else {
+        let loaded = dwarf::load_sections(&debug_sections, read);
+        let dwarf = dwarf::parse(&loaded, endian);
+        if let Some(info) = dwarf.as_ref() {
+            dwarf::apply_symbols(info, &mut symbols);
+        }
+        dwarf
+    };
     sort_symbols(&mut symbols);
 
     Ok(Some(BinaryInfo {
@@ -120,6 +146,7 @@ pub fn parse_file(
         java: None,
         pdb: None,
         wasm: None,
+        dwarf,
     }))
 }
 
@@ -750,6 +777,70 @@ mod tests {
             .expect("synthesized eh_frame function");
         assert_eq!(synthesized.name, "sub_1000");
         assert_eq!(synthesized.size, 0x10);
+    }
+
+    /// ELF64 carrying the synthetic DWARF fixture sections with no symbol
+    /// table, so DWARF subprograms supply the function symbols.
+    fn elf64_with_dwarf() -> Vec<u8> {
+        let mut bytes = elf64_fixture();
+        let symtab_at = 0x100 + 4 * 64;
+        bytes[symtab_at + 32..symtab_at + 40].copy_from_slice(&0u64.to_le_bytes());
+        bytes[0x3C..0x3E].copy_from_slice(&9u16.to_le_bytes());
+
+        let names = b"\0.text\0.data\0.strtab\0.symtab\0.shstrtab\0.debug_abbrev\0.debug_info\0.debug_line\0";
+        let shstr_at = 0x400usize;
+        bytes.resize(shstr_at + names.len(), 0);
+        bytes[shstr_at..shstr_at + names.len()].copy_from_slice(names);
+        let shstr_header = 0x100 + 5 * 64;
+        bytes[shstr_header + 24..shstr_header + 32]
+            .copy_from_slice(&(shstr_at as u64).to_le_bytes());
+        bytes[shstr_header + 32..shstr_header + 40]
+            .copy_from_slice(&(names.len() as u64).to_le_bytes());
+
+        let sections = dwarf::tests::fixture_sections();
+        let mut cursor = 0x500usize;
+        for (index, name) in [
+            (6usize, ".debug_abbrev"),
+            (7, ".debug_info"),
+            (8, ".debug_line"),
+        ] {
+            let data = sections.get(name).expect("fixture section");
+            let name_offset = names
+                .windows(name.len())
+                .position(|window| window == name.as_bytes())
+                .expect("section name offset") as u32;
+            let at = 0x100 + index * 64;
+            bytes[at..at + 4].copy_from_slice(&name_offset.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes()); // PROGBITS
+            bytes[at + 16..at + 24].copy_from_slice(&0u64.to_le_bytes());
+            bytes[at + 24..at + 32].copy_from_slice(&(cursor as u64).to_le_bytes());
+            bytes[at + 32..at + 40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            if bytes.len() < cursor + data.len() {
+                bytes.resize(cursor + data.len(), 0);
+            }
+            bytes[cursor..cursor + data.len()].copy_from_slice(data);
+            cursor += data.len();
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_elf_dwarf_sections_and_enriches_symbols() {
+        let info = BinaryInfo::parse(&elf64_with_dwarf()).unwrap().unwrap();
+        let dwarf = info.dwarf.as_ref().expect("dwarf info");
+        assert_eq!(dwarf.files, vec!["/src/test.c".to_string()]);
+        assert_eq!(dwarf.lines.len(), 2);
+        assert_eq!(info.symbols.len(), 1);
+        assert_eq!(info.symbols[0].name, "foo");
+        assert_eq!(info.symbols[0].address, 0x1000);
+        assert_eq!(info.symbols[0].size, 0x20);
+        assert_eq!(
+            info.dwarf
+                .as_ref()
+                .and_then(|dwarf| dwarf.line_for(0x1010))
+                .map(|line| line.line),
+            Some(12)
+        );
     }
 
     #[test]

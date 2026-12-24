@@ -11,7 +11,8 @@
 //!   (classification, functions, call graph, constants, CFG, xrefs); PDB
 //!   files print documents/sequence points or native symbols
 //! - `pdb` — show debug info/symbols for an open PDB file
-//! - `info [--json]` — format, image base, sections, symbol/import/PDB counts
+//! - `dwarf [summary|files|functions|inlines|lines] [filter]` — show DWARF debug info
+//! - `info [--json]` — format, image base, sections, symbol/import/PDB/DWARF counts
 //! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
 //! - `addr <value>` — describe as VA/RVA/file offset/section
@@ -21,7 +22,7 @@
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
 //! - `--json` (or a per-command `--json` suffix) emits one compact JSON object
 //!   per command for `analyze`, `info`, `symbols`, `imports`, `v2f`, `f2v`,
-//!   `inspect`, `hex`, `disasm`, `open` and `pdb` (NDJSON)
+//!   `inspect`, `hex`, `disasm`, `open`, `pdb` and `dwarf` (NDJSON)
 //! - `json [on|off]` toggles JSON output for subsequent interactive commands
 //! - `quit` / `help`
 
@@ -410,7 +411,7 @@ impl Console {
                 names.insert(0u64, method.name.clone());
                 let title = format!("{} [RVA {:#x}]", method.name, method.rva);
                 let mut method_json = json_mode.then(|| {
-                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names)
+                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None)
                 });
                 if let Some(pdb) = embedded_pdb.or_else(|| {
                     sibling_pdb
@@ -451,6 +452,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                     );
                 }
             }
@@ -518,6 +520,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                     ));
                 } else {
                     print_analysis(
@@ -527,6 +530,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                     );
                 }
             }
@@ -555,12 +559,14 @@ impl Console {
             .as_ref()
             .map(|info| info.imports.clone())
             .unwrap_or_default();
-        let sections = match info {
+        let dwarf = info.as_ref().and_then(|info| info.dwarf.as_ref());
+        let sections = match info.as_ref() {
             Some(info) => {
                 let mut executable: Vec<_> = info
                     .sections
-                    .into_iter()
+                    .iter()
                     .filter(|section| section.executable && section.size > 0)
+                    .cloned()
                     .collect();
                 executable.sort_by_key(|section| section.offset);
                 if executable.is_empty() {
@@ -577,6 +583,9 @@ impl Console {
             }
             if !imports.is_empty() {
                 println!("imports: {}", imports.len());
+            }
+            if let Some(dwarf) = dwarf {
+                print_dwarf_summary(dwarf);
             }
         }
         let mut sections_json = Vec::new();
@@ -611,6 +620,7 @@ impl Console {
                     &instructions,
                     focus,
                     &symbol_names,
+                    dwarf,
                 ));
             } else {
                 print_analysis(
@@ -620,6 +630,7 @@ impl Console {
                     &instructions,
                     focus,
                     &symbol_names,
+                    dwarf,
                 );
             }
         }
@@ -634,6 +645,7 @@ impl Console {
                 "symbols": symbols.len(),
                 "imports": imports.len(),
                 "focus": focus,
+                "dwarf": dwarf.map(dwarf_summary_json),
                 "sections": sections_json,
             }));
         }
@@ -730,6 +742,7 @@ impl Console {
                 "imports": info.imports.len(),
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
                 "wasm": info.wasm.as_ref().map(wasm_summary_json),
+                "dwarf": info.dwarf.as_ref().map(dwarf_summary_json),
             }));
             return;
         }
@@ -772,6 +785,9 @@ impl Console {
                     .unwrap_or_default()
             );
         }
+        if let Some(dwarf) = &info.dwarf {
+            print_dwarf_summary(dwarf);
+        }
         for section in sections.iter().take(64) {
             println!(
                 "  {:<16} addr {:#x}..{:#x} file {:#x}..{:#x} {}",
@@ -785,6 +801,217 @@ impl Console {
         }
         if sections.len() > 64 {
             println!("  … {} more sections", sections.len() - 64);
+        }
+    }
+
+    fn show_dwarf(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(info) = self.parsed_info_or_fail("dwarf") else {
+            return;
+        };
+        let Some(dwarf) = info.dwarf.as_ref() else {
+            self.emit_fail("dwarf", "No DWARF debug info in this file");
+            return;
+        };
+        const VIEWS: [&str; 5] = ["summary", "files", "functions", "inlines", "lines"];
+        let (view, filter_raw) = match args.first().map(String::as_str) {
+            Some(view) if VIEWS.contains(&view) => (view, args.get(1).map(String::as_str)),
+            Some(other) => ("summary", Some(other)),
+            None => ("summary", None),
+        };
+        let filter = filter_raw.map(str::to_lowercase);
+        let matches = |text: &str| {
+            filter
+                .as_ref()
+                .is_none_or(|needle| text.to_lowercase().contains(needle))
+        };
+        const MAX_ENTRIES: usize = 4096;
+        match view {
+            "summary" => {
+                if json_mode {
+                    emit_json(json!({
+                        "command": "dwarf",
+                        "ok": true,
+                        "view": "summary",
+                        "files": dwarf.files.len(),
+                        "lines": dwarf.lines.len(),
+                        "functions": dwarf.functions.len(),
+                        "inlines": dwarf.inlines.len(),
+                        "file_names": dwarf.files,
+                    }));
+                    return;
+                }
+                print_dwarf_summary(dwarf);
+                println!("files ({}):", dwarf.files.len());
+                for file in dwarf.files.iter().take(32) {
+                    println!("  {file}");
+                }
+                if dwarf.files.len() > 32 {
+                    println!("  … {} more files", dwarf.files.len() - 32);
+                }
+                println!("functions ({}):", dwarf.functions.len());
+                for function in dwarf.functions.iter().take(64) {
+                    println!("  {}", format_dwarf_function(function));
+                }
+                if dwarf.functions.len() > 64 {
+                    println!("  … {} more functions", dwarf.functions.len() - 64);
+                }
+                println!("inlines ({}):", dwarf.inlines.len());
+                for inline in dwarf.inlines.iter().take(64) {
+                    println!("  {}", format_dwarf_inline(inline));
+                }
+                if dwarf.inlines.len() > 64 {
+                    println!("  … {} more inlines", dwarf.inlines.len() - 64);
+                }
+            }
+            "files" => {
+                let entries: Vec<&String> = dwarf
+                    .files
+                    .iter()
+                    .filter(|file| matches(file))
+                    .take(MAX_ENTRIES)
+                    .collect();
+                let total = dwarf.files.iter().filter(|file| matches(file)).count();
+                if json_mode {
+                    emit_json(json!({
+                        "command": "dwarf",
+                        "ok": true,
+                        "view": "files",
+                        "filter": filter_raw,
+                        "total": total,
+                        "shown": entries.len(),
+                        "entries": entries,
+                    }));
+                } else {
+                    for file in &entries {
+                        println!("  {file}");
+                    }
+                    println!("files: {total} (shown {})", entries.len());
+                }
+            }
+            "functions" => {
+                let entries: Vec<&binary::dwarf::DwarfFunction> = dwarf
+                    .functions
+                    .iter()
+                    .filter(|function| {
+                        matches(&function.name)
+                            || function
+                                .linkage_name
+                                .as_deref()
+                                .is_some_and(|name| matches(name))
+                    })
+                    .take(MAX_ENTRIES)
+                    .collect();
+                let total = dwarf
+                    .functions
+                    .iter()
+                    .filter(|function| {
+                        matches(&function.name)
+                            || function
+                                .linkage_name
+                                .as_deref()
+                                .is_some_and(|name| matches(name))
+                    })
+                    .count();
+                if json_mode {
+                    let entries: Vec<Value> = entries
+                        .iter()
+                        .map(|function| dwarf_function_json(function))
+                        .collect();
+                    emit_json(json!({
+                        "command": "dwarf",
+                        "ok": true,
+                        "view": "functions",
+                        "filter": filter_raw,
+                        "total": total,
+                        "shown": entries.len(),
+                        "entries": entries,
+                    }));
+                } else {
+                    for function in &entries {
+                        println!("  {}", format_dwarf_function(function));
+                    }
+                    println!("functions: {total} (shown {})", entries.len());
+                }
+            }
+            "inlines" => {
+                let entries: Vec<&binary::dwarf::DwarfInline> = dwarf
+                    .inlines
+                    .iter()
+                    .filter(|inline| matches(&inline.name))
+                    .take(MAX_ENTRIES)
+                    .collect();
+                let total = dwarf
+                    .inlines
+                    .iter()
+                    .filter(|inline| matches(&inline.name))
+                    .count();
+                if json_mode {
+                    let entries: Vec<Value> = entries
+                        .iter()
+                        .map(|inline| dwarf_inline_json(inline))
+                        .collect();
+                    emit_json(json!({
+                        "command": "dwarf",
+                        "ok": true,
+                        "view": "inlines",
+                        "filter": filter_raw,
+                        "total": total,
+                        "shown": entries.len(),
+                        "entries": entries,
+                    }));
+                } else {
+                    for inline in &entries {
+                        println!("  {}", format_dwarf_inline(inline));
+                    }
+                    println!("inlines: {total} (shown {})", entries.len());
+                }
+            }
+            "lines" => {
+                let entries: Vec<&binary::dwarf::LineEntry> = dwarf
+                    .lines
+                    .iter()
+                    .filter(|line| matches(&line.file))
+                    .take(MAX_ENTRIES)
+                    .collect();
+                let total = dwarf
+                    .lines
+                    .iter()
+                    .filter(|line| matches(&line.file))
+                    .count();
+                if json_mode {
+                    let entries: Vec<Value> = entries
+                        .iter()
+                        .map(|line| {
+                            json!({
+                                "address": line.address,
+                                "end": line.end,
+                                "file": line.file,
+                                "line": line.line,
+                                "column": line.column,
+                            })
+                        })
+                        .collect();
+                    emit_json(json!({
+                        "command": "dwarf",
+                        "ok": true,
+                        "view": "lines",
+                        "filter": filter_raw,
+                        "total": total,
+                        "shown": entries.len(),
+                        "entries": entries,
+                    }));
+                } else {
+                    for line in &entries {
+                        println!(
+                            "  {:#x}..{:#x} {}:{}:{}",
+                            line.address, line.end, line.file, line.line, line.column
+                        );
+                    }
+                    println!("lines: {total} (shown {})", entries.len());
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -969,6 +1196,16 @@ impl Console {
             return;
         };
         let description = info.describe_address_with_base(value, self.rebase);
+        let stored_address = description
+            .offset
+            .and_then(|offset| info.offset_to_address(offset));
+        let (source, function) = match (info.dwarf.as_ref(), stored_address) {
+            (Some(dwarf), Some(address)) => (
+                dwarf.line_for(address).map(binary::dwarf::LineEntry::location),
+                dwarf.function_for(address).map(|function| function.name.clone()),
+            ),
+            _ => (None, None),
+        };
         if self.json_now {
             emit_json(json!({
                 "command": "addr",
@@ -978,6 +1215,8 @@ impl Console {
                 "rva": description.rva,
                 "offset": description.offset,
                 "section": description.section,
+                "function": function,
+                "source": source.as_ref().map(source_location_json),
                 "image_base": info.image_base,
                 "effective_base": info.effective_image_base(self.rebase),
                 "rebase": self.rebase,
@@ -1004,6 +1243,12 @@ impl Console {
             }
             if let Some(section) = description.section {
                 println!("section: {section}");
+            }
+            if let Some(function) = &function {
+                println!("function: {function}");
+            }
+            if let Some(source) = &source {
+                println!("source: {}:{}:{}", source.file, source.line, source.column);
             }
         }
     }
@@ -1515,7 +1760,8 @@ impl Console {
             "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)",
             "  analyze <arch> [max] [focus]  decode executable sections and print classification, functions, call graph, constants, CFG, xrefs",
             "  pdb              show PDB documents/sequence points or native symbols",
-            "  info             show format, image base, sections, symbols/imports/PDB counts",
+            "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
+            "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
             "  symbols [filter]  list symbols (demangled), optionally substring-filtered",
             "  imports [filter]  list imports with library, slot and PLT stub",
             "  v2f <address>    address (VA/RVA) -> file offset",
@@ -1635,6 +1881,96 @@ fn wasm_summary_json(wasm: &binary::wasm::WasmInfo) -> Value {
     })
 }
 
+fn dwarf_summary_json(dwarf: &binary::dwarf::DwarfInfo) -> Value {
+    json!({
+        "files": dwarf.files.len(),
+        "lines": dwarf.lines.len(),
+        "functions": dwarf.functions.len(),
+        "inlines": dwarf.inlines.len(),
+    })
+}
+
+fn print_dwarf_summary(dwarf: &binary::dwarf::DwarfInfo) {
+    println!(
+        "dwarf: {} files, {} lines, {} functions, {} inlines",
+        dwarf.files.len(),
+        dwarf.lines.len(),
+        dwarf.functions.len(),
+        dwarf.inlines.len()
+    );
+}
+
+fn source_location_json(location: &binary::dwarf::SourceLocation) -> Value {
+    json!({
+        "file": location.file,
+        "line": location.line,
+        "column": location.column,
+    })
+}
+
+fn dwarf_function_json(function: &binary::dwarf::DwarfFunction) -> Value {
+    json!({
+        "name": function.name,
+        "linkage_name": function.linkage_name,
+        "low_pc": function.low_pc,
+        "high_pc": function.high_pc,
+        "decl_file": function.decl_file,
+        "decl_line": function.decl_line,
+    })
+}
+
+fn dwarf_inline_json(inline: &binary::dwarf::DwarfInline) -> Value {
+    json!({
+        "name": inline.name,
+        "linkage_name": inline.linkage_name,
+        "low_pc": inline.low_pc,
+        "high_pc": inline.high_pc,
+        "call_file": inline.call_file,
+        "call_line": inline.call_line,
+        "call_column": inline.call_column,
+    })
+}
+
+fn format_dwarf_function(function: &binary::dwarf::DwarfFunction) -> String {
+    let mut text = format!(
+        "{:#x}..{:#x} {}",
+        function.low_pc, function.high_pc, function.name
+    );
+    if let Some(linkage) = function.linkage_name.as_deref()
+        && linkage != function.name
+    {
+        text.push_str(&format!(" [{linkage}]"));
+    }
+    if let Some(file) = &function.decl_file {
+        text.push_str(&format!(" @ {file}"));
+        if let Some(line) = function.decl_line {
+            text.push_str(&format!(":{line}"));
+        }
+    } else if let Some(line) = function.decl_line {
+        text.push_str(&format!(" @ line {line}"));
+    }
+    text
+}
+
+fn format_dwarf_inline(inline: &binary::dwarf::DwarfInline) -> String {
+    let mut text = format!(
+        "{:#x}..{:#x} {}",
+        inline.low_pc, inline.high_pc, inline.name
+    );
+    if let Some(file) = &inline.call_file {
+        text.push_str(&format!(" called at {file}"));
+        if let Some(line) = inline.call_line {
+            text.push_str(&format!(":{line}"));
+        }
+        if let Some(column) = inline.call_column {
+            text.push_str(&format!(":{column}"));
+        }
+    } else if let Some(line) = inline.call_line {
+        text.push_str(&format!(" called at line {line}"));
+    }
+    text
+}
+
 fn sequence_point_json(
     pdb: &binary::pdb::PdbInfo,
     point: &binary::pdb::SequencePoint,
@@ -1712,6 +2048,7 @@ fn analysis_json(
     instructions: &[inst_model::Instruction],
     focus: Option<u64>,
     symbol_names: &BTreeMap<u64, String>,
+    dwarf: Option<&binary::dwarf::DwarfInfo>,
 ) -> Value {
     let summary = analyze_program_with_names(instructions, symbol_names);
     let categories: BTreeMap<String, usize> = summary
@@ -1723,6 +2060,9 @@ fn analysis_json(
         .functions()
         .iter()
         .map(|function| {
+            let source = dwarf
+                .and_then(|dwarf| dwarf.line_for(function.start))
+                .map(binary::dwarf::LineEntry::location);
             json!({
                 "id": function.id,
                 "name": function.name,
@@ -1731,6 +2071,7 @@ fn analysis_json(
                 "instruction_count": function.instruction_count,
                 "callers": summary.call_graph.callers_of(function.id),
                 "callees": summary.call_graph.callees_of(function.id),
+                "source": source.as_ref().map(source_location_json),
             })
         })
         .collect();
@@ -2027,6 +2368,7 @@ fn print_analysis(
     instructions: &[inst_model::Instruction],
     focus: Option<u64>,
     symbol_names: &BTreeMap<u64, String>,
+    dwarf: Option<&binary::dwarf::DwarfInfo>,
 ) {
     println!(
         "== {name} @ {:#x} ({size} bytes, {} instructions) ==",
@@ -2074,8 +2416,12 @@ fn print_analysis(
     for function in &shown_functions {
         let callers = summary.call_graph.callers_of(function.id);
         let callees = summary.call_graph.callees_of(function.id);
+        let source = dwarf
+            .and_then(|dwarf| dwarf.line_for(function.start))
+            .map(|line| format!(" @ {}:{}", line.file, line.line))
+            .unwrap_or_default();
         println!(
-            "  [{}] {} {:#x}..{:#x} ({} insns) callers={:?} callees={:?}",
+            "  [{}] {} {:#x}..{:#x} ({} insns) callers={:?} callees={:?}{source}",
             function.id,
             function.name,
             function.start,
@@ -2292,6 +2638,7 @@ impl Console {
             "disasm" => self.disasm(&parts[1..]),
             "analyze" => self.analyze(&parts[1..]),
             "pdb" => self.show_pdb(),
+            "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),
             "symbols" => self.show_symbols(&parts[1..]),
             "imports" => self.show_imports(&parts[1..]),

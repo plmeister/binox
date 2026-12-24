@@ -24,6 +24,7 @@ use gpui_kit::*;
 
 use crate::annotations::{Annotations, Location};
 use crate::app_model::AppModel;
+use crate::binary::dwarf::{DwarfInfo, SourceLocation};
 use crate::binary::{self, BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{disassemble, Arch, InstructionExt};
@@ -56,6 +57,7 @@ struct RowOverlay {
     categories: Vec<Category>,
     function: Option<String>,
     stack_depth: Option<i32>,
+    source: Option<SourceLocation>,
 }
 
 pub struct DisasmPanel {
@@ -72,6 +74,8 @@ pub struct DisasmPanel {
     sections: Vec<Section>,
     /// Named functions/objects imported from the binary's symbol table.
     symbols: Vec<Symbol>,
+    /// DWARF line tables/functions when the binary carries debug info.
+    dwarf: Option<DwarfInfo>,
     show_all_sections: bool,
     selected_section: usize,
     address: u64,
@@ -94,6 +98,7 @@ pub struct DisasmPanel {
     show_categories: bool,
     show_stack_depth: bool,
     show_functions: bool,
+    show_source: bool,
     show_density: bool,
     /// References to the selected address found in *other* sections, filled by
     /// the user-triggered scan.
@@ -155,6 +160,7 @@ impl DisasmPanel {
             image_base: 0,
             sections: Vec::new(),
             symbols: Vec::new(),
+            dwarf: None,
             show_all_sections: false,
             selected_section: 0,
             address: 0,
@@ -171,6 +177,7 @@ impl DisasmPanel {
             show_categories: false,
             show_stack_depth: false,
             show_functions: true,
+            show_source: true,
             show_density: false,
             external_refs: Vec::new(),
             external_refs_target: None,
@@ -205,6 +212,7 @@ impl DisasmPanel {
             Ok(Some(info)) => {
                 self.format = Some(info.format);
                 self.image_base = info.image_base;
+                self.dwarf = info.dwarf;
                 let mut symbols = info.symbols;
                 for import in &info.imports {
                     for address in [import.slot, import.stub].into_iter().flatten() {
@@ -235,12 +243,14 @@ impl DisasmPanel {
                 self.format = None;
                 self.image_base = 0;
                 self.symbols = Vec::new();
+                self.dwarf = None;
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
             Err(err) => {
                 self.format = None;
                 self.image_base = 0;
                 self.symbols = Vec::new();
+                self.dwarf = None;
                 self.error = Some(err);
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
@@ -327,6 +337,7 @@ impl DisasmPanel {
                     self.address,
                     self.bytes.len() as u64,
                     &symbol_names,
+                    self.dwarf.as_ref(),
                 );
                 self.overlays = Rc::new(overlays);
                 self.density_bins = Rc::new(bins);
@@ -411,6 +422,7 @@ fn analyze_rows(
     base: u64,
     len: u64,
     symbol_names: &BTreeMap<u64, String>,
+    dwarf: Option<&DwarfInfo>,
 ) -> (Vec<RowOverlay>, Vec<DensityBin>) {
     let instructions: Vec<_> = rows.iter().map(|row| row.instruction.clone()).collect();
     let summary = ProgramSummary::build_with_names(&instructions, symbol_names);
@@ -440,11 +452,33 @@ fn analyze_rows(
                 .functions
                 .iter()
                 .find(|f| address >= f.start && address <= f.end)
-                .map(|f| f.name.clone());
+                .map(|f| f.name.clone())
+                .filter(|name| !name.starts_with("sub_"))
+                .or_else(|| {
+                    dwarf
+                        .and_then(|dwarf| dwarf.function_for(address))
+                        .map(|function| function.name.clone())
+                })
+                .or_else(|| {
+                    summary
+                        .call_graph
+                        .functions
+                        .iter()
+                        .find(|f| address >= f.start && address <= f.end)
+                        .map(|f| f.name.clone())
+                });
+            let source = dwarf
+                .and_then(|dwarf| dwarf.line_for(address))
+                .map(|line| SourceLocation {
+                    file: line.file.clone(),
+                    line: line.line,
+                    column: line.column,
+                });
             RowOverlay {
                 categories: inst_analysis::classify_instruction(instruction).categories,
                 function,
                 stack_depth,
+                source,
             }
         })
         .collect();

@@ -84,10 +84,53 @@ fn analyze_rows_produces_categories_stack_and_function_overlays() {
         },
         row(0x1004, None),
     ];
-    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10, &std::collections::BTreeMap::new());
+    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10, &std::collections::BTreeMap::new(), None);
     assert_eq!(overlays.len(), 2);
     assert!(overlays[0].categories.contains(&inst_analysis::Category::Stack));
     assert_eq!(overlays[0].stack_depth, Some(-8));
     assert!(overlays[0].function.is_some());
     assert_eq!(bins.len(), 64);
+}
+
+
+#[test]
+fn analyze_rows_attaches_dwarf_source_locations() {
+    use crate::binary::dwarf::{DwarfFunction, DwarfInfo, LineEntry};
+    let rows = vec![row(0x1000, None), row(0x1004, None)];
+    let dwarf = DwarfInfo {
+        files: vec!["/src/test.c".into()],
+        lines: vec![
+            LineEntry {
+                address: 0x1000,
+                end: 0x1004,
+                file: "/src/test.c".into(),
+                line: 7,
+                column: 1,
+            },
+            LineEntry {
+                address: 0x1004,
+                end: 0x1008,
+                file: "/src/test.c".into(),
+                line: 8,
+                column: 3,
+            },
+        ],
+        functions: vec![DwarfFunction {
+            name: "foo".into(),
+            linkage_name: None,
+            low_pc: 0x1000,
+            high_pc: 0x1008,
+            decl_file: Some("/src/test.c".into()),
+            decl_line: Some(5),
+        }],
+        inlines: Vec::new(),
+    };
+    let (overlays, _) =
+        analyze_rows(&rows, 0x1000, 8, &std::collections::BTreeMap::new(), Some(&dwarf));
+    assert_eq!(overlays.len(), 2);
+    let first = overlays[0].source.as_ref().expect("line at 0x1000");
+    assert_eq!(first.file, "/src/test.c");
+    assert_eq!(first.line, 7);
+    assert_eq!(overlays[1].source.as_ref().unwrap().line, 8);
+    assert_eq!(overlays[0].function.as_deref(), Some("foo"));
 }

@@ -144,6 +144,7 @@ pub fn parse_file(
         java: Some(info),
         pdb: None,
         wasm: None,
+        dwarf: None,
     }))
 }
 

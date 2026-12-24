@@ -231,6 +231,17 @@ impl Render for DisasmPanel {
                     })),
             )
             .child(
+                Button::new("overlay-source")
+                    .xsmall()
+                    .ghost()
+                    .label("Source")
+                    .selected(self.show_source)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.show_source = !this.show_source;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("overlay-density")
                     .xsmall()
                     .ghost()
@@ -323,6 +334,7 @@ impl Render for DisasmPanel {
         let show_categories = self.show_categories;
         let show_stack_depth = self.show_stack_depth;
         let show_functions = self.show_functions;
+        let show_source = self.show_source;
         let body = if self.show_graph {
             self.render_graph(cx)
         } else if let Some(err) = &self.error {
@@ -410,6 +422,17 @@ impl Render for DisasmPanel {
                     } else {
                         None
                     };
+                    let source_label = if show_source {
+                        overlay.source.as_ref().map(|location| {
+                            format!(
+                                "{}:{}",
+                                crate::binary::dwarf::short_path(&location.file),
+                                location.line
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     let weak_entity = weak_entity.clone();
                     let mut line = h_flex()
                         .id(("disasm-row", ix))
@@ -470,6 +493,18 @@ impl Render for DisasmPanel {
                                     .text_size(px(9.0))
                                     .text_color(rgb(theme::SUCCESS))
                                     .child(name),
+                            )
+                        })
+                        .when_some(source_label, |el, source| {
+                            el.child(
+                                div()
+                                    .w(px(130.0))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(source),
                             )
                         })
                         .when_some(stack_badge, |el, depth| {

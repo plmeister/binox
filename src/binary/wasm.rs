@@ -363,6 +363,7 @@ pub fn parse_file(
             exports,
             imported_function_count: imported_count,
         }),
+        dwarf: None,
     }))
 }
 
