@@ -144,6 +144,7 @@ fn parse_portable(
         clr: None,
         java: None,
         pdb: Some(info),
+        wasm: None,
     }))
 }
 
@@ -861,6 +862,7 @@ fn parse_native(
         clr: None,
         java: None,
         pdb: Some(pdb),
+        wasm: None,
     }))
 }
 

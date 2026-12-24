@@ -100,8 +100,8 @@ independent of any particular architecture or view.
 - [ ] **GUI navigation wiring**: clickable call targets/xrefs, Functions/Imports/Symbols side panels, go-to-address/function, jump-to-source-line from PDBs.
 - [ ] **Expanded search**: find text/UTF-8/UTF-16, immediates, and references-to-address interactively; reuse existing xref index.
 - [ ] **Patch workflow from disassembly**: edit/NOP instructions, copy bytes/address, save patched copy, disassembly/hex synchronization.
-- [ ] **Mach-O parser**: thin 32/64-bit load commands, segments/sections, symbol table, function starts, chained fixups.
-- [ ] **WASM parser**: sections, imports/exports, function bodies and name section.
+- [x] **Mach-O parser**: thin 32/64-bit LE/BE load commands, segments/sections, symbol table, function starts, `LC_MAIN`/dylib libraries, chained-fixup imports and FAT/FAT64 wrapper handling (`src/binary/macho.rs`).
+- [x] **WASM parser**: logical sections, types, imports/exports, function bodies (locals, code offsets/sizes), symbols and the custom `name` section; `info` reports module details and `symbols`/`imports` consume wasm entries (`src/binary/wasm.rs`).
 
 ### Medium effort
 - [ ] **DWARF parser** (`gimli`): functions, inlines, line tables for ELF/Mach-O (directories/files/lines shown in the listing).

@@ -13,6 +13,7 @@ pub mod java;
 pub mod macho;
 pub mod pdb;
 pub mod pe;
+pub mod wasm;
 
 /// Container format of an open file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum BinaryFormat {
     MachO32,
     MachO64,
     JavaClass,
+    Wasm,
     PortablePdb,
     NativePdb,
 }
@@ -38,6 +40,7 @@ impl BinaryFormat {
             BinaryFormat::MachO32 => "Mach-O 32",
             BinaryFormat::MachO64 => "Mach-O 64",
             BinaryFormat::JavaClass => "Java class",
+            BinaryFormat::Wasm => "WebAssembly",
             BinaryFormat::PortablePdb => "Portable PDB",
             BinaryFormat::NativePdb => "Windows PDB",
         }
@@ -80,7 +83,7 @@ pub fn raw_section(len: u64) -> Section {
 }
 
 /// What a named symbol refers to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SymbolKind {
     Function,
     Object,
@@ -141,6 +144,8 @@ pub struct BinaryInfo {
     pub java: Option<java::JavaInfo>,
     /// Parsed debug metadata when the file is a portable or native PDB.
     pub pdb: Option<pdb::PdbInfo>,
+    /// Parsed WebAssembly module details when the file is a wasm module.
+    pub wasm: Option<wasm::WasmInfo>,
 }
 
 impl BinaryInfo {
@@ -234,6 +239,9 @@ pub fn parse_file(
     if java::looks_like_class(&head) {
         return java::parse_file(len, read);
     }
+    if wasm::looks_like_wasm(&head) {
+        return wasm::parse_file(len, read);
+    }
     if macho::looks_like_fat(&head) {
         return macho::parse_file(len, read);
     }
@@ -323,6 +331,7 @@ mod tests {
             clr: None,
             java: None,
             pdb: None,
+            wasm: None,
             sections: vec![
                 Section {
                     name: ".data".into(),

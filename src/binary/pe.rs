@@ -114,6 +114,7 @@ pub fn parse_file(
         clr: None,
         java: None,
         pdb: None,
+        wasm: None,
     }))
 }
 

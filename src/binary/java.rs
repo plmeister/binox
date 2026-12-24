@@ -143,6 +143,7 @@ pub fn parse_file(
         clr: None,
         java: Some(info),
         pdb: None,
+        wasm: None,
     }))
 }
 

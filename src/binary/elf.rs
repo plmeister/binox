@@ -59,6 +59,7 @@ pub fn parse_file(
             clr: None,
             java: None,
             pdb: None,
+            wasm: None,
         }));
     }
     if shnum > MAX_SECTIONS {
@@ -118,6 +119,7 @@ pub fn parse_file(
         clr: None,
         java: None,
         pdb: None,
+        wasm: None,
     }))
 }
 

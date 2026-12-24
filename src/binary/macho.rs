@@ -514,6 +514,7 @@ fn parse_thin(
         clr: None,
         java: None,
         pdb: None,
+        wasm: None,
     }))
 }
 
