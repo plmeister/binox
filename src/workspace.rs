@@ -656,22 +656,35 @@ impl Binox {
         let Some(panel) = self.active_panel(cx) else {
             return;
         };
-        match parse_hex_pattern(raw) {
-            Ok(pattern) => {
-                let found = panel.update(cx, |panel, cx| panel.find_pattern(&pattern, cx));
-                if found {
-                    let at = panel
-                        .read(cx)
-                        .selection()
-                        .map(|(start, _)| start)
-                        .unwrap_or(0);
-                    window.focus(&panel.read(cx).focus_handle(cx), cx);
-                    self.set_status(format!("Found match at {}", hex_offset(at)), cx);
-                } else {
-                    self.set_status("Pattern not found", cx);
-                }
+        let mode = match crate::search::parse_query(raw) {
+            Ok(mode) => mode,
+            Err(err) => {
+                self.set_status(err, cx);
+                return;
             }
-            Err(err) => self.set_status(err, cx),
+        };
+        let needles = match mode.needles() {
+            Ok(needles) => needles,
+            Err(err) => {
+                self.set_status(err, cx);
+                return;
+            }
+        };
+        let found = panel.update(cx, |panel, cx| panel.find_needles(&needles, cx));
+        if let Some((at, length)) = found {
+            window.focus(&panel.read(cx).focus_handle(cx), cx);
+            self.set_status(
+                format!(
+                    "Found {} match ({} byte{}) at {}",
+                    mode.label(),
+                    length,
+                    if length == 1 { "" } else { "s" },
+                    hex_offset(at)
+                ),
+                cx,
+            );
+        } else {
+            self.set_status("Pattern not found", cx);
         }
     }
 

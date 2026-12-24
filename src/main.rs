@@ -14,6 +14,8 @@ mod file_panel;
 mod heatmap;
 mod map_panel;
 mod panels;
+mod patch;
+mod search;
 mod strings;
 mod strings_panel;
 mod theme;

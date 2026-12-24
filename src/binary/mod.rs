@@ -148,7 +148,62 @@ pub struct BinaryInfo {
     pub wasm: Option<wasm::WasmInfo>,
 }
 
+/// Address-space interpretation of a numeric value: file offset, RVA and VA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressDescription {
+    pub input: u64,
+    /// Virtual address (stored address for ELF/Mach-O, base-relative for PE).
+    pub va: Option<u64>,
+    /// Relative virtual address, when the image has a non-zero image base.
+    pub rva: Option<u64>,
+    pub offset: Option<u64>,
+    pub section: Option<String>,
+}
+
 impl BinaryInfo {
+    /// Describe `value` as a file offset, RVA and/or VA. Both PE-style virtual
+    /// addresses and stored RVAs are accepted.
+    pub fn describe_address(&self, value: u64) -> AddressDescription {
+        let stored = if self.image_base != 0 {
+            let relocated = value.checked_sub(self.image_base);
+            match relocated {
+                Some(rva) if self.address_to_offset(rva).is_some() => Some(rva),
+                _ if self.address_to_offset(value).is_some() => Some(value),
+                _ => relocated,
+            }
+        } else if self.address_to_offset(value).is_some() {
+            Some(value)
+        } else {
+            None
+        };
+        let Some(stored) = stored else {
+            return AddressDescription {
+                input: value,
+                va: (self.image_base == 0).then_some(value),
+                rva: None,
+                offset: None,
+                section: None,
+            };
+        };
+        let offset = self.address_to_offset(stored);
+        let section = self.sections.iter().find_map(|section| {
+            (stored >= section.address
+                && stored < section.address.saturating_add(section.size))
+                .then(|| section.name.clone())
+        });
+        AddressDescription {
+            input: value,
+            va: Some(if self.image_base != 0 {
+                self.image_base.saturating_add(stored)
+            } else {
+                stored
+            }),
+            rva: (self.image_base != 0).then_some(stored),
+            offset,
+            section,
+        }
+    }
+
     /// Parse a binary container, returning `Ok(None)` for unrecognized files.
     #[allow(dead_code)]
     pub fn parse(bytes: &[u8]) -> Result<Option<BinaryInfo>, String> {
@@ -353,5 +408,58 @@ mod tests {
         let display = info.display_sections();
         assert_eq!(display[0].name, ".text");
         assert_eq!(display[1].name, ".data");
+    }
+
+    #[test]
+    fn describes_pe_relative_and_virtual_addresses() {
+        let info = BinaryInfo {
+            format: BinaryFormat::Pe32Plus,
+            image_base: 0x1_4000_0000,
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            clr: None,
+            java: None,
+            pdb: None,
+            wasm: None,
+            sections: vec![Section {
+                name: ".text".into(),
+                offset: 0x400,
+                size: 0x200,
+                address: 0x1000,
+                executable: true,
+            }],
+        };
+        let from_rva = info.describe_address(0x1010);
+        assert_eq!(from_rva.rva, Some(0x1010));
+        assert_eq!(from_rva.va, Some(0x1_4000_1010));
+        assert_eq!(from_rva.offset, Some(0x410));
+        assert_eq!(from_rva.section.as_deref(), Some(".text"));
+        let from_va = info.describe_address(0x1_4000_1020);
+        assert_eq!(from_va.rva, Some(0x1020));
+        assert_eq!(from_va.offset, Some(0x420));
+        assert_eq!(from_va.section.as_deref(), Some(".text"));
+
+        let elf = BinaryInfo {
+            format: BinaryFormat::Elf64,
+            image_base: 0,
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            clr: None,
+            java: None,
+            pdb: None,
+            wasm: None,
+            sections: vec![Section {
+                name: ".text".into(),
+                offset: 0x10,
+                size: 0x20,
+                address: 0x401000,
+                executable: true,
+            }],
+        };
+        let described = elf.describe_address(0x401004);
+        assert_eq!(described.va, Some(0x401004));
+        assert_eq!(described.rva, None);
+        assert_eq!(described.offset, Some(0x14));
+        assert_eq!(described.section.as_deref(), Some(".text"));
     }
 }

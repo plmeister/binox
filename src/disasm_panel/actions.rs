@@ -73,6 +73,111 @@ impl DisasmPanel {
         cx.notify();
     }
 
+    /// Copy the selected instruction's address to the clipboard.
+    pub(super) fn copy_selected_address(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected_row) else {
+            self.status = "Select an instruction row first".into();
+            cx.notify();
+            return;
+        };
+        let address = row.instruction.address_u64();
+        cx.write_to_clipboard(ClipboardItem::new_string(format!("{address:#x}")));
+        self.status = format!("Copied address {}", hex_offset(address)).into();
+        cx.notify();
+    }
+
+    /// Copy the selected instruction's raw bytes as space-separated hex.
+    pub(super) fn copy_selected_bytes(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected_row) else {
+            self.status = "Select an instruction row first".into();
+            cx.notify();
+            return;
+        };
+        let bytes = row
+            .instruction
+            .raw_bytes(self.bytes.as_slice())
+            .unwrap_or(&[])
+            .to_vec();
+        if bytes.is_empty() {
+            self.status = "Selected instruction has no bytes in this section".into();
+            cx.notify();
+            return;
+        }
+        let text = bytes
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let address = row.instruction.address_u64();
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.status = format!(
+            "Copied {} byte(s) at {}: {text}",
+            bytes.len(),
+            hex_offset(address)
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// Overwrite the selected instruction with NOPs and reload the section.
+    pub(super) fn nop_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected_row) else {
+            self.status = "Select an instruction row first".into();
+            cx.notify();
+            return;
+        };
+        let Some(section) = self.sections.get(self.selected_section).cloned() else {
+            return;
+        };
+        let instruction = &row.instruction;
+        let address = instruction.address_u64();
+        let size = instruction.size as u64;
+        let base = if section.address != 0 {
+            section.address
+        } else {
+            section.offset
+        };
+        if address < base || size == 0 {
+            self.status = "Selected instruction is not patchable".into();
+            cx.notify();
+            return;
+        }
+        let file_offset = section.offset + (address - base);
+        let bytes = match patch::nop_fill(self.arch, size) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status = err.into();
+                cx.notify();
+                return;
+            }
+        };
+        let Some(file_panel) = self.file_panel.upgrade() else {
+            return;
+        };
+        let result = file_panel.update(cx, |panel, cx| {
+            panel.overwrite_range(file_offset, &bytes, cx)
+        });
+        match result {
+            Ok(written) => {
+                let selected_row = self.selected_row;
+                self.load_section(cx);
+                if selected_row < self.rows.len() {
+                    self.selected_row = selected_row;
+                }
+                self.status = format!(
+                    "Patched {written} byte(s) at {} with {} NOPs (unsaved)",
+                    hex_offset(file_offset),
+                    self.arch.label()
+                )
+                .into();
+            }
+            Err(err) => {
+                self.status = format!("Patch failed: {err}").into();
+            }
+        }
+        cx.notify();
+    }
+
     /// Scan every other executable section for branches that target the
     /// selected address. This is explicit because it decodes whole sections.
     pub(super) fn find_references(&mut self, cx: &mut Context<Self>) {

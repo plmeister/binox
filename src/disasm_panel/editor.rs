@@ -1,6 +1,7 @@
 //! Annotation editor and references rows for the Disassembly tab.
 
 use super::*;
+use gpui_kit::component::Disableable as _;
 
 /// Inputs for the selected instruction's label, note and tags.
 pub(super) fn annotation_editor(panel: &DisasmPanel, cx: &mut Context<DisasmPanel>) -> AnyElement {
@@ -57,6 +58,33 @@ pub(super) fn annotation_editor(panel: &DisasmPanel, cx: &mut Context<DisasmPane
                 .label("Apply")
                 .tooltip("Set the label, note and tags on the selected address; empty fields clear them")
                 .on_click(cx.listener(|this, _, _window, cx| this.apply_annotation(cx))),
+        )
+        .child(
+            Button::new("disasm-nop")
+                .xsmall()
+                .ghost()
+                .label("NOP")
+                .tooltip("Overwrite the selected instruction with architecture NOPs (undoable, unsaved)")
+                .disabled(panel.rows.get(panel.selected_row).is_none())
+                .on_click(cx.listener(|this, _, _window, cx| this.nop_selected(cx))),
+        )
+        .child(
+            Button::new("disasm-copy-addr")
+                .xsmall()
+                .ghost()
+                .label("Copy addr")
+                .tooltip("Copy the selected instruction's address")
+                .disabled(panel.rows.get(panel.selected_row).is_none())
+                .on_click(cx.listener(|this, _, _window, cx| this.copy_selected_address(cx))),
+        )
+        .child(
+            Button::new("disasm-copy-bytes")
+                .xsmall()
+                .ghost()
+                .label("Copy bytes")
+                .tooltip("Copy the selected instruction's raw bytes as hex")
+                .disabled(panel.rows.get(panel.selected_row).is_none())
+                .on_click(cx.listener(|this, _, _window, cx| this.copy_selected_bytes(cx))),
         );
     editor.into_any_element()
 }

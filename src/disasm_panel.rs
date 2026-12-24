@@ -28,6 +28,7 @@ use crate::binary::{self, BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{disassemble, Arch, InstructionExt};
 use crate::file_panel::FilePanel;
+use crate::patch;
 use crate::strings;
 use crate::theme;
 use crate::util::{hex_offset, human_size};

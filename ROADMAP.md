@@ -98,8 +98,8 @@ independent of any particular architecture or view.
 - [x] **Structured JSON output**: `--json` (global or per-command) emits NDJSON objects for `info`, `symbols`, `imports`, `analyze`, `v2f`/`f2v`, `inspect`, `hex`, `disasm`, `open`, `pdb` and `help`; `analyze` includes sections/functions/call graph/constants/CFG/xrefs, plus CLR/JVM methods and PDB sequence points.
 - [x] **Basic section/info inspection**: console `info`, `symbols [filter]`, `imports [filter]`, `v2f`, `f2v`.
 - [ ] **GUI navigation wiring**: clickable call targets/xrefs, Functions/Imports/Symbols side panels, go-to-address/function, jump-to-source-line from PDBs.
-- [ ] **Expanded search**: find text/UTF-8/UTF-16, immediates, and references-to-address interactively; reuse existing xref index.
-- [ ] **Patch workflow from disassembly**: edit/NOP instructions, copy bytes/address, save patched copy, disassembly/hex synchronization.
+- [x] **Expanded search**: console `search text|utf16|utf16le|utf16be|hex|imm|refs` finds encoded text, byte patterns, immediates (LE/BE widths) and references to an address via the existing `inst-analysis` xref index; GUI find accepts `text:`, `utf16:`, `hex:`, `imm:` prefixes and bare hex/text (`src/search.rs`).
+- [x] **Patch workflow from disassembly**: console `patch <offset> <hex>` / `nop <arch> <offset> [len]` / `save [path]` edit the undoable buffer and write patched copies; disassembly tab has NOP, Copy addr and Copy bytes actions (NOP fills per architecture) and reloads the section so listing and hex views stay synchronized (`src/patch.rs`).
 - [x] **Mach-O parser**: thin 32/64-bit LE/BE load commands, segments/sections, symbol table, function starts, `LC_MAIN`/dylib libraries, chained-fixup imports and FAT/FAT64 wrapper handling (`src/binary/macho.rs`).
 - [x] **WASM parser**: logical sections, types, imports/exports, function bodies (locals, code offsets/sizes), symbols and the custom `name` section; `info` reports module details and `symbols`/`imports` consume wasm entries (`src/binary/wasm.rs`).
 

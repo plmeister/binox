@@ -14,6 +14,9 @@
 //! - `info [--json]` — format, image base, sections, symbol/import/PDB counts
 //! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
+//! - `addr <value>` — describe as VA/RVA/file offset/section
+//! - `search <text|utf16|utf16le|utf16be|hex|imm> <query>` — search contents
+//! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
 //! - `--json` (or a per-command `--json` suffix) emits one compact JSON object
 //!   per command for `analyze`, `info`, `symbols`, `imports`, `v2f`, `f2v`,
@@ -32,6 +35,8 @@ use crate::binary;
 use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
 use crate::disasm::{self, InstructionExt};
+use crate::patch;
+use crate::search::{self, SearchMode};
 use inst_analysis::{
     BlockId, ReferenceKind, ResolvedConstant, analyze_program_with_names, build_cfg,
     build_xrefs,
@@ -89,10 +94,10 @@ impl Console {
 
     fn inspect(&mut self, args: &[String]) {
         let (offset, count) = match args {
-            [one] => (0, one.parse::<usize>().unwrap_or(8).min(64)),
+            [one] => (0, parse_number(one).unwrap_or(8).min(64) as usize),
             [off, cnt] => (
-                off.parse::<u64>().unwrap_or(0),
-                cnt.parse::<usize>().unwrap_or(8).min(64),
+                parse_number(off).unwrap_or(0),
+                parse_number(cnt).unwrap_or(8).min(64) as usize,
             ),
             _ => (0, 8),
         };
@@ -154,10 +159,10 @@ impl Console {
 
     fn hex(&mut self, args: &[String]) {
         let (offset, count) = match args {
-            [one] => (0, one.parse::<usize>().unwrap_or(16)),
+            [one] => (0, parse_number(one).unwrap_or(16) as usize),
             [off, cnt] => (
-                off.parse::<u64>().unwrap_or(0),
-                cnt.parse::<usize>().unwrap_or(16),
+                parse_number(off).unwrap_or(0),
+                parse_number(cnt).unwrap_or(16) as usize,
             ),
             _ => (0, 16),
         };
@@ -234,8 +239,8 @@ impl Console {
         };
         let (offset, count) = match args.get(1..) {
             Some([off, cnt]) => (
-                off.parse::<u64>().unwrap_or(0),
-                cnt.parse::<usize>().unwrap_or(16),
+                parse_number(off).unwrap_or(0),
+                parse_number(cnt).unwrap_or(16) as usize,
             ),
             _ => (0, 16),
         };
@@ -718,6 +723,7 @@ impl Console {
                 "symbols": info.symbols.len(),
                 "imports": info.imports.len(),
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
+                "wasm": info.wasm.as_ref().map(wasm_summary_json),
             }));
             return;
         }
@@ -743,6 +749,19 @@ impl Console {
                     println!("pdb: native ({} sections)", pdb.sections.len())
                 }
             }
+        }
+        if let Some(wasm) = &info.wasm {
+            println!(
+                "wasm: {} types, {} functions ({} imported), {} exports{}",
+                wasm.types.len(),
+                wasm.functions.len(),
+                wasm.imported_function_count,
+                wasm.exports.len(),
+                wasm.module_name
+                    .as_ref()
+                    .map(|name| format!(", module \"{name}\""))
+                    .unwrap_or_default()
+            );
         }
         for section in sections.iter().take(64) {
             println!(
@@ -877,6 +896,452 @@ impl Console {
         }
     }
 
+    fn address_info(&mut self, args: &[String]) {
+        let Some(raw) = args.first() else {
+            self.emit_fail("addr", "Usage: addr <value>");
+            return;
+        };
+        let Some(value) = parse_number(raw) else {
+            self.emit_fail(
+                "addr",
+                &format!("Bad number: {raw} (use decimal or 0x-prefixed hex)"),
+            );
+            return;
+        };
+        let Some(info) = self.parsed_info_or_fail("addr") else {
+            return;
+        };
+        let description = info.describe_address(value);
+        if self.json_now {
+            emit_json(json!({
+                "command": "addr",
+                "ok": description.va.is_some() || description.rva.is_some() || description.offset.is_some(),
+                "input": value,
+                "va": description.va,
+                "rva": description.rva,
+                "offset": description.offset,
+                "section": description.section,
+                "image_base": info.image_base,
+            }));
+        } else {
+            println!("input: {value:#x}");
+            println!("format: {}", info.format.label());
+            println!("image base: {:#x}", info.image_base);
+            if let Some(va) = description.va {
+                println!("va: {va:#x}");
+            } else {
+                println!("va: (unmapped)");
+            }
+            match description.rva {
+                Some(rva) => println!("rva: {rva:#x}"),
+                None => println!("rva: (not used by this format)"),
+            }
+            match description.offset {
+                Some(offset) => println!("file offset: {offset:#x} ({offset})"),
+                None => println!("file offset: (unmapped)"),
+            }
+            if let Some(section) = description.section {
+                println!("section: {section}");
+            }
+        }
+    }
+
+    fn search_references(&mut self, args: &[String]) {
+        let Some(raw_target) = args.first() else {
+            self.emit_fail("search", "Usage: search refs <address> [arch] [max]");
+            return;
+        };
+        let Some(target) = parse_number(raw_target) else {
+            self.emit_fail("search", &format!("Bad address: {raw_target}"));
+            return;
+        };
+        let arch_raw = args.get(1).map(String::as_str).unwrap_or("x86-64");
+        let Some(arch) = disasm::Arch::parse(arch_raw) else {
+            self.emit_fail("search", &format!("Unknown architecture: {arch_raw}"));
+            return;
+        };
+        let max_instructions = args
+            .get(2)
+            .and_then(|raw| parse_number(raw))
+            .unwrap_or(100_000) as usize;
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("search", "No file open");
+            return;
+        };
+        let info = self.parse_info().ok().flatten();
+        let image_base = info.as_ref().map(|info| info.image_base).unwrap_or(0);
+        let targets: Vec<u64> = [Some(target), target.checked_sub(image_base).filter(|_| image_base != 0)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let sections = info
+            .as_ref()
+            .map(|info| {
+                let mut executable: Vec<_> = info
+                    .sections
+                    .iter()
+                    .filter(|section| section.executable && section.size > 0)
+                    .cloned()
+                    .collect();
+                executable.sort_by_key(|section| section.offset);
+                if executable.is_empty() {
+                    vec![binary::raw_section(buffer.len())]
+                } else {
+                    executable
+                }
+            })
+            .unwrap_or_else(|| vec![binary::raw_section(buffer.len())]);
+        let mut found: Vec<(String, u64, u64, ReferenceKind)> = Vec::new();
+        for section in sections {
+            let take = section.size.min(8 * 1024 * 1024) as usize;
+            let bytes = buffer.slice(section.offset, take);
+            let base = if section.address != 0 {
+                section.address
+            } else {
+                section.offset
+            };
+            let Ok(instructions) = disasm::disassemble(arch, &bytes, base, max_instructions) else {
+                continue;
+            };
+            let xrefs = build_xrefs(&instructions);
+            for &wanted in &targets {
+                for reference in xrefs.references_to(wanted) {
+                    found.push((
+                        section.name.clone(),
+                        reference.from,
+                        reference.to,
+                        reference.kind,
+                    ));
+                }
+            }
+        }
+        let names = info
+            .as_ref()
+            .map(binary::BinaryInfo::named_addresses)
+            .unwrap_or_default();
+        if self.json_now {
+            let entries: Vec<Value> = found
+                .iter()
+                .map(|(section, from, to, kind)| {
+                    json!({
+                        "section": section,
+                        "from": from,
+                        "to": to,
+                        "kind": reference_kind_label(*kind),
+                        "target_name": names.get(to),
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "search",
+                "ok": true,
+                "mode": "refs",
+                "arch": arch.label(),
+                "count": found.len(),
+                "matches": entries,
+            }));
+        } else {
+            println!(
+                "{} reference(s) to {target:#x} ({}):",
+                found.len(),
+                arch.label()
+            );
+            for (section, from, to, kind) in found.iter().take(64) {
+                let name = names
+                    .get(to)
+                    .map(|name| format!(" -> {name}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {section} from {from:#x} to {to:#x}{name} ({})",
+                    reference_kind_label(*kind)
+                );
+            }
+            if found.len() > 64 {
+                println!("  … {} more references", found.len() - 64);
+            }
+        }
+    }
+
+    fn search(&mut self, args: &[String]) {
+        let Some(mode_name) = args.first().map(String::as_str) else {
+            self.emit_fail(
+                "search",
+                "Usage: search <text|utf16|utf16le|utf16be|hex|imm> <query>",
+            );
+            return;
+        };
+        if matches!(mode_name, "ref" | "refs" | "reference" | "references") {
+            self.search_references(&args[1..]);
+            return;
+        }
+        let rest = &args[1..];
+        let mode = match mode_name {
+            "text" | "utf8" => {
+                let query = rest.join(" ");
+                if query.is_empty() {
+                    self.emit_fail("search", "Usage: search text <text>");
+                    return;
+                }
+                SearchMode::Text(query)
+            }
+            "utf16" => {
+                let query = rest.join(" ");
+                if query.is_empty() {
+                    self.emit_fail("search", "Usage: search utf16 <text>");
+                    return;
+                }
+                SearchMode::Utf16(query)
+            }
+            "utf16le" => {
+                let query = rest.join(" ");
+                if query.is_empty() {
+                    self.emit_fail("search", "Usage: search utf16le <text>");
+                    return;
+                }
+                SearchMode::Utf16Le(query)
+            }
+            "utf16be" => {
+                let query = rest.join(" ");
+                if query.is_empty() {
+                    self.emit_fail("search", "Usage: search utf16be <text>");
+                    return;
+                }
+                SearchMode::Utf16Be(query)
+            }
+            "hex" => match crate::util::parse_hex_pattern(&rest.join(" ")) {
+                Ok(bytes) => SearchMode::Hex(bytes),
+                Err(err) => {
+                    self.emit_fail("search", &err);
+                    return;
+                }
+            },
+            "imm" | "immediate" => {
+                let Some(value_raw) = rest.first() else {
+                    self.emit_fail("search", "Usage: search imm <value> [width] [be]");
+                    return;
+                };
+                let Some(value) = parse_number(value_raw) else {
+                    self.emit_fail("search", &format!("Bad number: {value_raw}"));
+                    return;
+                };
+                let mut width = 0usize;
+                let mut big_endian = false;
+                for arg in &rest[1..] {
+                    match arg.as_str() {
+                        "be" | "big" => big_endian = true,
+                        "le" | "little" => big_endian = false,
+                        other => match other.parse::<usize>() {
+                            Ok(parsed) => width = parsed,
+                            Err(_) => {
+                                self.emit_fail("search", &format!("Bad width/flags: {other}"));
+                                return;
+                            }
+                        },
+                    }
+                }
+                SearchMode::Immediate {
+                    value,
+                    width,
+                    big_endian,
+                }
+            }
+            other => {
+                self.emit_fail(
+                    "search",
+                    &format!("Unknown search mode: {other} (use text, utf16, utf16le, utf16be, hex or imm)"),
+                );
+                return;
+            }
+        };
+        let needles = match mode.needles() {
+            Ok(needles) => needles,
+            Err(err) => {
+                self.emit_fail("search", &err);
+                return;
+            }
+        };
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("search", "No file open");
+            return;
+        };
+        let matches = search::find_matches(buffer, &needles, search::MAX_MATCHES);
+        let info = self.parse_info().ok().flatten();
+        let address_of = |offset: u64| {
+            info.as_ref()
+                .and_then(|info| info.offset_to_address(offset))
+        };
+        if self.json_now {
+            let entries: Vec<Value> = matches
+                .iter()
+                .map(|&offset| {
+                    json!({
+                        "offset": offset,
+                        "address": address_of(offset),
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "search",
+                "ok": true,
+                "mode": mode.label(),
+                "query": mode.describe(),
+                "count": matches.len(),
+                "matches": entries,
+            }));
+        } else {
+            println!(
+                "{} match(es) for {}",
+                matches.len(),
+                mode.describe()
+            );
+            for offset in matches.iter().take(64) {
+                match address_of(*offset) {
+                    Some(address) => println!(
+                        "  file {offset:#x}  address {address:#x}"
+                    ),
+                    None => println!("  file {offset:#x}"),
+                }
+            }
+            if matches.len() > 64 {
+                println!("  … {} more matches", matches.len() - 64);
+            }
+        }
+    }
+
+    fn patch_bytes(&mut self, args: &[String]) {
+        let Some(offset_raw) = args.first() else {
+            self.emit_fail("patch", "Usage: patch <offset> <hex bytes>");
+            return;
+        };
+        let Some(offset) = parse_number(offset_raw) else {
+            self.emit_fail("patch", &format!("Bad offset: {offset_raw}"));
+            return;
+        };
+        let bytes = match crate::util::parse_hex_pattern(&args[1..].join(" ")) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.emit_fail("patch", &err);
+                return;
+            }
+        };
+        let Some(buffer) = self.buffer.as_mut() else {
+            self.emit_fail("patch", "No file open");
+            return;
+        };
+        match patch::apply_overwrite(buffer, offset, &bytes) {
+            Ok(len) => {
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "patch",
+                        "ok": true,
+                        "offset": offset,
+                        "length": len,
+                        "bytes": hex_bytes(&bytes),
+                        "dirty": buffer.is_dirty(),
+                    }));
+                } else {
+                    println!("Patched {len} byte(s) at {offset:#x} (unsaved)");
+                }
+            }
+            Err(err) => self.emit_fail("patch", &err),
+        }
+    }
+
+    fn patch_nop(&mut self, args: &[String]) {
+        let Some(arch_raw) = args.first() else {
+            self.emit_fail("nop", "Usage: nop <arch> <offset> [length]");
+            return;
+        };
+        let Some(arch) = disasm::Arch::parse(arch_raw) else {
+            self.emit_fail("nop", &format!("Unknown architecture: {arch_raw}"));
+            return;
+        };
+        let Some(offset_raw) = args.get(1) else {
+            self.emit_fail("nop", "Usage: nop <arch> <offset> [length]");
+            return;
+        };
+        let Some(offset) = parse_number(offset_raw) else {
+            self.emit_fail("nop", &format!("Bad offset: {offset_raw}"));
+            return;
+        };
+        let (_, instruction_width) = patch::nop_encoding(arch);
+        let length = match args.get(2) {
+            Some(raw) => match parse_number(raw) {
+                Some(value) => value,
+                None => {
+                    self.emit_fail("nop", &format!("Bad length: {raw}"));
+                    return;
+                }
+            },
+            None => instruction_width as u64,
+        };
+        let Some(buffer) = self.buffer.as_mut() else {
+            self.emit_fail("nop", "No file open");
+            return;
+        };
+        match patch::apply_nop(buffer, arch, offset, length) {
+            Ok(bytes) => {
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "nop",
+                        "ok": true,
+                        "arch": arch.label(),
+                        "offset": offset,
+                        "length": bytes.len(),
+                        "bytes": hex_bytes(&bytes),
+                        "dirty": buffer.is_dirty(),
+                    }));
+                } else {
+                    println!(
+                        "NOP-filled {} byte(s) at {offset:#x} for {} (unsaved)",
+                        bytes.len(),
+                        arch.label()
+                    );
+                }
+            }
+            Err(err) => self.emit_fail("nop", &err),
+        }
+    }
+
+    fn save_buffer(&mut self, args: &[String]) {
+        let path = match args.first() {
+            Some(raw) => match crate::util::resolve_path(raw) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.emit_fail("save", &format!("Bad path: {err}"));
+                    return;
+                }
+            },
+            None => match self.path.clone() {
+                Some(path) => path,
+                None => {
+                    self.emit_fail("save", "Usage: save <path> (no path is associated with this document)");
+                    return;
+                }
+            },
+        };
+        let Some(buffer) = self.buffer.as_mut() else {
+            self.emit_fail("save", "No file open");
+            return;
+        };
+        match buffer.save(&path) {
+            Ok(written) => {
+                self.path = Some(path.clone());
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "save",
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "bytes": written,
+                    }));
+                } else {
+                    println!("Saved {written} byte(s) to {}", path.display());
+                }
+            }
+            Err(err) => self.emit_fail("save", &format!("Could not save: {err}")),
+        }
+    }
+
     fn convert_address(&mut self, args: &[String], to_offset: bool) {
         let json_mode = self.json_now;
         let command = if to_offset { "v2f" } else { "f2v" };
@@ -986,6 +1451,14 @@ impl Console {
             "  imports [filter]  list imports with library, slot and PLT stub",
             "  v2f <address>    address (VA/RVA) -> file offset",
             "  f2v <offset>     file offset -> address (RVA/VA for PE)",
+            "  addr <value>     describe value as VA, RVA, file offset and section",
+            "  search text|utf16|utf16le|utf16be <text>  find encoded text",
+            "  search hex <bytes>  find raw bytes (e.g. DE AD BE EF)",
+            "  search imm <value> [1|2|4|8] [be]  find an immediate in LE/BE",
+            "  search refs <addr> [arch] [max]  find instructions referencing an address",
+            "  patch <offset> <hex bytes>  overwrite bytes (undoable, unsaved)",
+            "  nop <arch> <offset> [length]  NOP-fill bytes/instructions for arch",
+            "  save [path]      save the edited buffer atomically",
             "  json [on|off]    toggle JSON output for subsequent commands",
             "  (append --json to supported commands or pass --json globally for NDJSON)",
             "  quit",
@@ -1047,6 +1520,48 @@ fn pdb_summary_json(pdb: &binary::pdb::PdbInfo) -> Value {
         "documents": pdb.documents.len(),
         "methods": pdb.methods.len(),
         "sections": pdb.sections.len(),
+    })
+}
+
+fn wasm_summary_json(wasm: &binary::wasm::WasmInfo) -> Value {
+    let functions: Vec<Value> = wasm
+        .functions
+        .iter()
+        .map(|function| {
+            json!({
+                "index": function.index,
+                "name": function.name,
+                "type_index": function.type_index,
+                "imported": function.imported,
+                "code_offset": function.code_offset,
+                "code_size": function.code_size,
+                "locals": function
+                    .locals
+                    .iter()
+                    .map(|(count, value_type)| {
+                        json!({"count": count, "type": value_type})
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let exports: Vec<Value> = wasm
+        .exports
+        .iter()
+        .map(|export| {
+            json!({
+                "name": export.name,
+                "kind": export.kind.label(),
+                "index": export.index,
+            })
+        })
+        .collect();
+    json!({
+        "module_name": wasm.module_name,
+        "types": wasm.types.len(),
+        "imported_functions": wasm.imported_function_count,
+        "functions": functions,
+        "exports": exports,
     })
 }
 
@@ -1712,6 +2227,11 @@ impl Console {
             "imports" => self.show_imports(&parts[1..]),
             "v2f" => self.convert_address(&parts[1..], true),
             "f2v" => self.convert_address(&parts[1..], false),
+            "addr" => self.address_info(&parts[1..]),
+            "search" | "find" => self.search(&parts[1..]),
+            "patch" | "write" => self.patch_bytes(&parts[1..]),
+            "nop" => self.patch_nop(&parts[1..]),
+            "save" => self.save_buffer(&parts[1..]),
             "json" => {
                 let enabled = match parts.get(1).map(String::as_str) {
                     Some("on" | "true") => true,

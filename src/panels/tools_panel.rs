@@ -152,8 +152,8 @@ impl Render for ToolsPanel {
                             .bg(rgb(theme::BORDER))
                             .mx_1(),
                     )
-                    .child(label("Find hex"))
-                    .child(div().w(px(230.0)).child(Input::new(&self.find_input).small()))
+                    .child(label("Find hex/text/utf16"))
+                    .child(div().w(px(280.0)).child(Input::new(&self.find_input).small()))
                     .child(
                         Button::new("find-run")
                             .small()

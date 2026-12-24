@@ -571,6 +571,45 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// Search for the next occurrence of any needle from the cursor, wrapping
+    /// around the document. Selects the match and returns `(offset, length)`.
+    pub fn find_needles(&mut self, needles: &[Vec<u8>], cx: &mut Context<Self>) -> Option<(u64, usize)> {
+        let from = self
+            .selection()
+            .map(|(_, end)| end)
+            .unwrap_or_else(|| self.cursor.saturating_add(1))
+            .min(self.buffer.len());
+        let (start, length) = crate::search::find_next(&self.buffer, needles, from)?;
+        let len = self.buffer.len();
+        let end = start.saturating_add(length as u64).min(len);
+        self.cursor = start;
+        self.anchor = (end > start + 1).then_some(end - 1);
+        self.nibble = None;
+        self.ensure_cursor_visible();
+        self.publish(cx);
+        cx.notify();
+        Some((start, length))
+    }
+
+    /// Overwrite a byte range as a single undoable edit.
+    pub fn overwrite_range(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let changed = self
+            .buffer
+            .overwrite(offset, data)
+            .map_err(|err| err.to_string())?;
+        self.anchor = None;
+        self.nibble = None;
+        self.clamp_state();
+        self.publish(cx);
+        cx.notify();
+        Ok(if changed { data.len() } else { 0 })
+    }
+
     /// Find the next occurrence of `needle`, wrapping around the file. A hit
     /// selects every matched byte with the cursor on the first one.
     pub fn find_pattern(&mut self, needle: &[u8], cx: &mut Context<Self>) -> bool {
