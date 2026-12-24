@@ -110,7 +110,7 @@ independent of any particular architecture or view.
 - [ ] **DEX/APK support**: DEX header, classes/methods/strings, method bytecode via JVM-like decoder contract.
 - [ ] **COFF `.obj` and `ar` archives**: object file sections/symbols/relocs and archive member browsing.
 - [ ] **Call graph / CFG / xref GUI panels** backed by existing `inst-analysis` indexes.
-- [ ] **Stack frame and signature summaries**: argument/local recovery from calling conventions and stack effects.
+- [x] **Stack frame and signature summaries**: argument/local recovery from calling conventions and stack effects (tracked in `crates/analysis/src/stack.rs`).
 - [ ] **Triage heuristics**: section anomalies, packer/entropy signatures, import hashes, RTTI/type info.
 - [ ] **Expanded sample corpus** with build scripts and integration fixtures for every format/feature above.
 

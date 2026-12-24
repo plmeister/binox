@@ -74,7 +74,8 @@ fn stack_pointer_bytes(instruction: &Instruction) -> Option<u32> {
         | InstructionSet::AArch64
         | InstructionSet::RiscV64
         | InstructionSet::Clr
-        | InstructionSet::Jvm => Some(8),
+        | InstructionSet::Jvm
+        | InstructionSet::Wasm => Some(8),
         InstructionSet::X86
         | InstructionSet::Arm
         | InstructionSet::Thumb

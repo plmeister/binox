@@ -52,6 +52,7 @@ pub enum InstructionSet {
     RiscV64,
     Clr,
     Jvm,
+    Wasm,
     /// Decoder-defined instruction set identity.
     Custom(u16),
 }
@@ -61,7 +62,7 @@ impl InstructionSet {
     /// based (or hybrid where a VM has registers as well).
     pub const fn execution_model(self) -> ExecutionModel {
         match self {
-            Self::Clr | Self::Jvm => ExecutionModel::StackBased,
+            Self::Clr | Self::Jvm | Self::Wasm => ExecutionModel::StackBased,
             Self::X86
             | Self::X86_64
             | Self::Arm
@@ -695,6 +696,17 @@ pub struct JvmExtension {
     pub constant_tag: Option<u8>,
 }
 
+/// WebAssembly instruction extension data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WasmExtension {
+    /// Primary opcode byte for core instructions.
+    pub opcode: u8,
+    /// Prefix byte for prefixed opcode families (`0xFB`-`0xFE`).
+    pub prefix: Option<u8>,
+    /// Sub-opcode within a prefixed family.
+    pub sub_opcode: Option<u32>,
+}
+
 /// Extensible, decoder-supplied detail that does not fit the common model.
 /// A decoder may emit several entries; none should be silently dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -704,6 +716,7 @@ pub enum ArchExtension {
     RiscV(RiscVExtension),
     Clr(ClrExtension),
     Jvm(JvmExtension),
+    Wasm(WasmExtension),
     /// Open extension for future decoders/architectures without editing the
     /// shared enum. Payload is an opaque but inspectable byte blob.
     Custom {
