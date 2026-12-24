@@ -1,6 +1,6 @@
 //! ELF section-table parser (32- and 64-bit, little- and big-endian).
 
-use super::{BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
 
 const SHF_EXECINSTR: u64 = 0x4;
 const MAX_SECTIONS: usize = 65_536;
@@ -53,7 +53,9 @@ pub fn parse_file(
         return Ok(Some(BinaryInfo {
             format,
             sections: Vec::new(),
+            image_base: 0,
             symbols: Vec::new(),
+            imports: Vec::new(),
             clr: None,
             java: None,
             pdb: None,
@@ -75,26 +77,243 @@ pub fn parse_file(
         .filter(|header| header.kind != 0 && header.size > 0)
         .map(|header| read(header.offset, clamp_usize(header.size)));
 
-    let symbols = parse_symbols(&headers, is_64, le, read);
+    let mut symbols = parse_symbols(&headers, is_64, le, read);
     let sections = headers
         .iter()
         .filter(|header| header.kind != 0)
         .map(|header| Section {
-            name: names
-                .as_deref()
-                .and_then(|table| {
-                    let at = usize::try_from(header.name_offset).ok()?;
-                    (at < table.len()).then(|| c_string(table, at))
-                })
-                .unwrap_or_else(|| format!("section_{}", header.name_offset)),
+            name: section_name(header, names.as_deref()),
             offset: header.offset,
             size: header.size,
             address: header.address,
             executable: header.flags & SHF_EXECINSTR != 0,
         })
         .collect();
+    let machine = read_u16(&head, 0x12, le).unwrap_or(0);
+    let imports = parse_imports(
+        &headers,
+        names.as_deref(),
+        is_64,
+        le,
+        machine,
+        read,
+        &mut symbols,
+    );
+    sort_symbols(&mut symbols);
 
-    Ok(Some(BinaryInfo { format, sections, symbols, clr: None, java: None, pdb: None }))
+    Ok(Some(BinaryInfo {
+        format,
+        sections,
+        image_base: 0,
+        symbols,
+        imports,
+        clr: None,
+        java: None,
+        pdb: None,
+    }))
+}
+
+fn section_name(header: &RawSection, names: Option<&[u8]>) -> String {
+    names
+        .and_then(|table| {
+            let at = usize::try_from(header.name_offset).ok()?;
+            (at < table.len()).then(|| c_string(table, at))
+        })
+        .unwrap_or_else(|| format!("section_{}", header.name_offset))
+}
+
+fn sort_symbols(symbols: &mut Vec<Symbol>) {
+    // Prefer functions when several symbols share an address, then dedupe.
+    symbols.sort_by(|a, b| {
+        a.address
+            .cmp(&b.address)
+            .then_with(|| kind_priority(a.kind).cmp(&kind_priority(b.kind)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    symbols.dedup_by(|a, b| a.address == b.address && a.name == b.name);
+}
+
+struct DynSym {
+    name: String,
+    kind: SymbolKind,
+    defined: bool,
+}
+
+fn parse_imports(
+    headers: &[RawSection],
+    names: Option<&[u8]>,
+    is_64: bool,
+    le: bool,
+    machine: u16,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    symbols: &mut Vec<Symbol>,
+) -> Vec<Import> {
+    let Some(dynsym_header) = headers.iter().find(|header| header.kind == 11 && header.size > 0)
+    else {
+        return Vec::new();
+    };
+    let strings = headers
+        .get(dynsym_header.link as usize)
+        .filter(|header| header.size > 0)
+        .map(|header| read(header.offset, clamp_usize(header.size)))
+        .unwrap_or_default();
+    let table = read(dynsym_header.offset, clamp_usize(dynsym_header.size));
+    let entry_size = if is_64 { 24 } else { 16 };
+    let mut dynsyms = Vec::new();
+    for chunk in table.chunks_exact(entry_size) {
+        let (name_offset, info, shndx) = if is_64 {
+            let Some(&info) = chunk.get(4) else {
+                break;
+            };
+            let Ok(shndx) = read_u16(chunk, 6, le) else {
+                continue;
+            };
+            (read_u32(chunk, 0, le).unwrap_or(0), info, shndx)
+        } else {
+            let Some(&info) = chunk.get(12) else {
+                break;
+            };
+            let Ok(shndx) = read_u16(chunk, 14, le) else {
+                continue;
+            };
+            (read_u32(chunk, 0, le).unwrap_or(0), info, shndx)
+        };
+        let name = if name_offset == 0 {
+            String::new()
+        } else {
+            usize::try_from(name_offset)
+                .ok()
+                .filter(|&at| at < strings.len())
+                .map(|at| c_string(&strings, at))
+                .unwrap_or_default()
+        };
+        let kind = match info & 0x0F {
+            2 => SymbolKind::Function,
+            1 => SymbolKind::Object,
+            _ => SymbolKind::Other,
+        };
+        dynsyms.push(DynSym {
+            name,
+            kind,
+            defined: shndx != 0,
+        });
+    }
+
+    let mut imports: Vec<Import> = Vec::new();
+    let mut plt_indices: Vec<usize> = Vec::new();
+    for header in headers {
+        if header.kind != 4 && header.kind != 9 {
+            continue;
+        }
+        if header.size == 0 {
+            continue;
+        }
+        let sec_name = section_name(header, names);
+        let is_plt_sec = sec_name == ".rela.plt" || sec_name == ".rel.plt";
+        let fallback_entry = if is_64 {
+            if header.kind == 4 { 24 } else { 16 }
+        } else if header.kind == 4 {
+            12
+        } else {
+            8
+        };
+        let entry_size = if header.entsize > 0 {
+            header.entsize as usize
+        } else {
+            fallback_entry
+        };
+        if entry_size < fallback_entry {
+            continue;
+        }
+        let data = read(header.offset, clamp_usize(header.size));
+        for chunk in data.chunks_exact(entry_size) {
+            let (offset, info) = if is_64 {
+                let (Ok(offset), Ok(info)) = (read_u64(chunk, 0, le), read_u64(chunk, 8, le)) else {
+                    continue;
+                };
+                (offset, info)
+            } else {
+                let (Ok(offset), Ok(info)) = (read_u32(chunk, 0, le), read_u32(chunk, 4, le)) else {
+                    continue;
+                };
+                (offset as u64, info as u64)
+            };
+            let (sym_index, reloc_type) = if is_64 {
+                ((info >> 32) as usize, info & 0xFFFF_FFFF)
+            } else {
+                ((info >> 8) as usize, info & 0xFF)
+            };
+            let Some(dynsym) = dynsyms.get(sym_index) else {
+                continue;
+            };
+            if dynsym.defined || dynsym.name.is_empty() {
+                continue;
+            }
+            let is_jump_slot = matches!(
+                (is_64, machine, reloc_type),
+                (true, 62, 7) | (false, 3, 7) | (true, 183, 1026) | (true, 40, 22)
+            );
+            let kind = if is_plt_sec || is_jump_slot {
+                SymbolKind::Function
+            } else if dynsym.kind == SymbolKind::Other {
+                SymbolKind::Object
+            } else {
+                dynsym.kind
+            };
+            let index = imports.len();
+            imports.push(Import {
+                name: dynsym.name.clone(),
+                library: None,
+                slot: Some(offset),
+                stub: None,
+                kind,
+            });
+            if is_plt_sec {
+                plt_indices.push(index);
+            }
+        }
+    }
+
+    // Map PLT entries to their imported names so callers resolve to real APIs.
+    if !plt_indices.is_empty() {
+        let find = |wanted: &str| {
+            headers.iter().find(|header| {
+                header.address != 0 && section_name(header, names) == wanted && header.size > 0
+            })
+        };
+        let plt = find(".plt.sec").map(|header| (header, 0u64, 16u64)).or_else(|| {
+            find(".plt").and_then(|header| match (is_64, machine) {
+                (true, 62) | (false, 3) => Some((header, 16, 16)),
+                (true, 183) => Some((header, 32, 16)),
+                _ => None,
+            })
+        });
+        if let Some((plt, first_offset, entry_size)) = plt {
+            for (index, &import_index) in plt_indices.iter().enumerate() {
+                let delta = first_offset + index as u64 * entry_size;
+                if delta + entry_size > plt.size {
+                    continue;
+                }
+                let stub = plt.address + delta;
+                imports[import_index].stub = Some(stub);
+                symbols.push(Symbol {
+                    name: imports[import_index].name.clone(),
+                    address: stub,
+                    size: 0,
+                    kind: SymbolKind::Function,
+                });
+            }
+        }
+    }
+
+    imports.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.slot.cmp(&b.slot))
+            .then_with(|| a.stub.cmp(&b.stub))
+    });
+    imports.dedup_by(|a, b| a.name == b.name && a.slot == b.slot && a.stub == b.stub);
+    imports
 }
 
 fn parse_symbols(
@@ -180,14 +399,7 @@ fn parse_symbols(
             });
         }
     }
-    // Prefer functions when several symbols share an address, then dedupe.
-    symbols.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| kind_priority(a.kind).cmp(&kind_priority(b.kind)))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    symbols.dedup_by(|a, b| a.address == b.address && a.name == b.name);
+    sort_symbols(&mut symbols);
     symbols
 }
 
@@ -210,8 +422,10 @@ struct RawSection {
     address: u64,
     offset: u64,
     size: u64,
-    /// Section header table index of the linked string table (for symbol tables).
+    /// Section header table index of the linked string/string/symbol table.
     link: u32,
+    info: u32,
+    entsize: u64,
 }
 
 fn parse_header(table: &[u8], at: usize, is_64: bool, le: bool) -> Option<RawSection> {
@@ -227,6 +441,8 @@ fn parse_header(table: &[u8], at: usize, is_64: bool, le: bool) -> Option<RawSec
             offset: read_u64(table, at + 24, le).ok()?,
             size: read_u64(table, at + 32, le).ok()?,
             link: read_u32(table, at + 40, le).ok()?,
+            info: read_u32(table, at + 44, le).ok()?,
+            entsize: read_u64(table, at + 56, le).ok()?,
         })
     } else {
         Some(RawSection {
@@ -237,6 +453,8 @@ fn parse_header(table: &[u8], at: usize, is_64: bool, le: bool) -> Option<RawSec
             offset: read_u32(table, at + 16, le).ok()? as u64,
             size: read_u32(table, at + 20, le).ok()? as u64,
             link: read_u32(table, at + 24, le).ok()?,
+            info: read_u32(table, at + 28, le).ok()?,
+            entsize: read_u32(table, at + 36, le).ok()? as u64,
         })
     }
 }
@@ -379,5 +597,106 @@ mod tests {
         let info = BinaryInfo::parse(&bytes).unwrap().unwrap();
         // It may stop early, but must not panic.
         assert!(info.sections.len() <= 1);
+    }
+
+    /// ELF64 with `.dynsym`, `.dynstr`, `.rela.plt` and `.plt`: imports
+    /// `puts` and `exit` mapped to PLT stubs.
+    fn elf64_imports_fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        let shoff = 0x200u64;
+        bytes[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        bytes[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
+        bytes[0x3C..0x3E].copy_from_slice(&7u16.to_le_bytes());
+        bytes[0x3E..0x40].copy_from_slice(&6u16.to_le_bytes());
+
+        let names = b"\0.text\0.plt\0.dynstr\0.dynsym\0.rela.plt\0.shstrtab\0";
+        bytes[0x180..0x180 + names.len()].copy_from_slice(names);
+        bytes[0x60..0x70].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]);
+        // .dynstr at 0xA0: \0puts\0exit\0
+        let dynstr = b"\0puts\0exit\0";
+        bytes[0xA0..0xA0 + dynstr.len()].copy_from_slice(dynstr);
+        // .dynsym at 0xB0: null, puts (undefined), exit (undefined).
+        let write_sym = |bytes: &mut Vec<u8>, index: usize, name: u32| {
+            let at = 0xB0 + index * 24;
+            bytes[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            bytes[at + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+            bytes[at + 6..at + 8].copy_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+        };
+        write_sym(&mut bytes, 0, 0);
+        write_sym(&mut bytes, 1, 1); // "puts"
+        write_sym(&mut bytes, 2, 6); // "exit"
+        // .rela.plt at 0x100: 2 * 24 bytes.
+        for (index, (offset, sym)) in [(0x1010u64, 1u64), (0x1018, 2)].into_iter().enumerate() {
+            let at = 0x100 + index * 24;
+            bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&((sym << 32) | 7).to_le_bytes());
+        }
+
+        let write_section = |bytes: &mut Vec<u8>,
+                             index: usize,
+                             name: u32,
+                             kind: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             link: u32,
+                             entsize: u64| {
+            let at = 0x200 + index * 64;
+            bytes[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+            bytes[at + 16..at + 24].copy_from_slice(&addr.to_le_bytes());
+            bytes[at + 24..at + 32].copy_from_slice(&off.to_le_bytes());
+            bytes[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+            bytes[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
+            bytes[at + 56..at + 64].copy_from_slice(&entsize.to_le_bytes());
+        };
+        write_section(&mut bytes, 1, 1, 1, 0x6, 0x1000, 0x60, 0x10, 0, 0);
+        write_section(&mut bytes, 2, 7, 1, 0x6, 0x1100, 0x70, 0x30, 0, 16);
+        write_section(&mut bytes, 3, 12, 3, 2, 0, 0xA0, dynstr.len() as u64, 0, 0);
+        write_section(&mut bytes, 4, 20, 11, 2, 0, 0xB0, 72, 3, 24);
+        write_section(&mut bytes, 5, 28, 4, 2, 0, 0x100, 48, 4, 24);
+        write_section(&mut bytes, 6, 38, 3, 0, 0, 0x180, names.len() as u64, 0, 0);
+        bytes
+    }
+
+    #[test]
+    fn parses_elf_imports_and_plt_symbols() {
+        let info = BinaryInfo::parse(&elf64_imports_fixture()).unwrap().unwrap();
+        let imports: Vec<_> = info
+            .imports
+            .iter()
+            .map(|import| {
+                (
+                    import.name.as_str(),
+                    import.slot,
+                    import.stub,
+                    import.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("exit", Some(0x1018), Some(0x1120), SymbolKind::Function),
+                ("puts", Some(0x1010), Some(0x1110), SymbolKind::Function),
+            ]
+        );
+        assert!(info.symbols.iter().any(|symbol| {
+            symbol.address == 0x1110
+                && symbol.name == "puts"
+                && symbol.kind == SymbolKind::Function
+        }));
+        assert!(info.symbols.iter().any(|symbol| {
+            symbol.address == 0x1120
+                && symbol.name == "exit"
+                && symbol.kind == SymbolKind::Function
+        }));
     }
 }

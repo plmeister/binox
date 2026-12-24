@@ -84,3 +84,37 @@ independent of any particular architecture or view.
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
 - New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
 - Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM; managed bytecode addresses (`MethodOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
+
+## Phase 6: General-Purpose Reverse-Engineering Toolkit
+
+### Immediate wins
+- [x] **Symbol demangling**: C++ Itanium, MSVC, Rust legacy/v0 names are demangled for listings, symbols, call graphs and PDB output (`src/binary/demangle.rs`); raw names remain available for filtering.
+- [x] **Imports and relocations**: ELF `.dynsym`/`.rela.plt`/`.rela.dyn` (including PLT stub symbols) and PE import directory/IAT descriptors are parsed into `BinaryInfo.imports` with slot/stub addresses, library and kind; console `imports` command prints them.
+- [x] **Unwind-table function boundaries (PE)**: PE `.pdata` `RUNTIME_FUNCTION` entries add/annotate real function ranges, replacing heuristic fragments where available.
+- [ ] **ELF `.eh_frame` function boundaries**: parse CIE/FDE records (or `gimli`) to recover exact function starts/sizes on Linux/BSD/macOS binaries.
+- [ ] **Resolve imported calls in analysis**: ELF PLT calls now resolve through synthetic PLT symbols; PE IAT/thunk call operands still need to report the imported symbol name (not only memory/slot address) in xrefs/call graph.
+- [ ] **Address-space helpers in GUI/CLI**: `v2f`/`f2v` implemented in console; add VA/RVA/file-offset display, image-base readout and rebase option throughout UI/listing.
+- [x] **Scriptable/headless commands**: `binox --script <file>` and `binox --exec "<cmd>; ..."` run console commands without a prompt; script comments (`#`) and `quit` supported.
+- [ ] **Structured JSON output**: `--json` variants for `info`, `symbols`, `imports`, `analyze` for tooling pipelines.
+- [x] **Basic section/info inspection**: console `info`, `symbols [filter]`, `imports [filter]`, `v2f`, `f2v`.
+- [ ] **GUI navigation wiring**: clickable call targets/xrefs, Functions/Imports/Symbols side panels, go-to-address/function, jump-to-source-line from PDBs.
+- [ ] **Expanded search**: find text/UTF-8/UTF-16, immediates, and references-to-address interactively; reuse existing xref index.
+- [ ] **Patch workflow from disassembly**: edit/NOP instructions, copy bytes/address, save patched copy, disassembly/hex synchronization.
+- [ ] **Mach-O parser**: thin 32/64-bit load commands, segments/sections, symbol table, function starts, chained fixups.
+- [ ] **WASM parser**: sections, imports/exports, function bodies and name section.
+
+### Medium effort
+- [ ] **DWARF parser** (`gimli`): functions, inlines, line tables for ELF/Mach-O (directories/files/lines shown in the listing).
+- [ ] **Recursive-descent function discovery**: follow call/jump targets, resolve switch/jump tables, split code from data, reduce false functions.
+- [ ] **Go `pclntab`**: recover function names and source lines on stripped Go binaries.
+- [ ] **DEX/APK support**: DEX header, classes/methods/strings, method bytecode via JVM-like decoder contract.
+- [ ] **COFF `.obj` and `ar` archives**: object file sections/symbols/relocs and archive member browsing.
+- [ ] **Call graph / CFG / xref GUI panels** backed by existing `inst-analysis` indexes.
+- [ ] **Stack frame and signature summaries**: argument/local recovery from calling conventions and stack effects.
+- [ ] **Triage heuristics**: section anomalies, packer/entropy signatures, import hashes, RTTI/type info.
+- [ ] **Expanded sample corpus** with build scripts and integration fixtures for every format/feature above.
+
+### Later / hard
+- [ ] Type propagation and signature recovery across calls.
+- [ ] Decompiler / expression lifting over the common instruction model.
+- [ ] Diffing workflow in GUI over `inst-analysis::compare`.

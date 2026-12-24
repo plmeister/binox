@@ -7,10 +7,14 @@
 //!   the cursor (default: offset 0, count 8)
 //! - `hex [offset] [count]` — print a hex dump from offset
 //! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
-//! - `analyze <arch> [max]` — decode executable sections and run inst-analysis
+//! - `analyze <arch> [max] [focus]` — decode executable sections and run inst-analysis
 //!   (classification, functions, call graph, constants, CFG, xrefs); PDB
 //!   files print documents/sequence points or native symbols
 //! - `pdb` — show debug info/symbols for an open PDB file
+//! - `info` — format, image base, sections, symbol/import/PDB counts
+//! - `symbols [filter]` / `imports [filter]` — list demangled symbols/imports
+//! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
+//! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
 //! - `quit` / `help`
 
 use std::io::{self, BufRead, Write};
@@ -330,8 +334,12 @@ impl Console {
         for symbol in &symbols {
             symbol_names
                 .entry(symbol.address)
-                .or_insert_with(|| symbol.name.clone());
+                .or_insert_with(|| symbol.display_name().into_owned());
         }
+        let imports = info
+            .as_ref()
+            .map(|info| info.imports.clone())
+            .unwrap_or_default();
         let sections = match info {
             Some(info) => {
                 let mut executable: Vec<_> = info
@@ -351,6 +359,9 @@ impl Console {
         if !symbol_names.is_empty() {
             println!("symbols: {}", symbol_names.len());
         }
+        if !imports.is_empty() {
+            println!("imports: {}", imports.len());
+        }
         for section in sections {
             let size = section.size.min(8 * 1024 * 1024) as usize;
             let bytes = buffer.slice(section.offset, size);
@@ -365,15 +376,14 @@ impl Console {
             if instructions.is_empty() {
                 continue;
             }
-            let names: BTreeMap<u64, String> = symbol_names
-                .iter()
-                .filter(|(address, _)| {
-                    **address >= section.address
-                        && **address < section.address.saturating_add(section.size)
-                })
-                .map(|(address, name)| (*address, name.clone()))
-                .collect();
-            print_analysis(&section.name, section.address, size, &instructions, focus, &names);
+            print_analysis(
+                &section.name,
+                section.address,
+                size,
+                &instructions,
+                focus,
+                &symbol_names,
+            );
         }
     }
 
@@ -391,6 +401,194 @@ impl Console {
         }
     }
 
+    fn parse_info(&self) -> Option<binary::BinaryInfo> {
+        let buffer = self.buffer.as_ref()?;
+        let len = buffer.len();
+        match binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len)) {
+            Ok(info) => info,
+            Err(err) => {
+                println!("Could not parse binary: {err}");
+                None
+            }
+        }
+    }
+
+    fn show_info(&mut self) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            println!("No file open");
+            return;
+        };
+        let size = buffer.len();
+        let Some(info) = self.parse_info() else {
+            return;
+        };
+        println!("format: {}", info.format.label());
+        println!("size: {size} bytes ({size:#x})");
+        if info.image_base != 0 {
+            println!("image base: {:#x}", info.image_base);
+        }
+        println!(
+            "sections: {}  symbols: {}  imports: {}",
+            info.sections.len(),
+            info.symbols.len(),
+            info.imports.len()
+        );
+        if let Some(pdb) = &info.pdb {
+            match pdb.kind {
+                binary::pdb::PdbKind::Portable => println!(
+                    "pdb: portable ({} documents, {} methods)",
+                    pdb.documents.len(),
+                    pdb.methods.len()
+                ),
+                binary::pdb::PdbKind::Native => {
+                    println!("pdb: native ({} sections)", pdb.sections.len())
+                }
+            }
+        }
+        let sections: Vec<&binary::Section> = if info.sections.is_empty() {
+            info.pdb
+                .as_ref()
+                .map(|pdb| pdb.sections.iter().collect())
+                .unwrap_or_default()
+        } else {
+            info.sections.iter().collect()
+        };
+        for section in sections.iter().take(64) {
+            println!(
+                "  {:<16} addr {:#x}..{:#x} file {:#x}..{:#x} {}",
+                section.name,
+                section.address,
+                section.address.saturating_add(section.size),
+                section.offset,
+                section.offset.saturating_add(section.size),
+                if section.executable { "code" } else { "data" }
+            );
+        }
+        if sections.len() > 64 {
+            println!("  … {} more sections", sections.len() - 64);
+        }
+    }
+
+    fn show_symbols(&mut self, args: &[String]) {
+        let Some(info) = self.parse_info() else {
+            if self.buffer.is_some() {
+                println!("Unrecognised or unreadable binary format");
+            } else {
+                println!("No file open");
+            }
+            return;
+        };
+        let filter = args.first().map(|raw| raw.to_lowercase());
+        let mut shown = 0usize;
+        let total = info.symbols.len();
+        for symbol in &info.symbols {
+            let name = symbol.display_name();
+            if let Some(filter) = &filter {
+                if !name.to_lowercase().contains(filter)
+                    && !symbol.name.to_lowercase().contains(filter)
+                {
+                    continue;
+                }
+            }
+            if shown >= 200 {
+                break;
+            }
+            println!(
+                "  {:#x} {:<8} {:>6}  {}",
+                symbol.address,
+                format!("{:?}", symbol.kind),
+                if symbol.size > 0 {
+                    format!("{}", symbol.size)
+                } else {
+                    "-".to_string()
+                },
+                name
+            );
+            shown += 1;
+        }
+        println!("symbols: {total} (shown {shown})");
+    }
+
+    fn show_imports(&mut self, args: &[String]) {
+        let Some(info) = self.parse_info() else {
+            if self.buffer.is_some() {
+                println!("Unrecognised or unreadable binary format");
+            } else {
+                println!("No file open");
+            }
+            return;
+        };
+        let filter = args.first().map(|raw| raw.to_lowercase());
+        let mut shown = 0usize;
+        for import in &info.imports {
+            let name = import.display_name();
+            if let Some(filter) = &filter {
+                if !name.to_lowercase().contains(filter)
+                    && !import.name.to_lowercase().contains(filter)
+                {
+                    continue;
+                }
+            }
+            if shown >= 200 {
+                break;
+            }
+            let mut details = String::new();
+            if let Some(library) = &import.library {
+                details.push_str(&format!(" [{library}]"));
+            }
+            if let Some(slot) = import.slot {
+                details.push_str(&format!(" slot={slot:#x}"));
+            }
+            if let Some(stub) = import.stub {
+                details.push_str(&format!(" stub={stub:#x}"));
+            }
+            println!("  {:<8} {}{}", format!("{:?}", import.kind), name, details);
+            shown += 1;
+        }
+        println!("imports: {} (shown {shown})", info.imports.len());
+    }
+
+    fn convert_address(&mut self, args: &[String], to_offset: bool) {
+        let Some(raw) = args.first() else {
+            println!(
+                "Usage: {} <{}>",
+                if to_offset { "v2f" } else { "f2v" },
+                if to_offset { "address" } else { "file-offset" }
+            );
+            return;
+        };
+        let Some(value) = parse_number(raw) else {
+            println!("Bad number: {raw} (use decimal or 0x-prefixed hex)");
+            return;
+        };
+        let Some(info) = self.parse_info() else {
+            if self.buffer.is_none() {
+                println!("No file open");
+            }
+            return;
+        };
+        if to_offset {
+            match info.address_to_offset(value) {
+                Some(offset) => println!("{value:#x} -> file offset {offset:#x} ({offset})"),
+                None => println!("Address {value:#x} is not inside a file-backed section"),
+            }
+        } else {
+            match info.offset_to_address(value) {
+                Some(address) => {
+                    if info.image_base != 0 {
+                        let va = info.image_base.saturating_add(address);
+                        println!(
+                            "file offset {value:#x} -> RVA {address:#x} (VA {va:#x})"
+                        );
+                    } else {
+                        println!("file offset {value:#x} -> address {address:#x}");
+                    }
+                }
+                None => println!("File offset {value:#x} is not inside a mapped section"),
+            }
+        }
+    }
+
     fn help(&self) {
         println!("Commands:");
         println!("  open <path>      open a file");
@@ -405,7 +603,20 @@ impl Console {
             "  analyze <arch> [max]     decode executable sections and print classification, functions, call graph, constants, CFG, xrefs"
         );
         println!("  pdb              show PDB documents/sequence points or native symbols");
+        println!("  info             show format, image base, sections, symbols/imports/PDB counts");
+        println!("  symbols [filter]  list symbols (demangled), optionally substring-filtered");
+        println!("  imports [filter]  list imports with library, slot and PLT stub");
+        println!("  v2f <address>    address (VA/RVA) -> file offset");
+        println!("  f2v <offset>     file offset -> address (RVA/VA for PE)");
         println!("  quit");
+    }
+}
+
+fn parse_number(raw: &str) -> Option<u64> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        raw.parse::<u64>().ok()
     }
 }
 
@@ -478,7 +689,7 @@ fn print_pdb_info(info: &binary::BinaryInfo) {
             for symbol in info.symbols.iter().take(64) {
                 println!(
                     "  {:#x} {:?} {} (size {})",
-                    symbol.address, symbol.kind, symbol.name, symbol.size
+                    symbol.address, symbol.kind, symbol.display_name(), symbol.size
                 );
             }
             if info.symbols.len() > 64 {
@@ -670,7 +881,7 @@ fn print_analysis(
                     let name = if edge.kind == inst_analysis::CallKind::Metadata {
                         metadata_name_at(instructions, edge.from, to).map(|name| format!("{name} "))
                     } else {
-                        None
+                        symbol_names.get(&to).map(|name| format!("{name} "))
                     };
                     println!(
                         "  from {:#x} -> {}{to:#x} ({:?})",
@@ -793,8 +1004,74 @@ fn print_analysis(
     );
 }
 
+impl Console {
+    /// Execute one console command. Returns `false` for `quit`/`exit`.
+    fn execute_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return true;
+        }
+        let parts: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+        match parts[0].as_str() {
+            "open" => {
+                if parts.len() < 2 {
+                    println!("Usage: open <path>");
+                } else {
+                    self.open(&parts[1..].join(" "));
+                }
+            }
+            "inspect" => self.inspect(&parts[1..]),
+            "hex" => self.hex(&parts[1..]),
+            "disasm" => self.disasm(&parts[1..]),
+            "analyze" => self.analyze(&parts[1..]),
+            "pdb" => self.show_pdb(),
+            "info" => self.show_info(),
+            "symbols" => self.show_symbols(&parts[1..]),
+            "imports" => self.show_imports(&parts[1..]),
+            "v2f" => self.convert_address(&parts[1..], true),
+            "f2v" => self.convert_address(&parts[1..], false),
+            "help" => self.help(),
+            "quit" | "exit" => return false,
+            other => println!("Unknown command: {other}"),
+        }
+        true
+    }
+}
+
 pub fn main() {
+    let args: Vec<String> = std::env::args().collect();
     let mut console = Console::new();
+
+    if let Some(pos) = args.iter().position(|arg| arg == "--script" || arg == "-f") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("Usage: binox --script <file>");
+            return;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                for line in contents.lines() {
+                    if !console.execute_line(line) {
+                        break;
+                    }
+                }
+            }
+            Err(err) => eprintln!("Could not read script {path}: {err}"),
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|arg| arg == "--exec" || arg == "-c") {
+        let Some(script) = args.get(pos + 1) else {
+            eprintln!("Usage: binox --exec \"<command>; <command>\"");
+            return;
+        };
+        for line in script.lines().flat_map(|line| line.split(';')) {
+            if !console.execute_line(line) {
+                break;
+            }
+        }
+        return;
+    }
+
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
@@ -807,27 +1084,8 @@ pub fn main() {
             Ok(line) => line,
             Err(_) => break,
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
-        match parts[0].as_str() {
-            "open" => {
-                if parts.len() < 2 {
-                    println!("Usage: open <path>");
-                } else {
-                    console.open(&parts[1..].join(" "));
-                }
-            }
-            "inspect" => console.inspect(&parts[1..]),
-            "hex" => console.hex(&parts[1..]),
-            "disasm" => console.disasm(&parts[1..]),
-            "analyze" => console.analyze(&parts[1..]),
-            "pdb" => console.show_pdb(),
-            "quit" | "exit" => break,
-            "help" => console.help(),
-            other => println!("Unknown command: {other}"),
+        if !console.execute_line(&line) {
+            break;
         }
     }
 }

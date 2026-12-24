@@ -138,7 +138,9 @@ fn parse_portable(
     Ok(Some(BinaryInfo {
         format: BinaryFormat::PortablePdb,
         sections: Vec::new(),
+        image_base: 0,
         symbols: Vec::new(),
+        imports: Vec::new(),
         clr: None,
         java: None,
         pdb: Some(info),
@@ -853,7 +855,9 @@ fn parse_native(
     Ok(Some(BinaryInfo {
         format: BinaryFormat::NativePdb,
         sections: Vec::new(),
+        image_base: 0,
         symbols,
+        imports: Vec::new(),
         clr: None,
         java: None,
         pdb: Some(pdb),

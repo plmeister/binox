@@ -5,6 +5,7 @@
 //! return an error instead of panicking.
 
 pub mod clr;
+pub mod demangle;
 pub mod elf;
 pub mod java;
 pub mod pdb;
@@ -88,13 +89,45 @@ pub struct Symbol {
     pub kind: SymbolKind,
 }
 
+impl Symbol {
+    /// Display name with C++/Rust/MSVC mangling removed when recognised.
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        demangle::demangle(&self.name)
+    }
+}
+
+/// An imported function or object from a shared library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub name: String,
+    /// Library name (PE import descriptor; ELF libraries are not mapped yet).
+    pub library: Option<String>,
+    /// Address of the GOT/IAT slot that holds the resolved address
+    /// (image-relative, same addressing as `Section::address`).
+    pub slot: Option<u64>,
+    /// Address of the PLT/thunk stub in this image, when one is known.
+    pub stub: Option<u64>,
+    pub kind: SymbolKind,
+}
+
+impl Import {
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        demangle::demangle(&self.name)
+    }
+}
+
 /// Parsed view of a binary file.
 #[derive(Clone, Debug)]
 pub struct BinaryInfo {
     pub format: BinaryFormat,
     pub sections: Vec<Section>,
+    /// Preferred image load address (PE `ImageBase`; 0 for formats whose
+    /// section addresses are already absolute or bytecode-relative).
+    pub image_base: u64,
     /// Named functions/objects from ELF/PE symbol or export tables.
     pub symbols: Vec<Symbol>,
+    /// Imported functions/objects resolved through ELF relocations / PE IAT.
+    pub imports: Vec<Import>,
     /// Parsed CLI metadata and IL method bodies, when the PE contains a CLR header.
     pub clr: Option<clr::ClrInfo>,
     /// Parsed Java class metadata and method bytecode, when the file is a class.
@@ -130,6 +163,33 @@ impl BinaryInfo {
             .collect();
         sections.sort_by_key(|section| (!section.executable, section.offset));
         sections
+    }
+
+    /// Convert an address to a file offset. For PE files both ImageBase-based
+    /// virtual addresses and stored RVAs are accepted.
+    pub fn address_to_offset(&self, address: u64) -> Option<u64> {
+        let map = |candidate: u64| {
+            self.sections.iter().find_map(|section| {
+                (candidate >= section.address
+                    && candidate < section.address.saturating_add(section.size))
+                .then(|| section.offset + (candidate - section.address))
+            })
+        };
+        if let Some(offset) = map(address) {
+            return Some(offset);
+        }
+        if self.image_base != 0 && address >= self.image_base {
+            return map(address - self.image_base);
+        }
+        None
+    }
+
+    /// Convert a file offset to its stored image address (RVA for PE, VA for ELF).
+    pub fn offset_to_address(&self, offset: u64) -> Option<u64> {
+        self.sections.iter().find_map(|section| {
+            (offset >= section.offset && offset < section.offset.saturating_add(section.size))
+                .then(|| section.address + (offset - section.offset))
+        })
     }
 }
 
@@ -226,7 +286,9 @@ mod tests {
     fn code_sections_are_listed_first() {
         let info = BinaryInfo {
             format: BinaryFormat::Elf64,
+            image_base: 0,
             symbols: Vec::new(),
+            imports: Vec::new(),
             clr: None,
             java: None,
             pdb: None,

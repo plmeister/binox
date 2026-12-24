@@ -380,7 +380,7 @@ fn symbol_names(symbols: &[Symbol]) -> BTreeMap<u64, String> {
     for symbol in symbols {
         names
             .entry(symbol.address)
-            .or_insert_with(|| symbol.name.clone());
+            .or_insert_with(|| symbol.display_name().into_owned());
     }
     names
 }

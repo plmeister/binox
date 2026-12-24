@@ -1,6 +1,6 @@
 //! PE/COFF section parser (PE32 and PE32+).
 
-use super::{BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind, c_string, read_u16, read_u32};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -85,11 +85,23 @@ pub fn parse_file(
     if optional_size_read >= 0x60 {
         parse_exports(len, read, &optional, magic, &sections, &mut symbols);
     }
+    let image_base = if magic == 0x20B {
+        read_u64(&optional, 24, true).unwrap_or(0)
+    } else {
+        read_u32(&optional, 28, true).unwrap_or(0) as u64
+    };
+    let mut imports = Vec::new();
+    if optional_size_read >= 0x70 {
+        parse_imports(len, read, &optional, magic, &sections, &mut imports);
+        parse_pdata(len, read, &optional, magic, &sections, &mut symbols);
+    }
     sort_dedupe_symbols(&mut symbols);
     Ok(Some(BinaryInfo {
         format,
         sections,
+        image_base,
         symbols,
+        imports,
         clr: None,
         java: None,
         pdb: None,
@@ -98,12 +110,191 @@ pub fn parse_file(
 
 fn rva_to_offset(sections: &[Section], rva: u64) -> Option<u64> {
     sections.iter().find_map(|section| {
-        if rva >= section.address && rva < section.address.saturating_add(section.size) {
-            Some(section.offset + (rva - section.address))
-        } else {
-            None
-        }
+        (rva >= section.address && rva < section.address.saturating_add(section.size))
+            .then(|| section.offset + (rva - section.address))
     })
+}
+
+fn parse_imports(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    optional: &[u8],
+    magic: u16,
+    sections: &[Section],
+    imports: &mut Vec<Import>,
+) {
+    let (count_at, dirs_at) = if magic == 0x20B {
+        (108usize, 112usize)
+    } else {
+        (92usize, 96usize)
+    };
+    let Ok(dir_count) = read_u32(optional, count_at, true) else {
+        return;
+    };
+    if dir_count <= 1 || optional.len() < dirs_at + 16 {
+        return;
+    }
+    let Ok(import_rva) = read_u32(optional, dirs_at + 8, true) else {
+        return;
+    };
+    let Ok(import_size) = read_u32(optional, dirs_at + 12, true) else {
+        return;
+    };
+    if import_rva == 0 || import_size == 0 || import_size > 16 * 1024 * 1024 {
+        return;
+    }
+    let Some(dir_offset) = rva_to_offset(sections, import_rva as u64) else {
+        return;
+    };
+    if dir_offset >= len {
+        return;
+    }
+    let descriptors = read(dir_offset, import_size as usize);
+    let ptr_size = if magic == 0x20B { 8usize } else { 4usize };
+    for descriptor in descriptors.chunks_exact(20).take(1024) {
+        let all_zero = descriptor.iter().all(|&b| b == 0);
+        if all_zero {
+            break;
+        }
+        let Ok(original_first_thunk) = read_u32(descriptor, 0, true) else {
+            continue;
+        };
+        let Ok(name_rva) = read_u32(descriptor, 12, true) else {
+            continue;
+        };
+        let Ok(first_thunk) = read_u32(descriptor, 16, true) else {
+            continue;
+        };
+        let library = rva_to_offset(sections, name_rva as u64)
+            .filter(|&offset| offset < len)
+            .map(|offset| c_string(&read(offset, 256), 0))
+            .filter(|name| !name.is_empty());
+        let thunk_rva = if original_first_thunk != 0 {
+            original_first_thunk
+        } else {
+            first_thunk
+        };
+        let Some(thunk_offset) = rva_to_offset(sections, thunk_rva as u64) else {
+            continue;
+        };
+        for index in 0..4096usize {
+            let at = thunk_offset.saturating_add((index * ptr_size) as u64);
+            if at + ptr_size as u64 > len {
+                break;
+            }
+            let entry = read(at, ptr_size);
+            if entry.len() < ptr_size {
+                break;
+            }
+            let value = if ptr_size == 8 {
+                u64::from_le_bytes(entry[..8].try_into().unwrap())
+            } else {
+                u32::from_le_bytes(entry[..4].try_into().unwrap()) as u64
+            };
+            if value == 0 {
+                break;
+            }
+            let ordinal_bit = if ptr_size == 8 {
+                1u64 << 63
+            } else {
+                1u64 << 31
+            };
+            let name = if value & ordinal_bit != 0 {
+                format!("ordinal_{}", value & 0xFFFF)
+            } else {
+                let name_rva = value as u32;
+                let Some(name_offset) = rva_to_offset(sections, name_rva as u64) else {
+                    continue;
+                };
+                let raw = read(name_offset, 256);
+                if raw.len() < 3 {
+                    continue;
+                }
+                c_string(&raw, 2)
+            };
+            if name.is_empty() {
+                continue;
+            }
+            imports.push(Import {
+                name,
+                library: library.clone(),
+                slot: Some(first_thunk as u64 + (index * ptr_size) as u64),
+                stub: None,
+                kind: SymbolKind::Function,
+            });
+        }
+    }
+}
+
+fn parse_pdata(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    optional: &[u8],
+    magic: u16,
+    sections: &[Section],
+    symbols: &mut Vec<Symbol>,
+) {
+    let (count_at, dirs_at) = if magic == 0x20B {
+        (108usize, 112usize)
+    } else {
+        (92usize, 96usize)
+    };
+    let Ok(dir_count) = read_u32(optional, count_at, true) else {
+        return;
+    };
+    if dir_count <= 3 || optional.len() < dirs_at + 4 * 8 {
+        return;
+    }
+    let Ok(rva) = read_u32(optional, dirs_at + 3 * 8, true) else {
+        return;
+    };
+    let Ok(size) = read_u32(optional, dirs_at + 3 * 8 + 4, true) else {
+        return;
+    };
+    if rva == 0 || size == 0 || size > 4 * 1024 * 1024 {
+        return;
+    }
+    let Some(offset) = rva_to_offset(sections, rva as u64) else {
+        return;
+    };
+    if offset >= len {
+        return;
+    }
+    let table = read(offset, size as usize);
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in table.chunks_exact(12) {
+        let (Ok(begin), Ok(end)) = (read_u32(entry, 0, true), read_u32(entry, 4, true)) else {
+            continue;
+        };
+        if begin == 0 || end <= begin {
+            continue;
+        }
+        let begin64 = begin as u64;
+        let end64 = end as u64;
+        let in_code = sections.iter().any(|section| {
+            section.executable
+                && begin64 >= section.address
+                && end64 <= section.address.saturating_add(section.size)
+        });
+        if !in_code || !seen.insert(begin64) {
+            continue;
+        }
+        let existing = symbols
+            .iter_mut()
+            .find(|symbol| symbol.address == begin64 && symbol.kind == SymbolKind::Function);
+        if let Some(symbol) = existing {
+            if symbol.size == 0 {
+                symbol.size = end64 - begin64;
+            }
+        } else if !symbols.iter().any(|symbol| symbol.address == begin64) {
+            symbols.push(Symbol {
+                name: format!("sub_{begin:x}"),
+                address: begin64,
+                size: end64 - begin64,
+                kind: SymbolKind::Function,
+            });
+        }
+    }
 }
 
 fn parse_coff_symbols(
@@ -464,5 +655,98 @@ mod tests {
         let mut bytes = pe_fixture();
         bytes[0x80..0x84].copy_from_slice(b"NE\0\0");
         assert!(BinaryInfo::parse(&bytes).unwrap().is_none());
+    }
+
+    /// PE32 with one import (`KERNEL32.dll!CreateFileA`) and one `.pdata`
+    /// RUNTIME_FUNCTION covering `0x1000..0x1010`.
+    fn pe32_imports_pdata_fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        let e_lfanew = 0x80u32;
+        bytes[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        bytes[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes());
+        let optional = coff + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+        bytes[optional + 28..optional + 32].copy_from_slice(&0x400000u32.to_le_bytes());
+        bytes[optional + 92..optional + 96].copy_from_slice(&4u32.to_le_bytes());
+        let dirs = optional + 96;
+        bytes[dirs + 8..dirs + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        bytes[dirs + 12..dirs + 16].copy_from_slice(&0x40u32.to_le_bytes());
+        bytes[dirs + 24..dirs + 28].copy_from_slice(&0x20A0u32.to_le_bytes());
+        bytes[dirs + 28..dirs + 32].copy_from_slice(&12u32.to_le_bytes());
+
+        let table = optional + 0xE0;
+        let mut write_section = |index: usize,
+                                 name: &[u8],
+                                 va: u32,
+                                 vs: u32,
+                                 raw: u32,
+                                 ptr: u32,
+                                 flags: u32| {
+            let at = table + index * 40;
+            bytes[at..at + name.len()].copy_from_slice(name);
+            bytes[at + 8..at + 12].copy_from_slice(&vs.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+            bytes[at + 16..at + 20].copy_from_slice(&raw.to_le_bytes());
+            bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
+            bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+        };
+        write_section(0, b".text\0\0\0", 0x1000, 0x40, 0x40, 0x200, 0x6000_0020);
+        write_section(1, b".idata\0\0", 0x2000, 0x100, 0x100, 0x280, 0xC000_0040);
+        bytes[0x200..0x204].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
+
+        // `.idata` at file 0x280, RVA 0x2000.
+        let descriptor = 0x280;
+        bytes[descriptor..descriptor + 4].copy_from_slice(&0x2020u32.to_le_bytes());
+        bytes[descriptor + 12..descriptor + 16].copy_from_slice(&0x2060u32.to_le_bytes());
+        bytes[descriptor + 16..descriptor + 20].copy_from_slice(&0x2040u32.to_le_bytes());
+        // OriginalFirstThunk at RVA 0x2020 (file 0x2A0) -> hint/name RVA 0x2080.
+        bytes[0x2A0..0x2A4].copy_from_slice(&0x2080u32.to_le_bytes());
+        // DLL name at RVA 0x2060 (file 0x2E0).
+        bytes[0x2E0..0x2E0 + 13].copy_from_slice(b"KERNEL32.dll\0");
+        // Hint/name at RVA 0x2080 (file 0x300).
+        bytes[0x302..0x302 + 12].copy_from_slice(b"CreateFileA\0");
+        // RUNTIME_FUNCTION at RVA 0x20A0 (file 0x320).
+        bytes[0x320..0x324].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x324..0x328].copy_from_slice(&0x1010u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_pe_imports_image_base_and_pdata_functions() {
+        let info = BinaryInfo::parse(&pe32_imports_pdata_fixture())
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.image_base, 0x400000);
+        let imports: Vec<_> = info
+            .imports
+            .iter()
+            .map(|import| {
+                (
+                    import.name.as_str(),
+                    import.library.as_deref(),
+                    import.slot,
+                    import.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![("CreateFileA", Some("KERNEL32.dll"), Some(0x2040), SymbolKind::Function)]
+        );
+        let pdata_symbol = info
+            .symbols
+            .iter()
+            .find(|symbol| symbol.address == 0x1000)
+            .expect("pdata function symbol");
+        assert_eq!(pdata_symbol.name, "sub_1000");
+        assert_eq!(pdata_symbol.size, 0x10);
+        assert_eq!(pdata_symbol.kind, SymbolKind::Function);
+        assert_eq!(info.address_to_offset(0x1000), Some(0x200));
+        assert_eq!(info.address_to_offset(0x401000), Some(0x200));
+        assert_eq!(info.offset_to_address(0x200), Some(0x1000));
     }
 }

@@ -133,7 +133,9 @@ pub fn parse_file(
     Ok(Some(BinaryInfo {
         format: BinaryFormat::JavaClass,
         sections,
+        image_base: 0,
         symbols,
+        imports: Vec::new(),
         clr: None,
         java: Some(info),
         pdb: None,

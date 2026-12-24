@@ -35,12 +35,17 @@ fn initial_path_from_args() -> Option<PathBuf> {
 }
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--console") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--console" | "--script" | "-f" | "--exec" | "-c"
+        )
+    }) {
         console::main();
         return;
     }
 
-    let args: Vec<String> = std::env::args().collect();
     let startup_tab = if args.iter().any(|arg| arg == "--disasm") {
         workspace::StartupTab::Disasm
     } else if args.iter().any(|arg| arg == "--strings") {

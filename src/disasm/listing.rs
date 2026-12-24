@@ -91,7 +91,11 @@ pub fn build_with_symbols(
             .get(&symbol.address)
             .is_none_or(|existing| existing.starts_with("loc_"));
         if replace {
-            labels.insert(symbol.address, symbol.name.clone());
+            let label = symbol.display_name();
+            if label.is_empty() {
+                continue;
+            }
+            labels.insert(symbol.address, label.into_owned());
         }
     }
     for (address, label) in annotations.virtual_labels() {
