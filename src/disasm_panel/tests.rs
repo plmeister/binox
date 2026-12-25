@@ -1,4 +1,5 @@
 use super::{analyze_rows, index_refs};
+use crate::source_map::SourceMap;
 use crate::binary::raw_section;
 use crate::disasm::listing::ListingRow;
 use crate::disasm::Instruction;
@@ -84,7 +85,9 @@ fn analyze_rows_produces_categories_stack_and_function_overlays() {
         },
         row(0x1004, None),
     ];
-    let (overlays, bins) = analyze_rows(&rows, 0x1000, 0x10, &std::collections::BTreeMap::new(), None);
+    let source_map = SourceMap::default();
+    let (overlays, bins) =
+        analyze_rows(&rows, 0x1000, 0x10, &std::collections::BTreeMap::new(), &source_map);
     assert_eq!(overlays.len(), 2);
     assert!(overlays[0].categories.contains(&inst_analysis::Category::Stack));
     assert_eq!(overlays[0].stack_depth, Some(-8));
@@ -96,6 +99,7 @@ fn analyze_rows_produces_categories_stack_and_function_overlays() {
 #[test]
 fn analyze_rows_attaches_dwarf_source_locations() {
     use crate::binary::dwarf::{DwarfFunction, DwarfInfo, LineEntry};
+    use crate::source_map::SourceMap;
     let rows = vec![row(0x1000, None), row(0x1004, None)];
     let dwarf = DwarfInfo {
         files: vec!["/src/test.c".into()],
@@ -125,8 +129,9 @@ fn analyze_rows_attaches_dwarf_source_locations() {
         }],
         inlines: Vec::new(),
     };
+    let source_map = SourceMap::from_dwarf(&dwarf);
     let (overlays, _) =
-        analyze_rows(&rows, 0x1000, 8, &std::collections::BTreeMap::new(), Some(&dwarf));
+        analyze_rows(&rows, 0x1000, 8, &std::collections::BTreeMap::new(), &source_map);
     assert_eq!(overlays.len(), 2);
     let first = overlays[0].source.as_ref().expect("line at 0x1000");
     assert_eq!(first.file, "/src/test.c");

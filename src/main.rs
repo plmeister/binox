@@ -17,6 +17,7 @@ mod map_panel;
 mod panels;
 mod patch;
 mod search;
+mod source_map;
 mod strings;
 mod strings_panel;
 mod theme;

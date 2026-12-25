@@ -24,7 +24,8 @@ use gpui_kit::*;
 
 use crate::annotations::{Annotations, Location};
 use crate::app_model::AppModel;
-use crate::binary::dwarf::{DwarfInfo, SourceLocation};
+use crate::binary::dwarf::SourceLocation;
+use crate::source_map::SourceMap;
 use crate::binary::{self, BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{disassemble, Arch, InstructionExt};
@@ -74,8 +75,8 @@ pub struct DisasmPanel {
     sections: Vec<Section>,
     /// Named functions/objects imported from the binary's symbol table.
     symbols: Vec<Symbol>,
-    /// DWARF line tables/functions when the binary carries debug info.
-    dwarf: Option<DwarfInfo>,
+    /// DWARF/PDB source-line lookup for the open binary.
+    source_map: SourceMap,
     show_all_sections: bool,
     selected_section: usize,
     address: u64,
@@ -160,7 +161,7 @@ impl DisasmPanel {
             image_base: 0,
             sections: Vec::new(),
             symbols: Vec::new(),
-            dwarf: None,
+            source_map: SourceMap::default(),
             show_all_sections: false,
             selected_section: 0,
             address: 0,
@@ -209,10 +210,11 @@ impl DisasmPanel {
             }
         };
         match parsed {
-            Ok(Some(info)) => {
+            Ok(Some(mut info)) => {
+                crate::binary::attach_sibling_pdb(&mut info, self.doc_path.as_deref());
+                self.source_map = SourceMap::from_binary(&info);
                 self.format = Some(info.format);
                 self.image_base = info.image_base;
-                self.dwarf = info.dwarf;
                 let mut symbols = info.symbols;
                 for import in &info.imports {
                     for address in [import.slot, import.stub].into_iter().flatten() {
@@ -243,14 +245,14 @@ impl DisasmPanel {
                 self.format = None;
                 self.image_base = 0;
                 self.symbols = Vec::new();
-                self.dwarf = None;
+                self.source_map = SourceMap::default();
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
             Err(err) => {
                 self.format = None;
                 self.image_base = 0;
                 self.symbols = Vec::new();
-                self.dwarf = None;
+                self.source_map = SourceMap::default();
                 self.error = Some(err);
                 self.sections = vec![raw_section(self.document_len(cx))];
             }
@@ -337,7 +339,7 @@ impl DisasmPanel {
                     self.address,
                     self.bytes.len() as u64,
                     &symbol_names,
-                    self.dwarf.as_ref(),
+                    &self.source_map,
                 );
                 self.overlays = Rc::new(overlays);
                 self.density_bins = Rc::new(bins);
@@ -422,7 +424,7 @@ fn analyze_rows(
     base: u64,
     len: u64,
     symbol_names: &BTreeMap<u64, String>,
-    dwarf: Option<&DwarfInfo>,
+    source_map: &SourceMap,
 ) -> (Vec<RowOverlay>, Vec<DensityBin>) {
     let instructions: Vec<_> = rows.iter().map(|row| row.instruction.clone()).collect();
     let summary = ProgramSummary::build_with_names(&instructions, symbol_names);
@@ -455,8 +457,8 @@ fn analyze_rows(
                 .map(|f| f.name.clone())
                 .filter(|name| !name.starts_with("sub_"))
                 .or_else(|| {
-                    dwarf
-                        .and_then(|dwarf| dwarf.function_for(address))
+                    source_map
+                        .function_for(address)
                         .map(|function| function.name.clone())
                 })
                 .or_else(|| {
@@ -467,13 +469,7 @@ fn analyze_rows(
                         .find(|f| address >= f.start && address <= f.end)
                         .map(|f| f.name.clone())
                 });
-            let source = dwarf
-                .and_then(|dwarf| dwarf.line_for(address))
-                .map(|line| SourceLocation {
-                    file: line.file.clone(),
-                    line: line.line,
-                    column: line.column,
-                });
+            let source = source_map.line_for(address);
             RowOverlay {
                 categories: inst_analysis::classify_instruction(instruction).categories,
                 function,

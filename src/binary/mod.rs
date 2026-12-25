@@ -5,6 +5,7 @@
 //! return an error instead of panicking.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub mod clr;
 pub mod demangle;
@@ -403,6 +404,45 @@ pub fn parse_file(
         return pdb::parse_file(len, read);
     }
     Ok(None)
+}
+
+/// Attach a sibling `.pdb` file next to `path` when the main binary does not
+/// already carry debug information. Native PDB symbols fill an empty symbol
+/// table; portable PDBs provide source-line mappings for CLR methods.
+pub fn attach_sibling_pdb(info: &mut BinaryInfo, path: Option<&Path>) {
+    if info.pdb.is_some() {
+        return;
+    }
+    let Some(path) = path else {
+        return;
+    };
+    let pdb_path = path.with_extension("pdb");
+    let Ok(metadata) = std::fs::metadata(&pdb_path) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 64 * 1024 * 1024 {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&pdb_path) else {
+        return;
+    };
+    let len = bytes.len() as u64;
+    let read = |offset: u64, read_len: usize| -> Vec<u8> {
+        let start = offset as usize;
+        if start >= bytes.len() {
+            return Vec::new();
+        }
+        let end = start.saturating_add(read_len).min(bytes.len());
+        bytes[start..end].to_vec()
+    };
+    if let Ok(Some(parsed)) = pdb::parse_file(len, &read) {
+        if let Some(pdb) = parsed.pdb {
+            info.pdb = Some(pdb);
+        }
+        if info.symbols.is_empty() && !parsed.symbols.is_empty() {
+            info.symbols = parsed.symbols;
+        }
+    }
 }
 
 fn read_u16(bytes: &[u8], at: usize, le: bool) -> Result<u16, String> {

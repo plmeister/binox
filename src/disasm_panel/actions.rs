@@ -33,6 +33,18 @@ impl DisasmPanel {
             cx.notify();
             return;
         };
+        self.goto_address(target, window, cx);
+    }
+
+    /// Jump to an arbitrary address in this document's listing, switching
+    /// sections if needed. Shared by the Jump target button, clickable branch
+    /// labels and the navigator panel.
+    pub(super) fn goto_address(
+        &mut self,
+        target: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(row) = self
             .rows
             .iter()
@@ -77,6 +89,29 @@ impl DisasmPanel {
         }
         self.status = format!("Target {} is outside mapped code sections", hex_offset(target)).into();
         cx.notify();
+    }
+
+    /// Open the source file/line for a DWARF or PDB source location.
+    pub(super) fn goto_source(
+        &mut self,
+        location: SourceLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                root.open_source_location(
+                    &location.file,
+                    location.line,
+                    location.column,
+                    window,
+                    cx,
+                );
+            });
+        } else {
+            self.status = "Workspace is no longer available".into();
+            cx.notify();
+        }
     }
 
     pub(super) fn apply_annotation(&mut self, cx: &mut Context<Self>) {

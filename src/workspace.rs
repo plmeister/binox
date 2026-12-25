@@ -21,7 +21,7 @@ use crate::buffer::DocumentBuffer;
 use crate::disasm_panel::DisasmPanel;
 use crate::map_panel::{MapKind, MapPanel};
 use crate::file_panel::{FilePanel, HexLayout};
-use crate::panels::{FilesPanel, ToolsPanel};
+use crate::panels::{FilesPanel, SymbolsPanel, ToolsPanel};
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, parse_offset, resolve_path};
@@ -154,6 +154,11 @@ impl Binox {
             let find_input = this.find_input.clone();
             cx.new(|cx| ToolsPanel::new(app, root, goto_input, find_input, window, cx))
         };
+        let navigator = {
+            let app = this.app.clone();
+            let root = weak_root.clone();
+            cx.new(|cx| SymbolsPanel::new(app, root, window, cx))
+        };
 
         let center_handle = {
             // Build the initial document first so the center tab group starts
@@ -200,11 +205,13 @@ impl Binox {
         let center = DockLayout::tabs().panel_view(center_handle, cx);
         let left = DockLayout::tabs().panel_view(panel_handle(files), cx);
         let bottom = DockLayout::tabs().panel_view(panel_handle(tools), cx);
+        let right = DockLayout::tabs().panel_view(panel_handle(navigator), cx);
 
         this.dock_area.update(cx, |area, cx| {
             area.set_center(center, window, cx);
             for (placement, layout, size) in [
                 (DockPlacement::Left, left, px(240.0)),
+                (DockPlacement::Right, right, px(280.0)),
                 (DockPlacement::Bottom, bottom, px(200.0)),
             ] {
                 area.set_dock(placement, layout, window, cx);
@@ -660,6 +667,174 @@ impl Binox {
                 }
             }
             Err(err) => self.set_status(err, cx),
+        }
+    }
+
+    /// Navigate the active document to a binary address (symbol/import/function):
+    /// open or focus its disassembly tab at the containing section, or fall
+    /// back to the hex tab for bytecode/file-offset addresses.
+    pub fn navigate_to_address(
+        &mut self,
+        address: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((doc_id, file_panel)) = self
+            .app
+            .read(cx)
+            .active_doc()
+            .map(|doc| (doc.id, doc.panel.clone()))
+        else {
+            self.set_status("Open a document first", cx);
+            return;
+        };
+        let Some(info) = file_panel.read(cx).binary_info.clone() else {
+            self.set_status(
+                format!("No binary metadata for address {}", hex_offset(address)),
+                cx,
+            );
+            return;
+        };
+        // CLR IL offsets are file offsets into method bodies, not section
+        // addresses; reveal them in the hex tab.
+        let is_il_offset = info.clr.as_ref().is_some_and(|clr| {
+            clr.methods.iter().any(|method| {
+                address >= method.il_offset
+                    && address < method.il_offset.saturating_add(method.il.len() as u64)
+            })
+        });
+        if is_il_offset {
+            self.select_doc(doc_id, window, cx);
+            if let Some(doc) = self.app.read(cx).doc(doc_id) {
+                let panel = doc.panel.clone();
+                let result = panel.update(cx, |panel, cx| panel.goto_offset(address, cx));
+                let _ = result;
+            }
+            self.set_status(format!("Bytecode offset {}", hex_offset(address)), cx);
+            return;
+        }
+
+        let desc = info.describe_address(address);
+        let file_offset = desc.offset.or_else(|| {
+            info.sections.iter().find_map(|section| {
+                (address >= section.offset
+                    && address < section.offset.saturating_add(section.size))
+                .then_some(address)
+            })
+        });
+        let target_section = file_offset.and_then(|offset| {
+            info.sections
+                .iter()
+                .filter(|section| {
+                    offset >= section.offset
+                        && offset < section.offset.saturating_add(section.size)
+                })
+                .min_by_key(|section| !section.executable)
+                .map(|section| (section.clone(), offset))
+        });
+        if let Some((section, offset)) = target_section {
+            let in_stored = address >= section.address
+                && address < section.address.saturating_add(section.size);
+            let listing_address = if in_stored {
+                address
+            } else if section.address != 0 {
+                section.address + (offset - section.offset)
+            } else {
+                offset
+            };
+            self.reveal_disasm(
+                doc_id,
+                section.offset,
+                section.name,
+                listing_address,
+                window,
+                cx,
+            );
+            return;
+        }
+        if let Some(offset) = file_offset {
+            self.select_doc(doc_id, window, cx);
+            if let Some(doc) = self.app.read(cx).doc(doc_id) {
+                let panel = doc.panel.clone();
+                let _ = panel.update(cx, |panel, cx| panel.goto_offset(offset, cx));
+            }
+            self.set_status(
+                format!("Address {} -> file offset {}", hex_offset(address), hex_offset(offset)),
+                cx,
+            );
+            return;
+        }
+        self.set_status(
+            format!("Address {} is outside mapped sections", hex_offset(address)),
+            cx,
+        );
+    }
+
+    /// Open a source file from a PDB/DWARF location and place the cursor at
+    /// the start of the requested 1-based line/column.
+    pub fn open_source_location(
+        &mut self,
+        path: &str,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut resolved = PathBuf::from(path);
+        if !resolved.exists() && !resolved.is_absolute() {
+            if let Some(dir) = self
+                .app
+                .read(cx)
+                .active_doc()
+                .and_then(|doc| doc.path.clone())
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+            {
+                let candidate = dir.join(path);
+                if candidate.exists() {
+                    resolved = candidate;
+                }
+            }
+        }
+        if !resolved.exists() {
+            self.set_status(format!("Source file not found: {path}"), cx);
+            return;
+        }
+        let bytes = match std::fs::read(&resolved) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.set_status(format!("Could not read {}: {err}", resolved.display()), cx);
+                return;
+            }
+        };
+        let offset = crate::source_map::line_col_to_offset(&bytes, line, column);
+        let existing = self
+            .app
+            .read(cx)
+            .find_by_path(&resolved)
+            .map(|doc| doc.id);
+        let id = existing.or_else(|| {
+            self.open_resolved_path(resolved.clone(), window, cx);
+            self.app
+                .read(cx)
+                .find_by_path(&resolved)
+                .map(|doc| doc.id)
+        });
+        if let Some(id) = id {
+            self.select_doc(id, window, cx);
+            if let Some(doc) = self.app.read(cx).doc(id) {
+                let panel = doc.panel.clone();
+                let _ = panel.update(cx, |panel, cx| panel.goto_offset(offset, cx));
+                window.focus(&panel.read(cx).focus_handle(cx), cx);
+            }
+            self.set_status(
+                format!(
+                    "Source {}:{} (offset {})",
+                    crate::binary::dwarf::short_path(path),
+                    line,
+                    hex_offset(offset)
+                ),
+                cx,
+            );
         }
     }
 

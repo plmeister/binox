@@ -422,18 +422,60 @@ impl Render for DisasmPanel {
                     } else {
                         None
                     };
-                    let source_label = if show_source {
-                        overlay.source.as_ref().map(|location| {
-                            format!(
-                                "{}:{}",
-                                crate::binary::dwarf::short_path(&location.file),
-                                location.line
-                            )
-                        })
+                    let source_location = if show_source {
+                        overlay.source.clone()
                     } else {
                         None
                     };
                     let weak_entity = weak_entity.clone();
+                    let target_weak = weak_entity.clone();
+                    let row_target = row.target;
+                    let target_cell = div()
+                        .id(("disasm-target", ix))
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme::ACCENT))
+                        .child(display_label)
+                        .when_some(row_target, |el, target| {
+                            el.cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(panel) = target_weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.goto_address(target, window, cx);
+                                        });
+                                    }
+                                })
+                        });
+                    let source_cell = source_location.map(|location| {
+                        let source_weak = weak_entity.clone();
+                        let text = format!(
+                            "{}:{}",
+                            crate::binary::dwarf::short_path(&location.file),
+                            location.line
+                        );
+                        div()
+                            .id(("disasm-source", ix))
+                            .w(px(130.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(9.0))
+                            .text_color(rgb(theme::MUTED))
+                            .cursor_pointer()
+                            .child(text)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(panel) = source_weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.goto_source(location.clone(), window, cx);
+                                    });
+                                }
+                            })
+                            .into_any_element()
+                    });
                     let mut line = h_flex()
                         .id(("disasm-row", ix))
                         .h(px(ROW_HEIGHT))
@@ -467,15 +509,7 @@ impl Render for DisasmPanel {
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(rgb(theme::ACCENT))
-                                .child(display_label),
-                        )
+                        .child(target_cell)
                         .child(
                             div()
                                 .w(px(150.0))
@@ -495,18 +529,7 @@ impl Render for DisasmPanel {
                                     .child(name),
                             )
                         })
-                        .when_some(source_label, |el, source| {
-                            el.child(
-                                div()
-                                    .w(px(130.0))
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(source),
-                            )
-                        })
+                        .when_some(source_cell, |el, cell| el.child(cell))
                         .when_some(stack_badge, |el, depth| {
                             el.child(
                                 div()

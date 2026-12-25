@@ -55,7 +55,9 @@ fn panel_heading(title: &'static str, hint: &'static str) -> gpui::Div {
 }
 
 mod files_panel;
+mod symbols_panel;
 mod tools_panel;
 
 pub use files_panel::FilesPanel;
+pub use symbols_panel::SymbolsPanel;
 pub use tools_panel::ToolsPanel;

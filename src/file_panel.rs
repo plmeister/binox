@@ -243,11 +243,14 @@ impl FilePanel {
             Some(path) => display_name(path).into(),
             None => format!("untitled-{id}").into(),
         };
-        let binary_info = crate::binary::parse_file(buffer.len(), &|off, len| {
+        let mut binary_info = crate::binary::parse_file(buffer.len(), &|off, len| {
             buffer.slice(off, len)
         })
         .ok()
         .flatten();
+        if let Some(info) = binary_info.as_mut() {
+            crate::binary::attach_sibling_pdb(info, path.as_deref());
+        }
         Self {
             id,
             app,
@@ -559,17 +562,29 @@ impl FilePanel {
     }
 
     /// Resolve a go-to input: a plain file offset, `va:`, `rva:`, `file:`,
-    /// or a symbol/import name (exact match, or unique substring).
+    /// a symbol/import name, or a `func:`/`fn:`/`method:` function name.
     pub fn resolve_goto(&self, raw: &str) -> Result<u64, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("Enter an offset, address (va:/rva:) or symbol name".into());
+            return Err("Enter an offset, address (va:/rva:) or symbol/function name".into());
         }
         let (spec, rest) = match trimmed.split_once(':') {
             Some((prefix, value))
                 if matches!(
                     prefix.to_ascii_lowercase().as_str(),
-                    "va" | "v" | "rva" | "r" | "file" | "f" | "off" | "offset"
+                    "va"
+                        | "v"
+                        | "rva"
+                        | "r"
+                        | "file"
+                        | "f"
+                        | "off"
+                        | "offset"
+                        | "func"
+                        | "fn"
+                        | "method"
+                        | "sym"
+                        | "symbol"
                 ) =>
             {
                 (Some(prefix.to_ascii_lowercase()), value.trim())
@@ -597,55 +612,31 @@ impl FilePanel {
                 info.address_to_offset(value)
                     .ok_or_else(|| format!("RVA {value:#x} is not inside a mapped section"))
             }
+            Some("func" | "fn" | "method") => {
+                let info = self
+                    .binary_info
+                    .as_ref()
+                    .ok_or_else(|| "No recognised binary format for function lookup".to_string())?;
+                resolve_code_name(info, rest, true)?
+                    .ok_or_else(|| format!("No function matches '{rest}'"))
+            }
+            Some("sym" | "symbol") => {
+                let info = self
+                    .binary_info
+                    .as_ref()
+                    .ok_or_else(|| "No recognised binary format for symbol lookup".to_string())?;
+                resolve_code_name(info, rest, false)?
+                    .ok_or_else(|| format!("No symbol matches '{rest}'"))
+            }
             _ => match crate::util::parse_offset(trimmed) {
                 Ok(offset) => Ok(offset),
                 Err(parse_err) => {
                     let Some(info) = self.binary_info.as_ref() else {
                         return Err(parse_err);
                     };
-                    let needle = trimmed.to_ascii_lowercase();
-                    let mut addresses = Vec::new();
-                    for symbol in &info.symbols {
-                        let display = symbol.display_name().to_ascii_lowercase();
-                        if display == needle || symbol.name.to_ascii_lowercase() == needle {
-                            addresses.push(symbol.address);
-                        }
-                    }
-                    if addresses.is_empty() {
-                        for import in &info.imports {
-                            if import.name.to_ascii_lowercase() == needle
-                                || import
-                                    .display_name()
-                                    .to_ascii_lowercase()
-                                    == needle
-                            {
-                                if let Some(address) = import.stub.or(import.slot) {
-                                    addresses.push(address);
-                                }
-                            }
-                        }
-                    }
-                    if addresses.is_empty() {
-                        for symbol in &info.symbols {
-                            if symbol.display_name().to_ascii_lowercase().contains(&needle) {
-                                addresses.push(symbol.address);
-                            }
-                        }
-                        addresses.sort_unstable();
-                        addresses.dedup();
-                        if addresses.len() > 1 {
-                            return Err(format!(
-                                "{} symbols match '{trimmed}'; refine the name",
-                                addresses.len()
-                            ));
-                        }
-                    }
-                    let address = *addresses
-                        .first()
-                        .ok_or_else(|| format!("{parse_err} (and no symbol matches '{trimmed}')"))?;
-                    info.describe_address(address)
-                        .offset
-                        .ok_or_else(|| format!("Symbol '{trimmed}' has no file-backed bytes"))
+                    resolve_code_name(info, trimmed, false)?.ok_or_else(|| {
+                        format!("{parse_err} (and no symbol or function matches '{trimmed}')")
+                    })
                 }
             },
         }
@@ -1422,12 +1413,193 @@ impl Render for FilePanel {
     }
 }
 
+
+fn stored_to_file_offset(info: &crate::binary::BinaryInfo, address: u64) -> Option<u64> {
+    if let Some(offset) = info.describe_address(address).offset {
+        return Some(offset);
+    }
+    info.sections.iter().find_map(|section| {
+        (section.address == 0
+            && address >= section.offset
+            && address < section.offset.saturating_add(section.size))
+        .then(|| address)
+    })
+}
+
+/// Resolve a symbol, import or function name to a file offset. Exact matches
+/// win over substring matches; ambiguous matches report an error.
+fn resolve_code_name(
+    info: &crate::binary::BinaryInfo,
+    needle: &str,
+    functions_only: bool,
+) -> Result<Option<u64>, String> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Err("Enter a symbol or function name".into());
+    }
+    let lower = needle.to_ascii_lowercase();
+    let mut names: Vec<(String, u64)> = Vec::new();
+    for symbol in &info.symbols {
+        if functions_only && symbol.kind != crate::binary::SymbolKind::Function {
+            continue;
+        }
+        if let Some(offset) = stored_to_file_offset(info, symbol.address) {
+            names.push((symbol.display_name().into_owned(), offset));
+            names.push((symbol.name.clone(), offset));
+        }
+    }
+    if !functions_only {
+        for import in &info.imports {
+            if let Some(address) = import.stub.or(import.slot)
+                && let Some(offset) = stored_to_file_offset(info, address)
+            {
+                names.push((import.display_name().into_owned(), offset));
+                names.push((import.name.clone(), offset));
+            }
+        }
+    }
+    if let Some(dwarf) = info.dwarf.as_ref() {
+        for function in &dwarf.functions {
+            if let Some(offset) = stored_to_file_offset(info, function.low_pc) {
+                names.push((function.name.clone(), offset));
+                if let Some(linkage) = &function.linkage_name {
+                    names.push((linkage.clone(), offset));
+                }
+            }
+        }
+    }
+    if let Some(wasm) = info.wasm.as_ref() {
+        for function in &wasm.functions {
+            if let Some(offset) = function.code_offset {
+                if let Some(name) = &function.name {
+                    names.push((name.clone(), offset));
+                }
+                names.push((format!("func_{}", function.index), offset));
+            }
+        }
+    }
+    if let Some(clr) = info.clr.as_ref() {
+        for method in &clr.methods {
+            names.push((method.name.clone(), method.il_offset));
+        }
+    }
+    if let Some(java) = info.java.as_ref() {
+        for method in &java.methods {
+            names.push((method.name.clone(), method.code_offset));
+        }
+    }
+
+    let collect = |exact: bool| -> Vec<u64> {
+        let mut offsets: Vec<u64> = names
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                if exact {
+                    name == lower
+                } else {
+                    name.contains(&lower)
+                }
+            })
+            .map(|(_, offset)| *offset)
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
+    };
+    let exact = collect(true);
+    if exact.len() == 1 {
+        return Ok(exact.first().copied());
+    }
+    if exact.len() > 1 {
+        return Err(format!(
+            "{} entries match '{needle}'; refine the name",
+            exact.len()
+        ));
+    }
+    let partial = collect(false);
+    match partial.len() {
+        0 => Ok(None),
+        1 => Ok(partial.first().copied()),
+        count => Err(format!(
+            "{count} entries match '{needle}'; refine the name"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::base::ScrollbarHandle as _;
     use gpui_kit::{point, px};
 
-    use super::{HexLayout, HexScrollHandle, ROW_HEIGHT};
+    use super::{resolve_code_name, HexLayout, HexScrollHandle, ROW_HEIGHT};
+
+    #[test]
+    fn resolves_unique_function_names_and_reports_ambiguity() {
+        use crate::binary::dwarf::{DwarfFunction, DwarfInfo};
+        use crate::binary::{BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind};
+        let info = BinaryInfo {
+            format: BinaryFormat::Elf64,
+            sections: vec![Section {
+                name: ".text".into(),
+                offset: 0x100,
+                size: 0x100,
+                address: 0x401000,
+                executable: true,
+            }],
+            image_base: 0,
+            entry: None,
+            little_endian: true,
+            symbols: vec![
+                Symbol {
+                    name: "main".into(),
+                    address: 0x401000,
+                    size: 0x10,
+                    kind: SymbolKind::Function,
+                },
+                Symbol {
+                    name: "mapper".into(),
+                    address: 0x401020,
+                    size: 0x10,
+                    kind: SymbolKind::Function,
+                },
+                Symbol {
+                    name: "map_other".into(),
+                    address: 0x401040,
+                    size: 0x10,
+                    kind: SymbolKind::Function,
+                },
+            ],
+            imports: Vec::new(),
+            clr: None,
+            java: None,
+            pdb: None,
+            wasm: None,
+            dwarf: Some(DwarfInfo {
+                files: Vec::new(),
+                lines: Vec::new(),
+                functions: vec![DwarfFunction {
+                    name: "helper".into(),
+                    linkage_name: Some("_Z6helperv".into()),
+                    low_pc: 0x401060,
+                    high_pc: 0x401070,
+                    decl_file: None,
+                    decl_line: None,
+                }],
+                inlines: Vec::new(),
+            }),
+        };
+        assert_eq!(resolve_code_name(&info, "main", false).unwrap(), Some(0x100));
+        assert_eq!(
+            resolve_code_name(&info, "helper", true).unwrap(),
+            Some(0x160)
+        );
+        assert_eq!(
+            resolve_code_name(&info, "_Z6helperv", true).unwrap(),
+            Some(0x160)
+        );
+        assert!(resolve_code_name(&info, "map", true).is_err());
+        assert_eq!(resolve_code_name(&info, "missing", true).unwrap(), None);
+    }
 
     #[test]
     fn layouts_cover_expected_row_widths() {
