@@ -120,3 +120,42 @@ independent of any particular architecture or view.
 - [ ] Type propagation and signature recovery across calls.
 - [ ] Decompiler / expression lifting over the common instruction model.
 - [ ] Diffing workflow in GUI over `inst-analysis::compare`.
+
+## Phase 7: QA Correctness and Reliability Backlog
+
+A source-level QA pass is documented in [QA_BACKLOG.md](QA_BACKLOG.md) with
+problem statements, implementation notes and acceptance tests for each item.
+**These findings are unverified against the current tree and must be
+reproduced before being treated as confirmed defects.** Start with the
+architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
+
+### Milestone 1 — Correctness and reliability (P0)
+- [ ] **BIN-001** Protect against backing-file modification (critical).
+- [ ] **BIN-002** Analysis invalidation after edits (critical).
+- [ ] **BIN-003** Standardise relative branch target resolution (high).
+- [ ] **BIN-004** Report binary parser failures instead of silent fallback (high).
+
+### Milestone 2 — Analysis quality (P1)
+- [ ] **BIN-005** Improve function discovery provenance and confidence.
+- [ ] **BIN-006** ELF program-header support, including sectionless binaries.
+- [ ] **BIN-007** Mach-O universal architecture/slice selection.
+- [ ] **BIN-008** Expand analysis regression tests and binary fixtures.
+
+### Milestone 3 — High-value usability features (P2)
+- [ ] **BIN-009** Unified document location and selection model.
+- [ ] **BIN-010** User-defined binary structures.
+- [ ] **BIN-011** Register dependency navigation.
+- [ ] **BIN-012** Binary comparison.
+- [ ] **BIN-013** Instruction and value search.
+
+### Milestone 4 — Distinctive reverse-engineering features (P3)
+- [ ] **BIN-014** Multiple decode interpretations over the same byte range.
+- [ ] **BIN-015** ARM/Thumb execution-state tracking.
+- [ ] **BIN-016** Memory and pointer analysis.
+- [ ] **BIN-017** Dynamic execution trace import.
+- [ ] **BIN-018** Persistent analysis projects.
+
+**Cross-cutting contract:** the common instruction model (`inst-model`) and
+shared analysis layer own control-flow inference, address resolution and
+instruction semantics. UI panels should consume explicit indexed results with
+confidence and provenance rather than re-deriving them independently.
