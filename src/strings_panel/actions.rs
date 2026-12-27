@@ -89,27 +89,26 @@ impl StringsPanel {
         let Some(hit) = self.hits.get(hit_index).cloned() else {
             return;
         };
-        let arch = self.app.read(cx).disasm_arch;
+        let (arch, options) = {
+            let app = self.app.read(cx);
+            (app.disasm_arch, app.disasm_options)
+        };
         let mut targets = vec![hit.offset];
         let value_address = self.virtual_address(hit.offset);
         if value_address != hit.offset {
             targets.push(value_address);
         }
-        let Some(panel) = self.file_panel.upgrade() else {
-            self.error = Some("The source document is closed".into());
-            cx.notify();
-            return;
-        };
         let refs = {
-            let panel = panel.read(cx);
-            let buffer = panel.buffer();
-            xrefs::find_code_refs(
+            let doc = self.doc.read(cx);
+            let buffer = &doc.buffer;
+            xrefs::find_code_refs_with_options(
                 arch,
                 &self.sections,
                 &|offset, read_len| buffer.slice(offset, read_len),
                 &targets,
                 MAX_CODE_SECTION_BYTES,
                 MAX_CODE_INSTRUCTIONS,
+                options,
             )
         };
         let count = refs.len();

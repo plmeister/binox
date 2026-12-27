@@ -1,15 +1,28 @@
-//! Shared application state: the list of open documents and which one is
-//! active. Owned by the workspace root, observed by every side panel.
+//! Shared application state: open workspaces, which workspace is shown in the
+//! main window, and their lightweight metadata. Owned by the application
+//! manager, observed by the workspace list and workspace shells.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::dock::PanelId;
 use gpui_kit::*;
 
-use crate::disasm::Arch;
-use crate::file_panel::{DocMeta, FilePanel};
+use crate::disasm::{Arch, DisasmOptions};
+use crate::document::DocumentMeta;
 
-pub struct DocEntry {
+/// Which kind of center panel is active in a workspace. Kept in shared state
+/// so panels can report activation/removal without re-entering the workspace
+/// entity while it is being updated by the dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelSlot {
+    Hex,
+    Disasm,
+    Strings,
+    Map,
+}
+
+#[derive(Clone)]
+pub struct WorkspaceEntry {
     pub id: u64,
     pub name: SharedString,
     pub path: Option<PathBuf>,
@@ -18,39 +31,47 @@ pub struct DocEntry {
     pub cursor: u64,
     pub selection: Option<(u64, u64)>,
     pub owned_bytes: u64,
-    pub panel_id: PanelId,
-    pub panel: Entity<FilePanel>,
+    pub popped: bool,
+    pub active_hex: Option<PanelId>,
+    pub active_disasm: Option<PanelId>,
+    pub active_strings: Option<PanelId>,
+    pub active_map: Option<PanelId>,
+}
+
+impl WorkspaceEntry {
+    pub fn active_slot(&self, slot: PanelSlot) -> Option<PanelId> {
+        match slot {
+            PanelSlot::Hex => self.active_hex,
+            PanelSlot::Disasm => self.active_disasm,
+            PanelSlot::Strings => self.active_strings,
+            PanelSlot::Map => self.active_map,
+        }
+    }
 }
 
 pub struct AppModel {
-    pub docs: Vec<DocEntry>,
+    pub workspaces: Vec<WorkspaceEntry>,
+    /// Workspace currently shown in the main window.
     pub active: Option<u64>,
     pub status: SharedString,
     pub recent: Vec<PathBuf>,
-    /// Architecture selected in the disassembly tab.
+    /// Architecture selected in disassembly tabs.
     pub disasm_arch: Arch,
-    /// Panel id of the disassembly tab currently on screen, if any. File tabs
-    /// clear it whenever they become active.
-    pub active_disasm: Option<PanelId>,
-    /// Panel id of the Strings explorer tab currently on screen, if any.
-    pub active_strings: Option<PanelId>,
-    /// Panel id of the Byte Map / Entropy tab currently on screen, if any.
-    pub active_map: Option<PanelId>,
+    /// Renderer options shared by new disassembly tabs.
+    pub disasm_options: DisasmOptions,
     next_id: u64,
 }
 
 impl AppModel {
     pub fn new() -> Self {
         Self {
-            docs: Vec::new(),
+            workspaces: Vec::new(),
             active: None,
             status: "Ready — open a file with the path bar or start typing in the hex view."
                 .into(),
             recent: Vec::new(),
             disasm_arch: Arch::default(),
-            active_disasm: None,
-            active_strings: None,
-            active_map: None,
+            disasm_options: DisasmOptions::default(),
             next_id: 1,
         }
     }
@@ -61,63 +82,131 @@ impl AppModel {
         id
     }
 
-    pub fn register_doc(&mut self, meta: DocMeta, panel: Entity<FilePanel>) {
-        let panel_id = PanelId::from(panel.entity_id());
-        self.docs.push(DocEntry {
+    pub fn register_workspace(&mut self, meta: DocumentMeta) {
+        self.workspaces.push(WorkspaceEntry {
             id: meta.id,
             name: meta.name,
             path: meta.path,
             dirty: meta.dirty,
             len: meta.len,
-            cursor: meta.cursor,
-            selection: meta.selection,
+            cursor: 0,
+            selection: None,
             owned_bytes: meta.owned_bytes,
-            panel_id,
-            panel,
+            popped: false,
+            active_hex: None,
+            active_disasm: None,
+            active_strings: None,
+            active_map: None,
         });
         if self.active.is_none() {
             self.active = Some(meta.id);
         }
     }
 
-    pub fn update_doc(&mut self, meta: DocMeta) {
-        let Some(entry) = self.docs.iter_mut().find(|entry| entry.id == meta.id) else {
+    pub fn update_workspace_document(&mut self, meta: DocumentMeta) {
+        let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == meta.id) else {
             return;
         };
         entry.name = meta.name;
         entry.path = meta.path;
         entry.dirty = meta.dirty;
         entry.len = meta.len;
-        entry.cursor = meta.cursor;
-        entry.selection = meta.selection;
         entry.owned_bytes = meta.owned_bytes;
     }
 
-    pub fn remove_doc(&mut self, id: u64) {
-        self.docs.retain(|entry| entry.id != id);
+    pub fn update_workspace_view(
+        &mut self,
+        id: u64,
+        cursor: u64,
+        selection: Option<(u64, u64)>,
+        owned_bytes: u64,
+    ) {
+        let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        entry.cursor = cursor;
+        entry.selection = selection;
+        entry.owned_bytes = owned_bytes;
+    }
+
+    pub fn remove_workspace(&mut self, id: u64) {
+        self.workspaces.retain(|entry| entry.id != id);
         if self.active == Some(id) {
-            self.active = self.docs.last().map(|entry| entry.id);
+            self.active = self
+                .workspaces
+                .iter()
+                .find(|entry| !entry.popped)
+                .or_else(|| self.workspaces.last())
+                .map(|entry| entry.id);
         }
     }
 
     pub fn set_active(&mut self, id: u64) {
-        if self.docs.iter().any(|entry| entry.id == id) {
+        if self.workspaces.iter().any(|entry| entry.id == id) {
             self.active = Some(id);
         }
     }
 
-    pub fn doc(&self, id: u64) -> Option<&DocEntry> {
-        self.docs.iter().find(|entry| entry.id == id)
+    pub fn workspace(&self, id: u64) -> Option<&WorkspaceEntry> {
+        self.workspaces.iter().find(|entry| entry.id == id)
     }
 
-    pub fn active_doc(&self) -> Option<&DocEntry> {
-        self.active.and_then(|id| self.doc(id))
+    pub fn active_workspace_entry(&self) -> Option<&WorkspaceEntry> {
+        self.active.and_then(|id| self.workspace(id))
     }
 
-    pub fn find_by_path(&self, path: &Path) -> Option<&DocEntry> {
-        self.docs
+    pub fn find_by_path(&self, path: &Path) -> Option<&WorkspaceEntry> {
+        self.workspaces
             .iter()
             .find(|entry| entry.path.as_deref() == Some(path))
+    }
+
+    pub fn set_popped(&mut self, id: u64, popped: bool) {
+        if let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == id) {
+            entry.popped = popped;
+            if popped && self.active == Some(id) {
+                self.active = self
+                    .workspaces
+                    .iter()
+                    .find(|e| e.id != id && !e.popped)
+                    .map(|e| e.id);
+            }
+        }
+    }
+
+    /// Mark `panel_id` as the active center panel of `slot` in a workspace.
+    pub fn set_active_panel(&mut self, workspace_id: u64, slot: PanelSlot, panel_id: PanelId) {
+        let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == workspace_id) else {
+            return;
+        };
+        // The center dock shows one tab at a time, so exactly one slot is
+        // marked active for a workspace.
+        entry.active_hex = None;
+        entry.active_disasm = None;
+        entry.active_strings = None;
+        entry.active_map = None;
+        match slot {
+            PanelSlot::Hex => entry.active_hex = Some(panel_id),
+            PanelSlot::Disasm => entry.active_disasm = Some(panel_id),
+            PanelSlot::Strings => entry.active_strings = Some(panel_id),
+            PanelSlot::Map => entry.active_map = Some(panel_id),
+        }
+    }
+
+    /// Clear a slot's active marker if it still points at `panel_id`.
+    pub fn clear_active_panel(&mut self, workspace_id: u64, slot: PanelSlot, panel_id: PanelId) {
+        let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == workspace_id) else {
+            return;
+        };
+        let field = match slot {
+            PanelSlot::Hex => &mut entry.active_hex,
+            PanelSlot::Disasm => &mut entry.active_disasm,
+            PanelSlot::Strings => &mut entry.active_strings,
+            PanelSlot::Map => &mut entry.active_map,
+        };
+        if *field == Some(panel_id) {
+            *field = None;
+        }
     }
 
     pub fn push_recent(&mut self, path: PathBuf) {

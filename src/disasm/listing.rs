@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::annotations::{Annotations, Location};
 use crate::binary::Symbol;
 
-use super::{Arch, Instruction, InstructionExt, disassemble};
+use super::{Arch, DisasmOptions, Instruction, InstructionExt};
 
 #[derive(Clone, Debug)]
 pub struct ListingRow {
@@ -46,6 +46,27 @@ pub fn build(
     build_with_symbols(arch, bytes, address, max_instructions, annotations, &[])
 }
 
+/// Build a listing for `bytes` mapped at `address` with explicit rendering
+/// options, without binary symbols.
+pub fn build_with_options(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    max_instructions: usize,
+    annotations: &Annotations,
+    options: DisasmOptions,
+) -> Result<Listing, String> {
+    build_with_symbols_and_options(
+        arch,
+        bytes,
+        address,
+        max_instructions,
+        annotations,
+        &[],
+        options,
+    )
+}
+
 /// Build a listing for `bytes` mapped at `address`, using binary symbols as
 /// labels (user annotations still override them).
 pub fn build_with_symbols(
@@ -56,7 +77,29 @@ pub fn build_with_symbols(
     annotations: &Annotations,
     symbols: &[Symbol],
 ) -> Result<Listing, String> {
-    let instructions = disassemble(arch, bytes, address, max_instructions)?;
+    build_with_symbols_and_options(
+        arch,
+        bytes,
+        address,
+        max_instructions,
+        annotations,
+        symbols,
+        DisasmOptions::default(),
+    )
+}
+
+/// Build a symbol-aware listing with explicit rendering options.
+pub fn build_with_symbols_and_options(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    max_instructions: usize,
+    annotations: &Annotations,
+    symbols: &[Symbol],
+    options: DisasmOptions,
+) -> Result<Listing, String> {
+    let instructions =
+        super::disassemble_with_options(arch, bytes, address, max_instructions, options)?;
     let end = address.saturating_add(bytes.len() as u64);
 
     // First pass: collect in-range branch/call targets.
@@ -162,6 +205,7 @@ pub(crate) fn branch_target(instruction: &Instruction) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disasm::disassemble;
 
     #[test]
     fn branch_targets_get_auto_labels_and_user_labels_override() {

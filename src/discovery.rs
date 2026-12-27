@@ -12,7 +12,7 @@ use inst_model::Instruction;
 
 use crate::binary::{self, BinaryInfo, Section, SymbolKind};
 use crate::buffer::DocumentBuffer;
-use crate::disasm::{self, Arch};
+use crate::disasm::{self, Arch, DisasmOptions};
 
 /// Maximum bytes decoded per executable section (mirrors console analysis).
 const MAX_SECTION_BYTES: u64 = 8 * 1024 * 1024;
@@ -63,7 +63,24 @@ pub fn discover(
     buffer: &DocumentBuffer,
     max_instructions: usize,
 ) -> Option<DiscoveryResult> {
-    if max_instructions == 0 || matches!(arch, Arch::Clr | Arch::Jvm) {
+    discover_with_options(
+        arch,
+        info,
+        buffer,
+        max_instructions,
+        DisasmOptions::default(),
+    )
+}
+
+/// Like [`discover`], with explicit instruction rendering options.
+pub fn discover_with_options(
+    arch: Arch,
+    info: Option<&BinaryInfo>,
+    buffer: &DocumentBuffer,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Option<DiscoveryResult> {
+    if max_instructions == 0 || matches!(arch, Arch::Clr | Arch::Jvm | Arch::Wasm) {
         return None;
     }
     let sections = executable_sections(info, buffer.len());
@@ -140,7 +157,8 @@ pub fn discover(
         if bytes.is_empty() {
             return None;
         }
-        let mut decoded = disasm::disassemble(arch, &bytes, address, 1).ok()?;
+        let mut decoded =
+            disasm::disassemble_with_options(arch, &bytes, address, 1, options).ok()?;
         let instruction = decoded.pop()?;
         if instruction.size == 0
             || address.checked_add(instruction.size as u64)? > range.end
@@ -193,6 +211,14 @@ mod tests {
             .iter()
             .map(InstructionExt::address_u64)
             .collect()
+    }
+
+    #[test]
+    fn bytecode_architectures_are_not_native_recursive_discovery() {
+        let buffer = buffer_with(&[0x01, 0x41, 0x00, 0x0B]);
+        assert!(discover(Arch::Clr, None, &buffer, 100).is_none());
+        assert!(discover(Arch::Jvm, None, &buffer, 100).is_none());
+        assert!(discover(Arch::Wasm, None, &buffer, 100).is_none());
     }
 
     #[test]

@@ -4,19 +4,27 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::{ElementExt as _, Scrollbar, ScrollbarHandle, ScrollbarMode};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, scroll::ScrollableElement as _, v_flex};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelId};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex};
 use gpui_kit::*;
 
-use crate::app_model::AppModel;
-use crate::buffer::DocumentBuffer;
+use crate::app_model::{AppModel, PanelSlot};
+use crate::document::Document;
 use crate::theme;
-use crate::util::display_name;
+use crate::workspace_view::Workspace;
 
 const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 28.0;
+/// Resolution of the document overview bitmap rendered beside the scrollbar.
+const OVERVIEW_PIXELS_W: usize = 32;
+const OVERVIEW_PIXELS_H: usize = 256;
+/// Width of the overview strip. The right margin leaves room for the 16px
+/// GPUI scrollbar that overlays this column.
+const OVERVIEW_DISPLAY_WIDTH: f32 = 40.0;
+const SCROLLBAR_GUTTER: f32 = 16.0;
 
 /// Row width and byte grouping of the hex grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -190,19 +198,6 @@ pub enum FocusCol {
     Ascii,
 }
 
-/// Lightweight metadata mirrored into [`AppModel`] on every change.
-#[derive(Clone, Debug)]
-pub struct DocMeta {
-    pub id: u64,
-    pub name: SharedString,
-    pub path: Option<PathBuf>,
-    pub dirty: bool,
-    pub len: u64,
-    pub cursor: u64,
-    pub selection: Option<(u64, u64)>,
-    pub owned_bytes: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndianTab {
     Little,
@@ -212,10 +207,15 @@ pub enum EndianTab {
 pub struct FilePanel {
     pub id: u64,
     app: WeakEntity<AppModel>,
+    workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    buffer: DocumentBuffer,
-    pub path: Option<PathBuf>,
+    /// Shared document state owned by the workspace.
+    doc: Entity<Document>,
+    /// Lightweight cached document metadata kept in sync via `doc`.
     name: SharedString,
+    path: Option<PathBuf>,
+    dirty: bool,
+    len: u64,
     pub cursor: u64,
     pub anchor: Option<u64>,
     pub scroll_row: u64,
@@ -225,39 +225,53 @@ pub struct FilePanel {
     layout: HexLayout,
     scrollbar: HexScrollHandle,
     view_height: f32,
+    /// Cached narrow bitmap overview of the whole document.
+    overview: Option<Arc<RenderImage>>,
+    /// Window-space bounds of the overview strip, captured during prepaint.
+    overview_bounds: Option<Bounds<Pixels>>,
+    /// True while the pointer is dragging on the overview strip.
+    overview_dragging: bool,
     pub cursor_endian: EndianTab,
-    /// Cached binary-container metadata for address conversion/goto helpers.
-    pub binary_info: Option<crate::binary::BinaryInfo>,
+    _doc_subscription: Subscription,
 }
 
 impl FilePanel {
     pub fn new(
         id: u64,
-        buffer: DocumentBuffer,
-        path: Option<PathBuf>,
+        doc: Entity<Document>,
         layout: HexLayout,
         app: WeakEntity<AppModel>,
+        workspace: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name: SharedString = match &path {
-            Some(path) => display_name(path).into(),
-            None => format!("untitled-{id}").into(),
+        let doc_subscription = cx.observe(&doc, |this, doc, cx| {
+            let doc = doc.read(cx);
+            this.name = doc.name.clone();
+            this.path = doc.path.clone();
+            this.dirty = doc.buffer.is_dirty();
+            this.len = doc.buffer.len();
+            this.overview = None;
+            cx.notify();
+        });
+        let (name, path, dirty, len) = {
+            let doc = doc.read(cx);
+            (
+                doc.name.clone(),
+                doc.path.clone(),
+                doc.buffer.is_dirty(),
+                doc.buffer.len(),
+            )
         };
-        let mut binary_info = crate::binary::parse_file(buffer.len(), &|off, len| {
-            buffer.slice(off, len)
-        })
-        .ok()
-        .flatten();
-        if let Some(info) = binary_info.as_mut() {
-            crate::binary::attach_sibling_pdb(info, path.as_deref());
-        }
         Self {
             id,
             app,
+            workspace,
             focus_handle: cx.focus_handle(),
-            buffer,
-            path,
+            doc,
             name,
+            path,
+            dirty,
+            len,
             cursor: 0,
             anchor: None,
             scroll_row: 0,
@@ -266,90 +280,22 @@ impl FilePanel {
             layout,
             scrollbar: HexScrollHandle::new(),
             view_height: 640.0,
+            overview: None,
+            overview_bounds: None,
+            overview_dragging: false,
             cursor_endian: EndianTab::Little,
-            binary_info,
+            _doc_subscription: doc_subscription,
         }
     }
 
-    fn render_cursor_data(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let cursor = self.cursor;
-        let bytes = self.buffer.slice(cursor, 8);
-        let rows = crate::decode::decode_table(&bytes);
-        let tab = self.cursor_endian;
-
-        let filtered_rows: Vec<_> = rows.into_iter().filter(|r| {
-            if r.format == "u8" || r.format == "i8" {
-                true
-            } else if tab == EndianTab::Little {
-                r.format.contains("LE")
-            } else {
-                r.format.contains("BE")
-            }
-        }).collect();
-
-        let weak = cx.entity().downgrade();
-
-        let tabs = h_flex()
-            .gap_1()
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .font_semibold()
-                    .text_color(rgb(theme::FAINT))
-                    .child("DATA AT CURSOR"),
-            )
-            .child(
-                (if tab == EndianTab::Little {
-                    Button::new("endian-le").xsmall().primary()
-                } else {
-                    Button::new("endian-le").xsmall().ghost()
-                })
-                .label("LE")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cursor_endian = EndianTab::Little;
-                    cx.notify();
-                })),
-            )
-            .child(
-                (if tab == EndianTab::Big {
-                    Button::new("endian-be").xsmall().primary()
-                } else {
-                    Button::new("endian-be").xsmall().ghost()
-                })
-                .label("BE")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cursor_endian = EndianTab::Big;
-                    cx.notify();
-                })),
-            );
-
-        let mut table_div = v_flex().gap_1().w_full();
-        for row in filtered_rows {
-            table_div = table_div.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .text_size(px(10.0))
-                    .child(div().w(px(55.0)).text_color(rgb(theme::ACCENT)).child(row.format))
-                    .child(div().w(px(110.0)).text_color(rgb(theme::TEXT)).child(row.decimal))
-                    .child(div().w(px(130.0)).text_color(rgb(theme::SUCCESS)).child(row.hex))
-                    .child(div().flex_1().text_color(rgb(theme::MUTED)).child(row.oct)),
-            );
-        }
-
-        v_flex()
-            .w_full()
-            .p_2()
-            .bg(rgb(theme::PANEL_BG))
-            .border_t_1()
-            .border_color(rgb(theme::BORDER))
-            .gap_2()
-            .child(tabs)
-            .child(div().max_h(px(120.0)).overflow_scrollbar().child(table_div))
-            .into_any_element()
+    /// The shared document this view edits.
+    pub fn document(&self) -> &Entity<Document> {
+        &self.doc
     }
 
+    pub fn doc_id(&self) -> u64 {
+        self.id
+    }
 
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
@@ -375,7 +321,7 @@ impl FilePanel {
         self.scroll_row = (top_byte / bpr).min(self.max_scroll_row());
         self.cursor = self.cursor.min(self.max_cursor());
         if let Some(anchor) = self.anchor {
-            self.anchor = if self.buffer.is_empty() {
+            self.anchor = if self.len == 0 {
                 None
             } else {
                 Some(anchor.min(self.max_cursor()))
@@ -393,44 +339,31 @@ impl FilePanel {
         self.layout.bytes_per_row()
     }
 
-    pub fn buffer(&self) -> &DocumentBuffer {
-        &self.buffer
-    }
-
     /// Normalized selection as `(start, end)` with `end` exclusive.
     pub fn selection(&self) -> Option<(u64, u64)> {
         let anchor = self.anchor?;
-        if self.buffer.is_empty() || anchor == self.cursor {
+        if self.len == 0 || anchor == self.cursor {
             return None;
         }
-        let len = self.buffer.len();
+        let len = self.len;
         let a = anchor.min(len - 1);
         let c = self.cursor.min(len - 1);
         Some((a.min(c), a.max(c) + 1))
     }
 
-    pub fn doc_meta(&self) -> DocMeta {
-        DocMeta {
-            id: self.id,
-            name: self.name.clone(),
-            path: self.path.clone(),
-            dirty: self.buffer.is_dirty(),
-            len: self.buffer.len(),
-            cursor: self.cursor,
-            selection: self.selection(),
-            owned_bytes: self.buffer.owned_bytes(),
-        }
-    }
-
-    /// Push metadata to the shared model so the tab bar, files list and
-    /// inspector stay in sync.
+    /// Push view cursor/selection metadata into the shared workspace model.
     pub fn publish(&self, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        let meta = self.doc_meta();
+        let id = self.id;
+        let cursor = self.cursor;
+        let selection = self.selection();
+        let owned_bytes = self.doc.read(cx).buffer.owned_bytes();
+        let meta = self.doc.read(cx).meta();
         app.update(cx, |app, cx| {
-            app.update_doc(meta);
+            app.update_workspace_document(meta);
+            app.update_workspace_view(id, cursor, selection, owned_bytes);
             cx.notify();
         });
     }
@@ -441,10 +374,7 @@ impl FilePanel {
     }
 
     fn total_rows(&self) -> u64 {
-        self.buffer
-            .len()
-            .div_ceil(self.bytes_per_row())
-            .max(1)
+        self.len.div_ceil(self.bytes_per_row()).max(1)
     }
 
     fn max_scroll_row(&self) -> u64 {
@@ -452,14 +382,14 @@ impl FilePanel {
     }
 
     fn max_cursor(&self) -> u64 {
-        self.buffer.len().saturating_sub(1)
+        self.len.saturating_sub(1)
     }
 
     fn clamp_state(&mut self) {
         let max_cursor = self.max_cursor();
         self.cursor = self.cursor.min(max_cursor);
         if let Some(anchor) = self.anchor {
-            self.anchor = if self.buffer.is_empty() {
+            self.anchor = if self.len == 0 {
                 None
             } else {
                 Some(anchor.min(max_cursor))
@@ -490,7 +420,7 @@ impl FilePanel {
     fn move_cursor(&mut self, target: u64, extend: bool, cx: &mut Context<Self>) {
         let target = target.min(self.max_cursor());
         if extend {
-            if self.anchor.is_none() && !self.buffer.is_empty() {
+            if self.anchor.is_none() && !self.len == 0 {
                 self.anchor = Some(self.cursor);
             }
         } else {
@@ -528,7 +458,7 @@ impl FilePanel {
         window.focus(&self.focus_handle, cx);
         let offset = offset.min(self.max_cursor());
         if extend {
-            if self.anchor.is_none() && !self.buffer.is_empty() {
+            if self.anchor.is_none() && !self.len == 0 {
                 self.anchor = Some(self.cursor);
             }
         } else {
@@ -543,10 +473,154 @@ impl FilePanel {
     }
 
     /// Jump to an absolute offset. Empty buffers reject every offset.
+    /// Build the narrow bitmap outline of the document if it is missing.
+    /// Each pixel averages a slice of the file in row-major order, matching
+    /// the Byte Map's value mode but only `OVERVIEW_PIXELS_W` columns wide.
+    fn ensure_overview(&mut self, cx: &mut Context<Self>) {
+        if self.overview.is_some() || self.len == 0 {
+            return;
+        }
+        let image = {
+            let doc = self.doc.read(cx);
+            build_overview_image(&doc.buffer)
+        };
+        self.overview = image.map(Arc::new);
+    }
+
+    /// Jump the viewport (and cursor) to the file position under a click on
+    /// the overview strip. `ratio` is the vertical position within the strip.
+    fn jump_overview(&mut self, ratio: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.len == 0 {
+            return;
+        }
+        let total_rows = self.total_rows();
+        let visible = self.visible_rows();
+        let target_row = ((ratio.clamp(0.0, 1.0) * total_rows as f32).floor() as u64)
+            .min(total_rows.saturating_sub(1));
+        self.scroll_row = target_row
+            .saturating_sub(visible / 2)
+            .min(self.max_scroll_row());
+        let bpr = self.bytes_per_row();
+        self.cursor = target_row.saturating_mul(bpr).min(self.max_cursor());
+        self.anchor = None;
+        self.nibble = None;
+        self.focus_col = FocusCol::Hex;
+        window.focus(&self.focus_handle, cx);
+        self.publish(cx);
+        cx.notify();
+    }
+
+    fn overview_ratio(&self, position: Point<Pixels>) -> Option<f32> {
+        let bounds = self.overview_bounds?;
+        let height = f32::from(bounds.size.height);
+        if height <= 0.0 {
+            return None;
+        }
+        Some(((f32::from(position.y) - f32::from(bounds.origin.y)) / height).clamp(0.0, 1.0))
+    }
+
+    fn click_overview(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.overview_dragging = true;
+        let Some(ratio) = self.overview_ratio(ev.position) else {
+            return;
+        };
+        self.jump_overview(ratio, window, cx);
+    }
+
+    fn drag_overview(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.overview_dragging {
+            return;
+        }
+        if !ev.dragging() {
+            self.overview_dragging = false;
+            return;
+        }
+        let Some(ratio) = self.overview_ratio(ev.position) else {
+            return;
+        };
+        self.jump_overview(ratio, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn stop_overview_drag(&mut self) {
+        self.overview_dragging = false;
+    }
+
+    fn render_overview(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(image) = self.overview.clone() else {
+            return div()
+                .w(px(OVERVIEW_DISPLAY_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .into_any_element();
+        };
+        let total_rows = self.total_rows().max(1) as f32;
+        let visible_rows = self.visible_rows() as f32;
+        let visible_ratio = (visible_rows / total_rows).clamp(0.0, 1.0);
+        let top_ratio = (self.scroll_row as f32 / total_rows).clamp(0.0, 1.0 - visible_ratio);
+        let this = cx.entity().downgrade();
+        div()
+            .w(px(OVERVIEW_DISPLAY_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .mr(px(SCROLLBAR_GUTTER))
+            .border_l_1()
+            .border_color(rgb(theme::HEX_BORDER))
+            .child(
+                div()
+                    .id("hex-overview")
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .on_prepaint(move |bounds, _window, cx| {
+                        let _ = this.update(cx, |panel, _| {
+                            panel.overview_bounds = Some(bounds);
+                        });
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::click_overview),
+                    )
+                    .on_mouse_move(cx.listener(Self::drag_overview))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
+                            this.stop_overview_drag();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
+                            this.stop_overview_drag();
+                        }),
+                    )
+                    .child(
+                        img(ImageSource::Render(image))
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Fill),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(relative(top_ratio))
+                            .h(relative(visible_ratio))
+                            .min_h(px(4.0))
+                            .bg(rgba(0x7AA2F733))
+                            .border_1()
+                            .border_color(rgba(0x7AA2F7CC)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Human-readable address for the cursor (VA/RVA/section) when the
     /// document is a recognised binary format.
-    pub fn cursor_address_text(&self) -> Option<String> {
-        let info = self.binary_info.as_ref()?;
+    pub fn cursor_address_text(&self, cx: &App) -> Option<String> {
+        let info = self.doc.read(cx).binary_info.clone()?;
         let described = info.describe_offset_with_base(self.cursor, None)?;
         let mut parts = Vec::new();
         if let Some(va) = described.va {
@@ -563,7 +637,8 @@ impl FilePanel {
 
     /// Resolve a go-to input: a plain file offset, `va:`, `rva:`, `file:`,
     /// a symbol/import name, or a `func:`/`fn:`/`method:` function name.
-    pub fn resolve_goto(&self, raw: &str) -> Result<u64, String> {
+    pub fn resolve_goto(&self, cx: &App, raw: &str) -> Result<u64, String> {
+        let info = self.doc.read(cx).binary_info.clone();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("Enter an offset, address (va:/rva:) or symbol/function name".into());
@@ -594,8 +669,7 @@ impl FilePanel {
         match spec.as_deref() {
             Some("file" | "f" | "off" | "offset") => crate::util::parse_offset(rest),
             Some("va" | "v") => {
-                let info = self
-                    .binary_info
+                let info = info
                     .as_ref()
                     .ok_or_else(|| "No recognised binary format for VA lookup".to_string())?;
                 let value = crate::util::parse_offset(rest)?;
@@ -604,8 +678,7 @@ impl FilePanel {
                     .ok_or_else(|| format!("VA {value:#x} is not inside a mapped section"))
             }
             Some("rva" | "r") => {
-                let info = self
-                    .binary_info
+                let info = info
                     .as_ref()
                     .ok_or_else(|| "No recognised binary format for RVA lookup".to_string())?;
                 let value = crate::util::parse_offset(rest)?;
@@ -613,16 +686,14 @@ impl FilePanel {
                     .ok_or_else(|| format!("RVA {value:#x} is not inside a mapped section"))
             }
             Some("func" | "fn" | "method") => {
-                let info = self
-                    .binary_info
+                let info = info
                     .as_ref()
                     .ok_or_else(|| "No recognised binary format for function lookup".to_string())?;
                 resolve_code_name(info, rest, true)?
                     .ok_or_else(|| format!("No function matches '{rest}'"))
             }
             Some("sym" | "symbol") => {
-                let info = self
-                    .binary_info
+                let info = info
                     .as_ref()
                     .ok_or_else(|| "No recognised binary format for symbol lookup".to_string())?;
                 resolve_code_name(info, rest, false)?
@@ -631,7 +702,7 @@ impl FilePanel {
             _ => match crate::util::parse_offset(trimmed) {
                 Ok(offset) => Ok(offset),
                 Err(parse_err) => {
-                    let Some(info) = self.binary_info.as_ref() else {
+                    let Some(info) = info.as_ref() else {
                         return Err(parse_err);
                     };
                     resolve_code_name(info, trimmed, false)?.ok_or_else(|| {
@@ -643,14 +714,14 @@ impl FilePanel {
     }
 
     pub fn goto_offset(&mut self, offset: u64, cx: &mut Context<Self>) -> Result<(), String> {
-        if self.buffer.is_empty() {
+        if self.len == 0 {
             return Err("The file is empty; there is no offset to jump to".to_string());
         }
-        if offset >= self.buffer.len() {
+        if offset >= self.len {
             return Err(format!(
                 "Offset {} is past the end of the file (last offset {})",
                 crate::util::hex_offset(offset),
-                crate::util::hex_offset(self.buffer.len() - 1)
+                crate::util::hex_offset(self.len - 1)
             ));
         }
         self.anchor = None;
@@ -665,7 +736,7 @@ impl FilePanel {
     /// Select a byte range (start + length), used when jumping from the
     /// Strings explorer. The range is normalized and clamped to the buffer.
     pub fn select_range(&mut self, start: u64, length: u64, cx: &mut Context<Self>) {
-        let len = self.buffer.len();
+        let len = self.len;
         if len == 0 {
             return;
         }
@@ -688,9 +759,13 @@ impl FilePanel {
             .selection()
             .map(|(_, end)| end)
             .unwrap_or_else(|| self.cursor.saturating_add(1))
-            .min(self.buffer.len());
-        let (start, length) = crate::search::find_next(&self.buffer, needles, from)?;
-        let len = self.buffer.len();
+            .min(self.len);
+        let found = {
+            let doc = self.doc.read(cx);
+            crate::search::find_next(&doc.buffer, needles, from)
+        };
+        let (start, length) = found?;
+        let len = self.len;
         let end = start.saturating_add(length as u64).min(len);
         self.cursor = start;
         self.anchor = (end > start + 1).then_some(end - 1);
@@ -708,9 +783,15 @@ impl FilePanel {
         data: &[u8],
         cx: &mut Context<Self>,
     ) -> Result<usize, String> {
-        let changed = self
-            .buffer
-            .overwrite(offset, data)
+        let doc = self.doc.clone();
+        let changed = doc
+            .update(cx, |doc, cx| {
+                let result = doc.buffer.overwrite(offset, data);
+                if result.is_ok() {
+                    cx.notify();
+                }
+                result
+            })
             .map_err(|err| err.to_string())?;
         self.anchor = None;
         self.nibble = None;
@@ -723,7 +804,7 @@ impl FilePanel {
     /// Find the next occurrence of `needle`, wrapping around the file. A hit
     /// selects every matched byte with the cursor on the first one.
     pub fn find_pattern(&mut self, needle: &[u8], cx: &mut Context<Self>) -> bool {
-        let len = self.buffer.len();
+        let len = self.len;
         if needle.is_empty() || needle.len() as u64 > len {
             return false;
         }
@@ -732,13 +813,16 @@ impl FilePanel {
             .map(|(_, end)| end)
             .unwrap_or_else(|| self.cursor.saturating_add(1))
             .min(len);
-        let hit = self.buffer.find(needle, from).or_else(|| {
-            if from == 0 {
-                None
-            } else {
-                self.buffer.find(needle, 0).filter(|&at| at < from)
-            }
-        });
+        let hit = {
+            let doc = self.doc.read(cx);
+            doc.buffer.find(needle, from).or_else(|| {
+                if from == 0 {
+                    None
+                } else {
+                    doc.buffer.find(needle, 0).filter(|&at| at < from)
+                }
+            })
+        };
         let Some(start) = hit else {
             return false;
         };
@@ -755,14 +839,16 @@ impl FilePanel {
 
     /// Insert a zero byte at the cursor (or at offset 0 in an empty file).
     pub fn insert_zero(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let offset = if self.buffer.is_empty() {
+        let offset = if self.len == 0 {
             0
         } else {
             self.cursor
         };
-        self.buffer
-            .insert(offset, &[0])
-            .map_err(|err| err.to_string())?;
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            let _ = doc.buffer.insert(offset, &[0]);
+            cx.notify();
+        });
         self.cursor = offset;
         self.anchor = None;
         self.nibble = None;
@@ -774,13 +860,15 @@ impl FilePanel {
 
     /// Delete the byte at the cursor.
     pub fn delete_at_cursor(&mut self, cx: &mut Context<Self>) -> Result<bool, String> {
-        if self.buffer.is_empty() {
+        if self.len == 0 {
             return Ok(false);
         }
         let offset = self.cursor;
-        self.buffer
-            .delete(offset, 1)
-            .map_err(|err| err.to_string())?;
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            let _ = doc.buffer.delete(offset, 1);
+            cx.notify();
+        });
         self.anchor = None;
         self.nibble = None;
         self.clamp_state();
@@ -790,7 +878,14 @@ impl FilePanel {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.buffer.undo() {
+        let doc = self.doc.clone();
+        if !doc.update(cx, |doc, cx| {
+            let changed = doc.buffer.undo();
+            if changed {
+                cx.notify();
+            }
+            changed
+        }) {
             return false;
         }
         self.anchor = None;
@@ -802,7 +897,14 @@ impl FilePanel {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.buffer.redo() {
+        let doc = self.doc.clone();
+        if !doc.update(cx, |doc, cx| {
+            let changed = doc.buffer.redo();
+            if changed {
+                cx.notify();
+            }
+            changed
+        }) {
             return false;
         }
         self.anchor = None;
@@ -815,36 +917,64 @@ impl FilePanel {
 
     /// Save to `path`, then update the display name and dirty state.
     pub fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<u64, String> {
-        let written = self.buffer.save(&path).map_err(|err| err.to_string())?;
-        self.name = display_name(&path).into();
-        self.path = Some(path);
+        let doc = self.doc.clone();
+        let written = doc.update(cx, |doc, cx| {
+            let result = doc.save_to(path);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        })?;
+        let doc = self.doc.read(cx);
+        self.name = doc.name.clone();
+        self.path = doc.path.clone();
+        self.dirty = doc.buffer.is_dirty();
+        self.len = doc.buffer.len();
         self.publish(cx);
         cx.notify();
         Ok(written)
     }
 
     fn type_hex_digit(&mut self, digit: u8, cx: &mut Context<Self>) {
-        if self.buffer.is_empty() {
-            let value = digit << 4;
-            if self.buffer.insert(0, &[value]).is_ok() {
-                self.cursor = 0;
-                self.anchor = None;
-                self.nibble = Some(digit);
-            }
-        } else {
-            let current = self.buffer.read_byte(self.cursor).unwrap_or(0);
-            if let Some(high) = self.nibble.take() {
-                let value = (high << 4) | digit;
-                if self.buffer.write_byte(self.cursor, value).is_ok() {
-                    self.anchor = None;
-                    self.cursor = (self.cursor + 1).min(self.max_cursor());
+        let mut inserted = false;
+        let mut wrote = false;
+        let cursor = self.cursor;
+        let pending_nibble = self.nibble;
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            if doc.buffer.len() == 0 {
+                let value = digit << 4;
+                if doc.buffer.insert(0, &[value]).is_ok() {
+                    inserted = true;
                 }
             } else {
-                let value = (current & 0x0F) | (digit << 4);
-                if self.buffer.write_byte(self.cursor, value).is_ok() {
-                    self.anchor = None;
-                    self.nibble = Some(digit);
+                let current = doc.buffer.read_byte(cursor).unwrap_or(0);
+                if let Some(high) = pending_nibble {
+                    let value = (high << 4) | digit;
+                    if doc.buffer.write_byte(cursor, value).is_ok() {
+                        wrote = true;
+                    }
+                } else {
+                    let value = (current & 0x0F) | (digit << 4);
+                    if doc.buffer.write_byte(cursor, value).is_ok() {
+                        wrote = true;
+                    }
                 }
+            }
+            cx.notify();
+        });
+        if inserted {
+            self.cursor = 0;
+            self.anchor = None;
+            self.nibble = Some(digit);
+        } else if wrote {
+            if let Some(high) = self.nibble.take() {
+                let _ = high;
+                self.anchor = None;
+                self.cursor = (self.cursor + 1).min(self.max_cursor());
+            } else {
+                self.anchor = None;
+                self.nibble = Some(digit);
             }
         }
         self.ensure_cursor_visible();
@@ -853,11 +983,23 @@ impl FilePanel {
     }
 
     fn type_ascii(&mut self, byte: u8, cx: &mut Context<Self>) {
-        if self.buffer.is_empty() {
-            let _ = self.buffer.insert(0, &[byte]);
+        let cursor = self.cursor;
+        let len = self.len;
+        let mut inserted = false;
+        let mut wrote = false;
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            if len == 0 {
+                inserted = doc.buffer.insert(0, &[byte]).is_ok();
+            } else {
+                wrote = doc.buffer.write_byte(cursor, byte).is_ok();
+            }
+            cx.notify();
+        });
+        if inserted {
             self.cursor = 0;
             self.anchor = None;
-        } else if self.buffer.write_byte(self.cursor, byte).is_ok() {
+        } else if wrote {
             self.anchor = None;
             self.cursor = (self.cursor + 1).min(self.max_cursor());
         }
@@ -1050,12 +1192,12 @@ impl FilePanel {
         let layout = self.layout;
         let bpr = layout.bytes_per_row();
         let group = layout.group_size();
-        let len = self.buffer.len();
+        let len = self.len;
         let row_base = row_index * bpr;
         if row_base >= len {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         }
-        let bytes = self.buffer.slice(row_base, bpr as usize);
+        let bytes = self.doc.read(cx).buffer.slice(row_base, bpr as usize);
         let selection = self.selection();
         let mono = cx.theme().mono_font_family.clone();
 
@@ -1226,24 +1368,22 @@ impl BasePanel for FilePanel {
     }
 
     fn closable(&self, cx: &App) -> bool {
-        // Keep at least one tab open, and refuse to discard unsaved edits from
-        // the tab strip's close button. The toolbar Close button asks first.
+        // Keep at least one tab per workspace, and refuse to discard unsaved
+        // edits from the tab strip's close button. Close asks first.
         let more_than_one = self
-            .app
+            .workspace
             .upgrade()
-            .is_some_and(|app| app.read(cx).docs.len() > 1);
-        more_than_one && !self.buffer.is_dirty()
+            .is_some_and(|ws| ws.read(cx).center_tab_count(cx) > 1);
+        more_than_one && !self.dirty
     }
 
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if active {
             if let Some(app) = self.app.upgrade() {
                 let id = self.id;
+                let panel_id = PanelId::from(cx.entity().entity_id());
                 app.update(cx, |app, cx| {
-                    app.set_active(id);
-                    app.active_disasm = None;
-                    app.active_strings = None;
-                    app.active_map = None;
+                    app.set_active_panel(id, PanelSlot::Hex, panel_id);
                     cx.notify();
                 });
             }
@@ -1253,8 +1393,9 @@ impl BasePanel for FilePanel {
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(app) = self.app.upgrade() {
             let id = self.id;
+            let panel_id = PanelId::from(cx.entity().entity_id());
             app.update(cx, |app, cx| {
-                app.remove_doc(id);
+                app.clear_active_panel(id, PanelSlot::Hex, panel_id);
                 cx.notify();
             });
         }
@@ -1267,7 +1408,7 @@ impl Panel for FilePanel {
     }
 
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let dirty = self.buffer.is_dirty();
+        let dirty = self.dirty;
         h_flex()
             .gap_1p5()
             .items_center()
@@ -1297,7 +1438,7 @@ impl Panel for FilePanel {
 
 impl Render for FilePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let len = self.buffer.len();
+        let len = self.len;
         // Apply any pixel offset dragged on the scrollbar since the last frame.
         if let Some(row) = self
             .scrollbar
@@ -1318,6 +1459,8 @@ impl Render for FilePanel {
             viewport_height,
             total_rows as f32 * ROW_HEIGHT,
         );
+        self.ensure_overview(cx);
+        let overview = self.render_overview(cx);
         let mono = cx.theme().mono_font_family.clone();
 
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
@@ -1401,7 +1544,24 @@ impl Render for FilePanel {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(body),
+                            )
+                            .child(overview),
+                    )
                     .child(
                         Scrollbar::vertical(&self.scrollbar)
                             .id("hex-scrollbar")
@@ -1409,10 +1569,61 @@ impl Render for FilePanel {
                             .viewport_from_layout(),
                     ),
             )
-            .child(self.render_cursor_data(cx))
     }
 }
 
+
+/// Build a small RGBA bitmap summarising the whole document. Pixels are laid
+/// out row-major, each averaging the bytes mapped to that cell.
+fn build_overview_image(buffer: &crate::buffer::DocumentBuffer) -> Option<RenderImage> {
+    let len = buffer.len();
+    if len == 0 {
+        return None;
+    }
+    let cells = OVERVIEW_PIXELS_W * OVERVIEW_PIXELS_H;
+    let mut rgba = Vec::with_capacity(cells * 4);
+    for cell in 0..cells {
+        let start = ((len as u128 * cell as u128) / cells as u128) as u64;
+        let end = ((len as u128 * (cell + 1) as u128) / cells as u128) as u64;
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        if end > start {
+            let span = end - start;
+            if span <= 64 {
+                let bytes = buffer.slice(start, span as usize);
+                for byte in bytes {
+                    sum += byte as u64;
+                    count += 1;
+                }
+            } else {
+                for i in 0..64u64 {
+                    let offset = start + span * i / 64;
+                    if let Some(byte) = buffer.read_byte(offset) {
+                        sum += byte as u64;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            // Empty rounding cells blend into the editor background.
+            rgba.extend_from_slice(&[0x0D, 0x11, 0x19, 255]);
+        } else {
+            let value = (sum / count) as u8;
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    // GPUI image frames expect BGRA bytes.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(
+        OVERVIEW_PIXELS_W as u32,
+        OVERVIEW_PIXELS_H as u32,
+        rgba,
+    )?;
+    Some(RenderImage::new(vec![image::Frame::new(image)]))
+}
 
 fn stored_to_file_offset(info: &crate::binary::BinaryInfo, address: u64) -> Option<u64> {
     if let Some(offset) = info.describe_address(address).offset {

@@ -19,13 +19,13 @@ use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app_model::AppModel;
+use crate::app_model::{AppModel, PanelSlot};
 use crate::binary::{self, BinaryFormat};
-use crate::file_panel::FilePanel;
+use crate::document::Document;
 use crate::heatmap::{self, Heatmap, MapMode, RegionClass, IMAGE_WIDTH};
 use crate::theme;
 use crate::util::human_size;
-use crate::workspace::Binox;
+use crate::workspace_view::Workspace;
 
 /// Bytes read from the start of the document for a heatmap.
 const MAP_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -66,9 +66,9 @@ pub struct MapPanel {
     focus_handle: FocusHandle,
     doc_id: u64,
     doc_name: SharedString,
-    file_panel: WeakEntity<FilePanel>,
+    doc: Entity<Document>,
     app: Entity<AppModel>,
-    root: WeakEntity<Binox>,
+    root: WeakEntity<Workspace>,
     kind: MapKind,
     mode: MapMode,
     window: usize,
@@ -78,18 +78,23 @@ pub struct MapPanel {
     scroll: ScrollHandle,
     status: SharedString,
     error: Option<String>,
+    _doc_subscription: Subscription,
 }
 
 impl MapPanel {
     pub fn new(
         kind: MapKind,
-        doc_id: u64,
-        file_panel: Entity<FilePanel>,
+        doc: Entity<Document>,
         app: Entity<AppModel>,
-        root: WeakEntity<Binox>,
+        root: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let doc_name = file_panel.read(cx).doc_meta().name;
+        let doc_id = doc.read(cx).id;
+        let doc_name = doc.read(cx).name.clone();
+        let doc_sub = cx.observe(&doc, |this, doc, cx| {
+            this.doc_name = doc.read(cx).name.clone();
+            cx.notify();
+        });
         let mode = match kind {
             MapKind::ByteMap => MapMode::Value,
             MapKind::Entropy => MapMode::Entropy,
@@ -98,7 +103,7 @@ impl MapPanel {
             focus_handle: cx.focus_handle(),
             doc_id,
             doc_name,
-            file_panel: file_panel.downgrade(),
+            doc,
             app,
             root,
             kind,
@@ -110,6 +115,7 @@ impl MapPanel {
             scroll: ScrollHandle::new(),
             status: "Scanning…".into(),
             error: None,
+            _doc_subscription: doc_sub,
         };
         this.rebuild(cx);
         this
@@ -134,12 +140,8 @@ impl MapPanel {
     }
 
     fn rebuild_inner(&mut self, cx: &mut Context<Self>) -> Result<(), ()> {
-        let Some(panel) = self.file_panel.upgrade() else {
-            self.error = Some("The source document is closed".into());
-            return Err(());
-        };
-        let panel_ref = panel.read(cx);
-        let buffer = panel_ref.buffer();
+        let doc = self.doc.read(cx);
+        let buffer = &doc.buffer;
         let len = buffer.len();
         if len == 0 {
             self.heatmap = None;
@@ -338,10 +340,9 @@ impl BasePanel for MapPanel {
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if active {
             let panel_id = PanelId::from(cx.entity().entity_id());
+            let doc_id = self.doc_id;
             self.app.update(cx, |app, cx| {
-                app.active_map = Some(panel_id);
-                app.active_disasm = None;
-                app.active_strings = None;
+                app.set_active_panel(doc_id, PanelSlot::Map, panel_id);
                 cx.notify();
             });
         }
@@ -349,10 +350,9 @@ impl BasePanel for MapPanel {
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let panel_id = PanelId::from(cx.entity().entity_id());
+        let doc_id = self.doc_id;
         self.app.update(cx, |app, cx| {
-            if app.active_map == Some(panel_id) {
-                app.active_map = None;
-            }
+            app.clear_active_panel(doc_id, PanelSlot::Map, panel_id);
             cx.notify();
         });
     }

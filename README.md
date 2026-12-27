@@ -25,12 +25,29 @@ you actually view or change, not to file size.
 - **Atomic streaming save** — pieces are streamed to a temporary file in the
   destination directory, flushed, synced, and renamed into place. The original
   mmap stays valid, and the destination is never left half-written.
-- **Multi-tab center workspace** powered by GPUI Kit's dock system. Tabs can be
-  reordered/dragged, and the center group is never left empty.
-- **Dockable panels**
-  - **Files** (left) — open tabs with dirty dot, size, and path; click to switch.
-  - **Tools** (bottom) — Go to offset (decimal or `0x` hex), find next hex
-    pattern (wrapping search), insert `0x00`, delete byte, undo, redo, save.
+- **Workspaces** — the left sidebar lists one workspace per open file (name,
+  path, dirty dot, pop-out state). Selecting a workspace shows only its
+  document and its views; other workspaces stay alive in the background.
+  **Pop** moves a workspace into its own top-level window and **Dock** brings
+  it back; closing a dirty workspace asks before discarding changes.
+- **Multiple views per workspace** — a workspace owns one shared document and
+  can show several hex views and several disassembly views at the same time
+  (connected to the same undoable buffer), plus Strings, Byte Map and Entropy
+  tabs. Use **New Hex View** / **New Disassembly View** in the **File** menu
+  to add more.
+- **Dockable panels** powered by GPUI Kit's dock system
+  - **Workspaces** (left sidebar) — replace the old Files panel; each entry
+    has Pop/Dock and Close controls.
+  - **Tools** (bottom) — Go to offset (decimal or `0x` hex, `va:`/`rva:`/`file:`
+    or symbol), find next pattern, insert `0x00`, delete byte, undo, redo, save.
+  - **Data at cursor** (bottom, closable) — decoded integers/floats at the
+    active hex view's cursor with little/big-endian toggle. It is a regular
+    dock tab, not a fixed footer inside the hex view; close it or reopen it
+    from **File → Data at Cursor Panel**.
+  - **Navigator** (optional right dock) — Functions, Symbols and Imports for
+    the workspace's document, opened on demand from **File → Navigator Panel**,
+    the top-bar **Navigator** button or `Ctrl+B`; click a row to jump the
+    workspace to that address. No navigator is created until requested.
 - **Search** — hex pattern input such as `DE AD BE EF`, `deadbeef`, or
   `0xDEADBEEF`; searches forward from the cursor/selection and wraps once.
 - **Virtualized rendering** — only visible rows are built per frame; mouse
@@ -39,18 +56,39 @@ you actually view or change, not to file size.
   invoke the platform file picker (XDG desktop portal on Linux). Files
   dropped from the desktop onto the window open as new tabs (or switch to
   their existing tab); dropped folders are skipped.
-- **Disassembly tab** — click **Disasm** (or press `Ctrl+D`) to open a
-  center-dock disassembly tab for the active file. ELF32/64 and PE32/PE32+
-  section tables are parsed (random-access reads, so huge files are not
+- **Disassembly views** — click **Disasm** (or press `Ctrl+D`) to open a
+  center-dock disassembly view for the active workspace; use **New
+  Disassembly View** in the **File** menu for an independent second view.
+  ELF32/64, PE32/PE32+, Mach-O (32/64, thin/FAT), WASM, CLR and JVM class
+  metadata are parsed (random-access reads for ELF/PE, so huge files are not
   loaded); executable sections are listed first. Pick a section and an
-  architecture (`x86-16/32/64`, `ARM`, `Thumb`, `ARM64`) to decode it in full
-  (Capstone, x86 in Intel syntax). Branch targets inside the region get
-  automatic `loc_<ADDR>` labels; select a row to attach a persistent label,
-  usage note and/or free-form tags, stored beside the original file as
-  `<file>.binox.json` and re-loaded next time. Operands that reference a
-  scanned string show its value inline beside the instruction. Non-executable
-  sections can be shown with **All N sections**; plain files fall back to a
-  `(raw file)` section. The listing has a vertical scrollbar.
+  architecture (`x86-16/32/64`, `ARM`, `Thumb`, `ARM64`, `RV32`, `RV64`, `CLR`,
+  `JVM`, `WASM`) to decode it through the common `inst-model` instruction
+  layer (`inst-decoders`, x86 in Intel syntax). ARM/Thumb renderer aliases are
+  configurable: by default stack operations show as `push`/`pop`; switch
+  **Disassembly → ARM push/pop aliases** off (or use `--arm-stm` / console
+  `syntax arm stm`) to show the original `stmfd sp!`/`ldmfd sp!` forms. Branch targets inside the
+  region get automatic `loc_<ADDR>` labels; select a row to attach a
+  persistent label, usage note and/or free-form tags, stored beside the
+  original file as `<file>.binox.json` and re-loaded next time. Operands that
+  reference a scanned string show its value inline beside the instruction.
+  Non-executable sections can be shown with **All N sections**; plain files
+  fall back to a `(raw file)` section. The listing has a vertical scrollbar.
+- **CFG graph and architecture-independent analysis** — `inst-analysis`
+  derives function boundaries, CFG blocks/edges, call graphs, xrefs, stack
+  depth, categories, constant values, density heatmaps and recursive-descent
+  discovery from common-model facts only. The CFG graph opens in its own tab
+  beside the assembly listing, laying out function-level basic blocks as
+  cards linked by branch/fallthrough edges, with callers, depth and collapse
+  controls in the Disassembly menu. Branch and call snippets name their target
+  block (`block #N`) or function (`fn name`), and hovering a block highlights
+  the incoming edges that lead to it.
+- **Symbols, DWARF and PDBs** — symbol tables, imports, DWARF `.debug_*`/
+  Mach-O `__DWARF` and portable PDB data (including sibling `.pdb` files)
+  enrich function names and source file:line mappings; demangling covers
+  Itanium C++, MSVC and Rust names. The optional Navigator lists
+  Functions/Symbols/Imports; source lines and clickable branch/call targets
+  navigate within the workspace.
 - **Strings explorer** — scan the active document for printable ASCII,
   UTF-8, UTF-16LE, and UTF-16BE runs (minimum length is configurable). A
   virtualized table lists file offset, encoding, byte length, semantic tags,
@@ -71,12 +109,20 @@ you actually view or change, not to file size.
 - **Entropy visualisation** — entropy is a separate tab (not a byte-map mode)
   using the same renderer with selectable window sizes from 16 to 1024 bytes,
   a live mean/min/max bits-per-byte readout and a scrollable image.
-- **Top bar** — path field and Open dialog button, New / Save / Save As /
-  Close buttons, layout selector (`8` / `16` / `32`), **Disasm**,
-  **Strings**, **Map**, **Entropy**, and active document name. The layout
-  applies to all open tabs and new tabs in the session.
-- **Status bar** — dock toggles, status messages, cursor offset, file length,
-  saved/unsaved state, undo depth, overlay size and piece count.
+- **Top bar** — path field and Open dialog button, **File** and
+  **Disassembly** application menus, New / Save / Save As / Close buttons,
+  layout selector (`8` / `16` / `32`), **Disasm**, **Strings**, **Map**,
+  **Entropy**, **Navigator**, and active document name. The File menu holds
+  workspace/document commands plus New Hex View, New Disassembly View,
+  Strings, Byte Map, Entropy, Navigator Panel, Data at Cursor Panel and
+  pop-out/dock commands; the Disassembly menu holds the section list,
+  architecture selector, ARM push/pop alias switch, Listing / CFG Graph tab
+  switch, analysis overlays and graph options. The layout applies to all hex
+  views in the workspace.
+- **Status bar** — Navigator and bottom-dock toggles, status messages,
+  cursor offset, file length, saved/unsaved state, cursor VA/RVA/section,
+  undo depth, overlay size and piece count. Decoded data at the cursor lives
+  in the dockable Data at cursor panel instead.
 
 ## Build and run
 
@@ -112,11 +158,12 @@ DISPLAY=:0 cargo run --release
 | `Ctrl+O` | Open the native file picker |
 | `Ctrl+S` | Save active document (untitled: saves to the path bar path) |
 | `Ctrl+Shift+S` | Save As to the path bar path |
-| `Ctrl+W` | Close active tab (asks before discarding unsaved changes) |
-| `Ctrl+D` | Open (or focus) the disassembly tab for the active file |
+| `Ctrl+W` | Close the active view tab, or close the workspace (asks before discarding unsaved changes) |
+| `Ctrl+D` | Open (or focus) a disassembly view for the active workspace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo / redo |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
-| `Ctrl+B` / `Ctrl+J` | Toggle Files / Tools panels |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous workspace |
+| `Ctrl+B` | Toggle the optional Navigator panel |
+| `Ctrl+J` | Toggle the bottom dock (Tools / Data at cursor) |
 
 ### Hex editor (when the hex view has focus)
 
@@ -147,35 +194,63 @@ to insert a new byte at the cursor.
 - **Opening a file**: click **Open** or press `Ctrl+O` to use the native file
   picker, drop files from a file manager onto the window, or type an absolute
   path, a `~/` path, a path relative to the working directory, or a quoted
-  path containing spaces into the top path field and press `Enter`. Already-open
-  paths switch to their existing tab. Files can also be passed on the command
-  line.
+  path containing spaces into the top path field and press `Enter`. Each file
+  opens in its own workspace; an already-open path activates its existing
+  workspace instead. Files can also be passed on the command line.
+- **Workspaces and pop-out windows**: the left **WORKSPACES** sidebar lists
+  every open document. Click a row to show it in the main window; use **Pop**
+  to move it into a separate top-level window with its own dock layout
+  intact, and **Dock** (or closing the window) to bring it back. Only the
+  selected non-popped workspace is rendered in the main content area.
+- **Document overview**: each hex view shows a narrow 2D bitmap outline of
+  the whole file between the byte grid and the scrollbar, with the visible
+  row range highlighted. Click or drag anywhere on it to scrub the viewport and
+  cursor to that part of the file.
+- **Multiple views**: **File → New Hex View** adds another hex view sharing
+  the workspace's document (each view has its own cursor/selection);
+  **File → New Disassembly View** adds a second disassembly listing tab.
+  **Disassembly → CFG Graph** opens the graph in its own tab next to the
+  listing (clicking a graph block jumps back to the listing at that block).
+  Edits in any hex view update the shared undoable buffer and every panel.
+- **Optional panels**: **Navigator** opens the Functions/Symbols/Imports
+  panel in the right dock on demand (button, menu or `Ctrl+B`). **Data at
+  cursor** lives in the bottom dock as a closable panel; if closed, reopen it
+  with **File → Data at Cursor Panel**. Both can be dragged/docked like other
+  dock panels.
 - **Changing layout**: click `8`, `16`, or `32` in the **LAYOUT** group on the
   top bar. Row scroll position is preserved by byte offset and the toolbar
   highlights the active layout.
 - **Saving an untitled document**: enter a destination path in the top path
   field and press `Ctrl+S` (or click **Save** / **Save As**).
-- **Unsaved changes**: the tab title shows an amber dot, the toolbar button
-  reads `Save*`, and closing a dirty tab opens a confirmation dialog.
+- **Unsaved changes**: the workspace row and tab title show a dirty indicator,
+  the toolbar button reads `Save*`, and closing a dirty workspace opens a
+  confirmation dialog.
 - **Find hex**: enter hex bytes in the Tools panel and press `Enter`; matches
   wrap around the file. The matched bytes are selected and the cursor moves to
   the start of the match.
 - **Go to offset**: accepts decimal (`4096`) or hex (`0x1000`), underscores
   ignored.
-- **Disassembly**: the **Disasm** button or `Ctrl+D` opens a tab for the
-  active document. The header shows the detected format, section buttons
-  (click **All N sections** to reveal non-code sections too), and the
-  architecture buttons with the SIMD extension list for the selected ISA.
-  Click any instruction row to select it; the **ANNOTATE** inputs then edit
-  that address's label, note and comma-separated tags. **Apply** saves the
-  sidecar and re-renders the listing so every branch targeting the address
-  shows the label, both at the location (label column) and at each
+- **Disassembly**: the **Disasm** button or `Ctrl+D` opens a view for the
+  active workspace's document. The compact header keeps only the annotation editor,
+  references list, status line and legend; its options live in the top bar's
+  **Disassembly** menu instead of always-visible header rows. From that menu
+  choose the section (code sections plus non-code sections), the architecture
+  (with each ISA's SIMD extension list), Listing or CFG Graph tabs, **ARM
+  push/pop aliases** (off shows `stmfd sp!`/`ldmfd sp!` instead of
+  `push`/`pop`; 16-bit Thumb push/pop remain as-is), analysis overlays
+  (categories, stack depth, functions, source, density), and graph options
+  (depth, include callers, collapse all listings), or **Reload sections**. The CFG graph tab shows branch targets as block or function
+  names; hover a block to highlight its incoming edges and click it to jump to
+  the listing. Click any instruction row to select it; the **ANNOTATE** inputs
+  then edit that address's label, note and comma-separated tags. **Apply**
+  saves the sidecar and re-renders the listing so every branch targeting the
+  address shows the label, both at the location (label column) and at each
   referencing instruction (`→ label`). Empty label/note fields clear those
   entries; an empty tags field clears the tags. Instructions whose operands
-  reference a scanned string show it inline as `; "value"`. **Reload** re-reads
-  sections/bytes from the document, and **Hex tab** returns to the source
-  tab. Each row shows address (with `◀n` when `n` instructions reference it),
-  label, raw bytes, mnemonic + operands, and note.
+  reference a scanned string show it inline as `; "value"`. **Hex tab**
+  returns to the source tab. Each row shows address (with `◀n` when `n`
+  instructions reference it), label, raw bytes, mnemonic + operands, and
+  note.
 - **References**: selecting an instruction highlights its branch target and
   any instructions that branch to the selected address in a separate colour
   (see the legend under the annotate row). The **REFERENCES TO …** row lists
@@ -213,21 +288,29 @@ to insert a new byte at the cursor.
 src/
   main.rs        — window bootstrap, CLI arguments (`--console`, `--disasm`,
                    `--strings`, `--map`, `--entropy`), module wiring
-  workspace.rs   — Binox root: top bar, dock area, status bar, actions,
-                   document lifecycle, save/open/close flows, disassembly /
-                   strings / map tabs
+  workspace.rs   — root `Binox`: workspace sidebar, pop-out top-level windows,
+                   global actions/keybindings, open/save/close routing
+  workspace_view.rs — per-workspace `Workspace` entity: top bar and app menus,
+                   its own DockArea/DockSkin, views, optional panels, status
+  document.rs    — shared `Document` (buffer, path/name, parsed BinaryInfo)
+                   owned by one workspace and observed by all its views
+  app_model.rs   — `AppModel`: workspace entries/metadata, active workspace,
+                   active panel slots, status, recents, selected disasm arch
   buffer.rs      — DocumentBuffer: mmap + piece table + undo/redo + save + find
   buffer/pieces.rs — PieceTable, EditKind, UndoEntry (storage model)
   file_panel.rs  — FilePanel: virtualized hex/ASCII grid, keyboard handling,
                    cursor/selection/nibble state; implements the dock Panel
-  disasm_panel.rs — DisasmPanel center tab: section/arch state, string index
+  disasm_panel.rs — DisasmPanel center view: section/arch state, string index
                    for inline operand references, listing rebuild
   disasm_panel/actions.rs — row selection, annotation apply, cross-section
                    scan and cross-reference jump actions
   disasm_panel/editor.rs — annotation inputs (label/note/tags) and references
                    row rendering
-  disasm_panel/render.rs — header controls, virtualized instruction listing
+  disasm_panel/render.rs — compact header, virtualized instruction listing
                    and selection/reference highlighting
+  disasm_panel/graph.rs — separate-tab function-level CFG/call graph backed by
+                   `inst_analysis::CallGraph`, layered layout, block cards,
+                   target labels on branch snippets and hover edge highlighting
   xrefs.rs       — StringIndex (offset ↔ virtual-address lookup, operand
                    resolution) and executable-section code-reference scan
   strings.rs     — string scanner (ASCII/UTF-8/UTF-16LE/BE), hit model and
@@ -246,31 +329,41 @@ src/
   map_panel.rs   — MapPanel center tab for Byte Map / Entropy views: mode
                    and window state, document reads and image creation
   map_panel/render.rs — controls, legends, status and the scrollable image
-  app_model.rs   — AppModel: Vec<DocEntry>, active doc, status, recents,
-                   selected disasm arch / active disassembly, strings and map
-                   tab ids
-  panels.rs      — shared panel helpers
-  panels/files_panel.rs    — FilesPanel (left dock)
-  panels/tools_panel.rs    — ToolsPanel (bottom dock)
-  binary/        — ELF (`elf.rs`) and PE (`pe.rs`) section-table parsers with
-                   a random-access reader (`parse_file`), shared section model
-                   and a raw-file pseudo-section fallback
+  panels.rs      — shared panel helpers and dock panel plumbing
+  panels/symbols_panel.rs — optional Navigator (Functions/Imports/Symbols)
+  panels/tools_panel.rs — Tools panel (goto, find, edit, save actions)
+  panels/cursor_data_panel.rs — closable Data at cursor decode table panel
+  binary/        — ELF (`elf.rs`), PE (`pe.rs`), Mach-O (`macho.rs`), WASM
+                   (`wasm.rs`), CLR (`clr.rs`), JVM (`java.rs`), DWARF
+                   (`dwarf.rs`) and portable PDB (`pdb.rs`) parsers behind a
+                   random-access reader (`parse_file`); symbols/imports,
+                   address-space helpers (`BinaryInfo::describe_address*`)
   annotations.rs — label/note/tag store keyed by Location (virtual address or
                    file offset); loads/saves the `<file>.binox.json`
                    sidecar atomically
   decode.rs      — data-format decode table (integers + floats) shared by UI/CLI
-  disasm/        — Capstone-backed disassembly model, one module per ISA:
-                   x86.rs, arm.rs, arm64.rs (+ SIMD extension metadata)
-  disasm/listing.rs — listing builder: auto branch-target labels + user labels
+  discover.rs    — recursive-descent function discovery adapter
+  source_map.rs  — source file/line lookup shared by DWARF and PDB views
+  disasm/        — application dispatch over `inst-decoders` and listing
+                   builder (`listing.rs`); architectures in `x86.rs`,
+                   `arm.rs`, `arm64.rs`, `riscv.rs`, `clr.rs`, `jvm.rs`,
+                   `wasm.rs` (+ SIMD extension metadata)
   console.rs     — text-mode REPL (`--console`) over the same model
   util.rs        — size/offset formatting, path resolution, pattern parsing
   theme.rs       — fixed dark palette for the hex grid and chrome
+crates/
+  inst-model/    — common `Instruction`/`Operand`/`Address` model
+  decoders/      — `inst-decoders`: x86, ARM/Thumb, AArch64, RISC-V, CLR,
+                   JVM and WASM decoders mapped into `inst-model`
+  analysis/      — `inst-analysis`: effects, stack, CFG, references, dataflow,
+                   call graph, classification, constants, compare, discovery
 ```
 
-Model and view are separate: `buffer.rs`/`buffer/pieces.rs`, `app_model.rs`,
-`decode.rs`, `binary/`, `annotations.rs`, and `disasm/` hold state, parsing
-and decoding with no GPUI imports, so the GPUI workspace/panels and the
-console REPL drive the same code.
+Model and view are separate: `buffer.rs`/`buffer/pieces.rs`, `document.rs`,
+`app_model.rs`, `decode.rs`, `binary/`, `annotations.rs`, and `disasm/` hold
+state, parsing and decoding with no GPUI imports, so the GPUI workspace/panels
+and the console REPL drive the same code. Analyses consume only common-model
+facts and never architecture-specific mnemonics.
 
 ### Storage design (`buffer.rs`)
 
@@ -300,13 +393,29 @@ so the overlay does not accumulate across saves.
 
 ### UI design
 
-The workspace uses GPUI Kit's `DockSkin`/`DockArea`. The center group holds one
-`FilePanel` per open document; the left/bottom docks hold `FilesPanel` and
-`ToolsPanel` (all non-closable and collapsible).
+Each workspace is an `Entity<Workspace>` that owns one shared `Entity<Document>`
+and its own GPUI Kit `DockSkin`/`DockArea` (with a unique dock id). The main
+window root (`Binox`) renders the workspace sidebar and only the active
+non-popped `Workspace`; popping a workspace opens its existing entity in a
+separate top-level window via `gpui_kit::open_window`, and docking back closes
+that window without rebuilding the dock layout or dropping views. The workspace
+sidebar lists every workspace's name, path, dirty state and popped state, with
+click-to-activate, Pop/Dock and Close controls.
 
-`AppModel` is a shared `Entity` owned by the root. Each `FilePanel` holds a
-`WeakEntity<AppModel>` and publishes a `DocMeta` snapshot (name, path, dirty,
-length, cursor, selection, owned bytes) after every change. The side panel
+A workspace's dock starts with a center `FilePanel` and a collapsible bottom
+dock holding `ToolsPanel` and the closable `CursorDataPanel`. The Navigator
+(`SymbolsPanel`) is created lazily and added to the right dock the first time
+it is requested; `Data at cursor` can be closed and reopened from the File
+menu. All dock panels expose the standard close/move/drag behaviour; editing
+actions dispatch to the workspace's shared `Document`. Multiple hex views and
+multiple disassembly views coexist in the center dock and all observe the same
+document, while per-view state (cursor, selection, chosen section, layout)
+stays local.
+
+`AppModel` is a shared `Entity` owned by `Binox`. Each `Document` mirrors its
+metadata (name, path, dirty, length, owned bytes) into `AppModel` through the
+owning workspace, and each panel records which panel id is active for its
+slot; panels refresh by observing `Document`/`AppModel`. The workspace sidebar
 observes `AppModel` and stays in sync.
 
 Only visible hex rows are rendered. `HexLayout` defines 8, 16, and 32
@@ -323,56 +432,74 @@ document.
 
 ```
 binox> open /path/to/file.bin
+binox> info
 binox> inspect 0 16
 binox> hex 0 32
 binox> disasm x86-64 0 16
+binox> analyze arm64
+binox> discover arm64
 binox> quit
 ```
 
-Commands: `open <path>`, `inspect [offset] [count]` (data-format table), `hex
-[offset] [count]` (hex dump), `disasm <arch> [offset] [count]` (Capstone),
-and `help`.
+Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
+`analyze <arch>`, `discover <arch>`, `info`, `symbols [filter]`,
+`imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
+`search text|utf16|utf16le|utf16be|hex|imm|refs ...`,
+`patch <offset> <hex>`, `nop <arch> <offset> [len]`, `save [path]`,
+`find`, `syntax [arm aliases|stm]`, `json [on|off]` and `help`.
+`--script <file>` and `--exec "<cmd>; ..."` run commands without a prompt;
+`--arm-stm` starts with ARM `stmfd`/`ldmfd` syntax instead of `push`/`pop`;
+`--json` (global or per-command) emits compact
+NDJSON objects, and failures are reported as
+`{"command":...,"ok":false,"error":...}`. Architecture names include
+`x86-16`, `x86-32`, `x86-64`, `arm`, `thumb`, `arm64`, `rv32`, `rv64`,
+`clr`, `jvm` and `wasm`.
 
 ## Disassembly
 
-The `src/disasm/` module wraps the Capstone engine and exposes one module per
-architecture: `x86` (x86-16/32/64, Intel syntax; MMX/SSE/AVX/AVX-512/FMA),
-`arm` (ARM + Thumb, NEON/VFP), and `arm64` (AArch64, NEON/SVE). Each
-architecture lists the SIMD/vector instruction sets it decodes
-(`Arch::simd_extensions`), and scalar plus SIMD encodings are unit-tested.
+`src/disasm/` is the application-facing dispatch and formatting layer over the
+standalone `inst-decoders` crate. It covers `x86` (x86-16/32/64, Intel syntax;
+MMX/SSE/AVX/AVX-512/FMA), `arm` (ARM + Thumb, NEON/VFP), `arm64` (AArch64,
+NEON/SVE), `riscv` (RV32/RV64), `clr` (CIL bytecode), `jvm` (class-file
+bytecode) and `wasm` (core + 0xFC misc/bulk-memory, 0xFD SIMD, 0xFE atomics,
+0xFB GC families). Each architecture lists the SIMD/vector instruction sets it
+decodes (`Arch::simd_extensions`), and scalar plus SIMD encodings are
+unit-tested.
 
-`src/binary/` parses ELF32/ELF64 (little-/big-endian) and PE32/PE32+ section
-tables through random-access reads, so a disassembly tab can be opened on a
-large file without loading it. Executable sections (ELF `SHF_EXECINSTR`, PE
-`IMAGE_SCN_MEM_EXECUTE`/`CNT_CODE`) are offered first; each section is decoded
-linearly from its virtual address, capped at 8 MiB / 50,000 instructions per
-listing.
+`src/binary/` parses ELF32/ELF64, PE32/PE32+, Mach-O 32/64 (thin and FAT),
+WASM modules, CLR metadata and JVM class files, attaching DWARF or portable PDB
+debug info and symbols/imports where present. Section tables are read through a
+random-access callback so large files need not be loaded; executable sections
+are offered first and each section is decoded linearly, capped at 8 MiB /
+50,000 instructions per listing. The Disassembly menu selects the architecture
+and section; address resolution goes through `BinaryInfo::describe_address*`,
+so VA/RVA/file-offset mappings and image-base overrides are consistent across
+the status bar, goto bar, disassembly header and console.
 
 `src/disasm/listing.rs` builds the annotated view: in-range direct branch
 targets get automatic `loc_<ADDR>` labels, and user labels override them and
 are displayed at both the target and the referencing instruction. Labels,
 notes and tags live in `Annotations` (`src/annotations.rs`) keyed by
 `Location` — virtual addresses for disassembly, file offsets for strings —
-and are persisted atomically to `<file>.binox.json` beside the source
-file, so every reference to an annotated location shares it and annotations
-survive restarts. `src/xrefs.rs` builds a `StringIndex` that maps scanned
-strings to both their file offset and (when inside a mapped section) virtual
-address, resolves each instruction's operand references against it for
-inline display, and provides an explicit executable-section scan for
-Strings → Disassembly cross-references.
+and are persisted atomically to `<file>.binox.json` beside the source file,
+so every reference to an annotated location shares it and annotations survive
+restarts. `src/xrefs.rs` builds a `StringIndex` that maps scanned strings to
+both their file offset and (when inside a mapped section) virtual address,
+resolves each instruction's operand references against it for inline display,
+and provides an explicit executable-section scan for Strings → Disassembly
+cross-references.
 
-The panel also builds a reverse index from branch target to the rows that
-reference it. That index drives the `◀n` incoming-reference counts, the
-selection highlighting (target row and referring rows in a distinct colour),
-and the REFERENCES list, which can jump to any referring instruction. Because
-the reverse index only covers the decoded section, **Find all sections**
-explicitly decodes every other executable section and collects branches to
-the selected address, so references across `.text`/`.plt`/etc. can be found
-too.
+`inst-analysis` derives CFGs, functions, call graphs, xrefs, stack depth,
+categories, constants and recursive-descent discovery from `inst-model` facts
+only. The disassembly view also builds a reverse index from branch target to
+the rows that reference it: that index drives `◀n` incoming-reference counts,
+selection highlighting, and the REFERENCES list. **Find all sections** decodes
+the other executable sections to collect cross-section references.
 
-`binox --disasm <file>` opens the GUI with a disassembly tab already
-created for the file; the regular GUI uses the **Disasm** toolbar button or
-`Ctrl+D`.
+`binox --disasm <file>` opens the GUI with a disassembly view already created
+for the file (add `--arm-stm` to start with `stmfd`/`ldmfd`); the regular GUI
+uses the **Disasm** toolbar button or `Ctrl+D`.
+Other timer/startup tabs (`--strings`, `--map`, `--entropy`) work the same way.
 
 ## Limitations / not yet included
 
@@ -390,19 +517,22 @@ created for the file; the regular GUI uses the **Disasm** toolbar button or
 - **No file watching** — external changes to an open file are not detected.
 - **No encryption/compression or disk-backed undo** — undo records live in
   memory (proportional to edited bytes).
-- **Disassembly is linear** — no symbol table, relocation, or data-vs-code
-  analysis; branch targets are detected heuristically from operand text.
-  Only ELF and PE containers are parsed (other files decode as a single raw
-  section), and a listing is a snapshot until **Reload** is pressed.
-  **Find all sections** is synchronous and decodes each executable section
-  once, so it can take a moment on large binaries; indirect branches
-  (`call rax`, jump tables) are not resolved and therefore not indexed.
-  String↔code cross-references are heuristic: operand targets are parsed from
-  rendered instruction text (absolute `0x...` immediates and x86 RIP-relative
-  `[rip ± disp]` forms; decimal immediates and other base-register
-  displacements are not resolved). Inline referenced strings scan the first
-  32 MiB of the document; **Find in disassembly** caps each executable section
-  at 8 MiB / 50,000 instructions.
+- **Disassembly is section-linear at the top level** — the listing decodes a
+  chosen section linearly (recursive-descent discovery, symbols, CFG and call
+  graph refine function boundaries, but linear decoding still includes data
+  embedded in code). Only ELF, PE, Mach-O, WASM, CLR and JVM containers have
+  structured parsers; other files decode as a single raw section, and a
+  listing is a snapshot until **Reload** is pressed. **Find all sections** is
+  synchronous and decodes each executable section once, so it can take a
+  moment on large binaries. String↔code cross-references resolve operand
+  targets from model data; inline referenced strings scan the first 32 MiB of
+  the document, and **Find in disassembly** caps each executable section at
+  8 MiB / 50,000 instructions.
+- **No automatic architecture detection** — opening an ARM/AArch64/RISC-V/WASM
+  binary defaults to the last selected disassembly architecture (`x86-64` on
+  first launch); choose the architecture in the **Disassembly** menu or pass
+  it explicitly to console commands (`disasm arm64`, `analyze riscv64`, ...).
+  The cross-architecture samples under `samples/arch/` document the mapping.
 - **Annotations are sidecar-only** — labels, notes and tags are keyed by
   generalised locations in `<file>.binox.json` (`va:0x...` virtual
   addresses for disassembly, `off:0x...` file offsets for strings; legacy

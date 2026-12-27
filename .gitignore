@@ -2,3 +2,8 @@
 **/*.rs.bk
 *.swp
 .DS_Store
+
+# Sample build artifacts
+samples/c/sample_c
+samples/csharp/bin/
+samples/csharp/obj/

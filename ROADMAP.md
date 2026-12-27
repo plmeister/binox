@@ -83,7 +83,7 @@ independent of any particular architecture or view.
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
 - New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
-- Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM; managed bytecode addresses (`MethodOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
+- Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM, WASM; managed bytecode addresses (`MethodOffset`), WASM module file offsets (`FileOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
 
 ## Phase 6: General-Purpose Reverse-Engineering Toolkit
 
@@ -102,6 +102,8 @@ independent of any particular architecture or view.
 - [x] **Patch workflow from disassembly**: console `patch <offset> <hex>` / `nop <arch> <offset> [len]` / `save [path]` edit the undoable buffer and write patched copies; disassembly tab has NOP, Copy addr and Copy bytes actions (NOP fills per architecture) and reloads the section so listing and hex views stay synchronized (`src/patch.rs`).
 - [x] **Mach-O parser**: thin 32/64-bit LE/BE load commands, segments/sections, symbol table, function starts, `LC_MAIN`/dylib libraries, chained-fixup imports and FAT/FAT64 wrapper handling (`src/binary/macho.rs`).
 - [x] **WASM parser**: logical sections, types, imports/exports, function bodies (locals, code offsets/sizes), symbols and the custom `name` section; `info` reports module details and `symbols`/`imports` consume wasm entries (`src/binary/wasm.rs`).
+- [x] **WASM architecture**: hand-written LEB128 decoder for core plus `0xFC` misc/bulk-memory, `0xFD` SIMD, `0xFE` atomics and `0xFB` GC families emitting common-model stack facts; `wasm`/`webassembly` arch alias, `disasm wasm`, `analyze wasm` per-function module-body decoding with JSON metadata and `0x01` NOP patching (`crates/decoders/src/wasm.rs`, `src/disasm/wasm.rs`).
+- [x] **Cross-architecture sample corpus**: `samples/arch/sample.c` + `samples/build-arch.sh` cross-compile x86, x86-64, ARM, Thumb, AArch64, RISC-V 64 ELF executables (symbols + DWARF + musl imports) and a freestanding WASM module with `zig cc`, covering every native/bytecode architecture Binox decodes.
 
 ### Medium effort
 - [x] **DWARF parser** (`gimli`): functions, inlines and line tables for ELF `.debug_*` and Mach-O `__DWARF` sections; DWARF names enrich stripped symbols, `dwarf`/`info`/`analyze`/JSON surface files/functions/inlines/lines, and the disassembly listing shows source file:line (`src/binary/dwarf.rs`).
@@ -112,7 +114,7 @@ independent of any particular architecture or view.
 - [ ] **Call graph / CFG / xref GUI panels** backed by existing `inst-analysis` indexes.
 - [x] **Stack frame and signature summaries**: argument/local recovery from calling conventions and stack effects (tracked in `crates/analysis/src/stack.rs`).
 - [ ] **Triage heuristics**: section anomalies, packer/entropy signatures, import hashes, RTTI/type info.
-- [ ] **Expanded sample corpus** with build scripts and integration fixtures for every format/feature above.
+- [ ] **Expanded sample corpus** with build scripts and integration fixtures for every format/feature above (cross-architecture ELF/WASM samples are in `samples/arch/`).
 
 ### Later / hard
 - [ ] Type propagation and signature recovery across calls.

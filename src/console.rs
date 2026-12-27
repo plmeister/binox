@@ -9,8 +9,9 @@
 //! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
 //! - `analyze <arch> [max] [focus]` — recursively discover reachable code in
 //!   executable sections and run inst-analysis (classification, functions,
-//!   call graph, constants, CFG, xrefs, jump tables); PDB files print
-//!   documents/sequence points or native symbols
+//!   call graph, constants, CFG, xrefs, jump tables); CLR/JVM methods and WASM
+//!   module bodies decode from their metadata; PDB files print documents/
+//!   sequence points or native symbols
 //! - `discover <arch> [max]` — recursively discover functions and jump tables
 //! - `pdb` — show debug info/symbols for an open PDB file
 //! - `dwarf [summary|files|functions|inlines|lines] [filter]` — show DWARF debug info
@@ -39,7 +40,7 @@ use crate::binary;
 use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
 use crate::discovery;
-use crate::disasm::{self, InstructionExt};
+use crate::disasm::{self, DisasmOptions, InstructionExt};
 use crate::patch;
 use crate::search::{self, SearchMode};
 use inst_analysis::{
@@ -56,16 +57,19 @@ struct Console {
     json_now: bool,
     /// Optional rebased image base/load bias for address conversion commands.
     rebase: Option<u64>,
+    /// Instruction rendering options (ARM push/pop vs stm/ldm).
+    options: DisasmOptions,
 }
 
 impl Console {
-    fn new(json: bool) -> Self {
+    fn new(json: bool, options: DisasmOptions) -> Self {
         Self {
             buffer: None,
             path: None,
             json,
             json_now: json,
             rebase: None,
+            options,
         }
     }
 
@@ -261,7 +265,13 @@ impl Console {
             return;
         }
         let count = count.min((buffer.len() - offset) as usize);
-        match disasm::disassemble(arch, &buffer.slice(offset, count), offset, count) {
+        match disasm::disassemble_with_options(
+            arch,
+            &buffer.slice(offset, count),
+            offset,
+            count,
+            self.options,
+        ) {
             Ok(insns) => {
                 if self.json_now {
                     let instructions: Vec<Value> = insns
@@ -382,11 +392,12 @@ impl Console {
             }
             let mut methods_json = Vec::new();
             for method in &clr.methods {
-                let mut instructions = match disasm::disassemble(
+                let mut instructions = match disasm::disassemble_with_options(
                     disasm::Arch::Clr,
                     &method.il,
                     0,
                     max_instructions,
+                    self.options,
                 ) {
                     Ok(instructions) => instructions,
                     Err(err) => {
@@ -486,11 +497,12 @@ impl Console {
             }
             let mut methods_json = Vec::new();
             for method in &java.methods {
-                let mut instructions = match disasm::disassemble(
+                let mut instructions = match disasm::disassemble_with_options(
                     disasm::Arch::Jvm,
                     &method.code,
                     0,
                     max_instructions,
+                    self.options,
                 ) {
                     Ok(instructions) => instructions,
                     Err(err) => {
@@ -553,6 +565,147 @@ impl Console {
             return;
         }
 
+        // WebAssembly modules: decode each defined function body.
+        if arch == disasm::Arch::Wasm {
+            let Some(wasm) = info.as_ref().and_then(|info| info.wasm.as_ref()) else {
+                self.emit_fail("analyze", "File is not a WebAssembly module");
+                return;
+            };
+            if !json_mode {
+                let module = wasm.module_name.as_deref().unwrap_or("<unnamed>");
+                println!(
+                    "== WebAssembly module {module}: {} functions ({} imported) ==",
+                    wasm.functions.len(),
+                    wasm.imported_function_count
+                );
+            }
+            let function_names: BTreeMap<u32, String> = wasm
+                .functions
+                .iter()
+                .map(|function| {
+                    let name = function
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("wasm_func_{}", function.index));
+                    (function.index, name)
+                })
+                .collect();
+            let mut functions_json = Vec::new();
+            for function in &wasm.functions {
+                if function.imported {
+                    continue;
+                }
+                let (Some(code_offset), Some(code_size)) =
+                    (function.code_offset, function.code_size)
+                else {
+                    continue;
+                };
+                let display_name = function_names
+                    .get(&function.index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("wasm_func_{}", function.index));
+                let code = buffer.slice(code_offset, code_size);
+                let mut instructions = match disasm::disassemble_with_options(
+                    disasm::Arch::Wasm,
+                    &code,
+                    code_offset,
+                    max_instructions,
+                    self.options,
+                ) {
+                    Ok(instructions) => instructions,
+                    Err(err) => {
+                        if json_mode {
+                            functions_json.push(json!({
+                                "function_index": function.index,
+                                "name": display_name,
+                                "type_index": function.type_index,
+                                "code_offset": code_offset,
+                                "code_size": code_size,
+                                "error": err,
+                            }));
+                        } else {
+                            println!(
+                                "== {display_name} [func {} @ {code_offset:#x}]: disassembly failed: {err} ==",
+                                function.index
+                            );
+                        }
+                        continue;
+                    }
+                };
+                if instructions.is_empty() {
+                    continue;
+                }
+                resolve_tokens(&mut instructions, &function_names);
+                let mut names = BTreeMap::new();
+                names.insert(code_offset, display_name.clone());
+                // The whole slice is one module function body: never split it
+                // at `return`/trailing `end` closure instructions.
+                let mut hints = FunctionHints::default();
+                hints
+                    .internal_targets
+                    .extend(instructions.iter().map(|insn| insn.address_u64()));
+                if json_mode {
+                    let mut value = analysis_json(
+                        &display_name,
+                        code_offset,
+                        code_size,
+                        &instructions,
+                        focus,
+                        &names,
+                        None,
+                        Some(&hints),
+                    );
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("function_index".into(), json!(function.index));
+                        object.insert("type_index".into(), json!(function.type_index));
+                        object.insert("imported".into(), json!(false));
+                        object.insert("code_offset".into(), json!(code_offset));
+                        object.insert("code_size".into(), json!(code_size));
+                        object.insert(
+                            "locals".into(),
+                            json!(function
+                                .locals
+                                .iter()
+                                .map(|(count, value_type)| json!({
+                                    "count": count,
+                                    "type": value_type,
+                                }))
+                                .collect::<Vec<_>>()),
+                        );
+                    }
+                    functions_json.push(value);
+                } else {
+                    let title = format!(
+                        "{} [func {} @ {:#x}]",
+                        display_name, function.index, code_offset
+                    );
+                    print_analysis(
+                        &title,
+                        code_offset,
+                        code_size,
+                        &instructions,
+                        focus,
+                        &names,
+                        None,
+                        Some(&hints),
+                    );
+                }
+            }
+            if json_mode {
+                emit_json(json!({
+                    "command": "analyze",
+                    "kind": "wasm",
+                    "arch": arch.label(),
+                    "format": format_label,
+                    "module_name": wasm.module_name,
+                    "function_count": wasm.functions.len(),
+                    "imported_function_count": wasm.imported_function_count,
+                    "functions": functions_json,
+                }));
+            }
+            return;
+        }
+
         let symbols = info
             .as_ref()
             .map(|info| info.symbols.clone())
@@ -583,7 +736,8 @@ impl Console {
             }
             None => vec![binary::raw_section(len)],
         };
-        let discovered = discovery::discover(arch, info.as_ref(), buffer, max_instructions);
+        let discovered =
+            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options);
         let use_discovery = discovered
             .as_ref()
             .is_some_and(|result| !result.instructions.is_empty());
@@ -673,7 +827,13 @@ impl Console {
                 section_instructions
             } else {
                 let bytes = buffer.slice(section.offset, size);
-                match disasm::disassemble(arch, &bytes, section.address, max_instructions) {
+                match disasm::disassemble_with_options(
+                    arch,
+                    &bytes,
+                    section.address,
+                    max_instructions,
+                    self.options,
+                ) {
                     Ok(instructions) => instructions,
                     Err(err) => {
                         if json_mode {
@@ -785,7 +945,9 @@ impl Console {
             .as_ref()
             .map(|info| info.format.label())
             .unwrap_or("unknown");
-        let Some(result) = discovery::discover(arch, info.as_ref(), buffer, max_instructions) else {
+        let Some(result) =
+            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options)
+        else {
             self.emit_fail(
                 "discover",
                 &format!(
@@ -1537,7 +1699,13 @@ impl Console {
             } else {
                 section.offset
             };
-            let Ok(instructions) = disasm::disassemble(arch, &bytes, base, max_instructions) else {
+            let Ok(instructions) = disasm::disassemble_with_options(
+                arch,
+                &bytes,
+                base,
+                max_instructions,
+                self.options,
+            ) else {
                 continue;
             };
             let xrefs = build_xrefs(&instructions);
@@ -1982,12 +2150,85 @@ impl Console {
         }
     }
 
+    fn syntax(&mut self, args: &[String]) {
+        let show = || {
+            self.options.arm_push_pop_aliases
+        };
+        match args {
+            [] => {
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "syntax",
+                        "arm_push_pop_aliases": show(),
+                    }));
+                } else {
+                    println!(
+                        "ARM syntax: {}",
+                        if show() {
+                            "push/pop aliases"
+                        } else {
+                            "stmfd/ldmfd"
+                        }
+                    );
+                }
+            }
+            [arch] if arch.eq_ignore_ascii_case("arm") || arch.eq_ignore_ascii_case("thumb") => {
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "syntax",
+                        "arch": arch.to_ascii_lowercase(),
+                        "arm_push_pop_aliases": show(),
+                    }));
+                } else {
+                    println!(
+                        "ARM syntax: {}",
+                        if show() {
+                            "push/pop aliases"
+                        } else {
+                            "stmfd/ldmfd"
+                        }
+                    );
+                }
+            }
+            [arch, form]
+                if arch.eq_ignore_ascii_case("arm") || arch.eq_ignore_ascii_case("thumb") =>
+            {
+                let aliases = match form.to_ascii_lowercase().as_str() {
+                    "aliases" | "alias" | "pushpop" | "push-pop" | "push" => true,
+                    "stm" | "stmldm" | "stm-ldm" | "ldm" | "raw" => false,
+                    _ => {
+                        self.emit_fail("syntax", "Usage: syntax [arm aliases|stm]");
+                        return;
+                    }
+                };
+                self.options.arm_push_pop_aliases = aliases;
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "syntax",
+                        "arch": arch.to_ascii_lowercase(),
+                        "arm_push_pop_aliases": aliases,
+                    }));
+                } else {
+                    println!(
+                        "ARM syntax: {}",
+                        if aliases {
+                            "push/pop aliases"
+                        } else {
+                            "stmfd/ldmfd"
+                        }
+                    );
+                }
+            }
+            _ => self.emit_fail("syntax", "Usage: syntax [arm aliases|stm]"),
+        }
+    }
+
     fn help(&self) {
         let lines = [
             "  open <path>      open a file",
             "  inspect [off] [n]  print the data-format table for bytes at off (default 0, 8)",
             "  hex [off] [n]   print a hex dump from off (default 0, 16)",
-            "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm)",
+            "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm, wasm)",
             "  analyze <arch> [max] [focus]  recursively discover code and print classification, functions, call graph, constants, CFG, xrefs, jump tables",
             "  discover <arch> [max]  recursively discover reachable functions and jump tables",
             "  pdb              show PDB documents/sequence points or native symbols",
@@ -2006,6 +2247,7 @@ impl Console {
             "  patch <offset> <hex bytes>  overwrite bytes (undoable, unsaved)",
             "  nop <arch> <offset> [length]  NOP-fill bytes/instructions for arch",
             "  save [path]      save the edited buffer atomically",
+            "  syntax [arm aliases|stm]  show/set instruction syntax (stm = stmfd/ldmfd instead of push/pop)",
             "  json [on|off]    toggle JSON output for subsequent commands",
             "  (append --json to supported commands or pass --json globally for NDJSON)",
             "  quit",
@@ -2914,6 +3156,7 @@ impl Console {
             "patch" | "write" => self.patch_bytes(&parts[1..]),
             "nop" => self.patch_nop(&parts[1..]),
             "save" => self.save_buffer(&parts[1..]),
+            "syntax" => self.syntax(&parts[1..]),
             "json" => {
                 let enabled = match parts.get(1).map(String::as_str) {
                     Some("on" | "true") => true,
@@ -2938,7 +3181,15 @@ impl Console {
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let default_json = args.iter().any(|arg| arg == "--json");
-    let mut console = Console::new(default_json);
+    let arm_push_pop_aliases = !args.iter().any(|arg| {
+        matches!(arg.as_str(), "--arm-stm" | "--arm-no-aliases" | "--stm-ldm")
+    });
+    let mut console = Console::new(
+        default_json,
+        DisasmOptions {
+            arm_push_pop_aliases,
+        },
+    );
 
     if let Some(pos) = args.iter().position(|arg| arg == "--script" || arg == "-f") {
         let Some(path) = args.get(pos + 1) else {

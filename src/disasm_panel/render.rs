@@ -41,218 +41,10 @@ fn swatch(color: u32, label: &'static str) -> AnyElement {
 
 impl Render for DisasmPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_graph {
+            return self.render_graph(cx);
+        }
         let mono = cx.theme().mono_font_family.clone();
-        let format_label = match (self.format, self.image_base) {
-            (Some(format), base) if base != 0 => {
-                format!("{} · base {base:#x}", format.label())
-            }
-            (Some(format), _) => format.label().to_string(),
-            (None, _) => "raw bytes".to_string(),
-        };
-        let section_count = self.sections.len();
-
-        // Section selector (executable sections first).
-        let mut section_row = h_flex().gap_1().items_center().flex_wrap();
-        section_row = section_row.child(
-            div()
-                .pr_1()
-                .text_size(px(9.5))
-                .font_semibold()
-                .text_color(rgb(theme::FAINT))
-                .child(format!("SECTIONS ({section_count})")),
-        );
-        let code_count = self
-            .sections
-            .iter()
-            .filter(|section| section.executable)
-            .count();
-        let shown_sections = if self.show_all_sections {
-            section_count
-        } else {
-            code_count.max(8).min(section_count)
-        };
-        for (ix, section) in self.sections.iter().take(shown_sections).enumerate() {
-            let selected = ix == self.selected_section;
-            let label = format!("{} · {}", section.name, human_size(section.size));
-            let tooltip = if self.image_base != 0 {
-                let rva = section.address;
-                let va = self.image_base.saturating_add(rva);
-                format!(
-                    "{} @ file {:#X} .. {:#X}, RVA {rva:#X}, VA {va:#X}{}",
-                    section.name,
-                    section.offset,
-                    section.offset.saturating_add(section.size),
-                    if section.executable { " · code" } else { "" }
-                )
-            } else {
-                format!(
-                    "{} @ file {:#X} .. {:#X}, VA {:#X}{}",
-                    section.name,
-                    section.offset,
-                    section.offset.saturating_add(section.size),
-                    section.address,
-                    if section.executable { " · code" } else { "" }
-                )
-            };
-            section_row = section_row.child(
-                Button::new(("disasm-section", ix))
-                    .xsmall()
-                    .ghost()
-                    .label(label)
-                    .selected(selected)
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(move |this, _, _window, cx| this.set_section(ix, cx))),
-            );
-        }
-        if section_count > code_count.max(8) || self.show_all_sections {
-            section_row = section_row.child(
-                Button::new("disasm-all-sections")
-                    .xsmall()
-                    .ghost()
-                    .label(if self.show_all_sections {
-                        format!("Code sections ({code_count})")
-                    } else {
-                        format!("All {section_count} sections")
-                    })
-                    .tooltip("Toggle between executable sections and every section")
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_all_sections = !this.show_all_sections;
-                        cx.notify();
-                    })),
-            );
-        }
-
-        // Architecture selector + SIMD metadata.
-        let arch = self.arch;
-        let arch_row = h_flex()
-            .gap_1()
-            .items_center()
-            .flex_wrap()
-            .child(
-                div()
-                    .pr_1()
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .text_color(rgb(theme::FAINT))
-                    .child("ARCH"),
-            )
-            .children(Arch::ALL.into_iter().enumerate().map(|(ix, candidate)| {
-                Button::new(("disasm-arch", ix))
-                    .xsmall()
-                    .ghost()
-                    .label(candidate.label())
-                    .tooltip(candidate.description())
-                    .selected(candidate == arch)
-                    .on_click(cx.listener(move |this, _, _window, cx| this.set_arch(candidate, cx)))
-            }))
-            .child(
-                div()
-                    .pl_2()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::MUTED))
-                    .child(format!("SIMD: {}", arch.simd_extensions().join(", "))),
-            );
-
-        let overlay_row = h_flex()
-            .gap_1()
-            .items_center()
-            .flex_wrap()
-            .child(
-                div()
-                    .pr_1()
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .text_color(rgb(theme::FAINT))
-                    .child("VIEW"),
-            )
-            .child(
-                Button::new("view-listing")
-                    .xsmall()
-                    .ghost()
-                    .label("Listing")
-                    .selected(!self.show_graph)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_graph = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("view-graph")
-                    .xsmall()
-                    .ghost()
-                    .label("CFG Graph")
-                    .selected(self.show_graph)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_graph = true;
-                        cx.notify();
-                    })),
-            )
-            .when(!self.show_graph, |el| el
-            .child(
-                div()
-                    .pl_2()
-                    .pr_1()
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .text_color(rgb(theme::FAINT))
-                    .child("OVERLAYS"),
-            )
-            .child(
-                Button::new("overlay-categories")
-                    .xsmall()
-                    .ghost()
-                    .label("Categories")
-                    .selected(self.show_categories)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_categories = !this.show_categories;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("overlay-stack")
-                    .xsmall()
-                    .ghost()
-                    .label("Stack depth")
-                    .selected(self.show_stack_depth)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_stack_depth = !this.show_stack_depth;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("overlay-functions")
-                    .xsmall()
-                    .ghost()
-                    .label("Functions")
-                    .selected(self.show_functions)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_functions = !this.show_functions;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("overlay-source")
-                    .xsmall()
-                    .ghost()
-                    .label("Source")
-                    .selected(self.show_source)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_source = !this.show_source;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("overlay-density")
-                    .xsmall()
-                    .ghost()
-                    .label("Density")
-                    .selected(self.show_density)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.show_density = !this.show_density;
-                        cx.notify();
-                    })),
-            ));
-
         let density_strip = if self.show_density && !self.density_bins.is_empty() {
             let max_density = self
                 .density_bins
@@ -614,9 +406,6 @@ impl Render for DisasmPanel {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .bg(rgb(theme::BAR_BG))
-                                        .child(section_row)
-                    .child(arch_row)
-                    .child(overlay_row)
                     .when_some(density_strip, |el, strip| el.child(strip))
                     .child(editor)
                     .child(refs_row)
@@ -647,6 +436,7 @@ impl Render for DisasmPanel {
                             .viewport_from_layout(),
                     ),
             )
+            .into_any_element()
     }
 }
 

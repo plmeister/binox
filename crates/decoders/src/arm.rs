@@ -9,7 +9,7 @@ use ex::{
 };
 use inst_model::*;
 
-use crate::{native_address, normalize_arm_text, set_syntax};
+use crate::{native_address, normalize_arm_text, set_syntax, DisasmOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmMode {
@@ -22,6 +22,22 @@ pub fn disassemble(
     bytes: &[u8],
     address: Address,
     max_instructions: usize,
+) -> Result<Vec<Instruction>, String> {
+    disassemble_with_options(
+        mode,
+        bytes,
+        address,
+        max_instructions,
+        DisasmOptions::default(),
+    )
+}
+
+pub fn disassemble_with_options(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: Address,
+    max_instructions: usize,
+    options: DisasmOptions,
 ) -> Result<Vec<Instruction>, String> {
     let base = native_address(address);
     let iset = match mode {
@@ -50,7 +66,7 @@ pub fn disassemble(
             offset as u64,
         );
         match result {
-            Ok(inst) => model = convert(inst, addr, offset, iset, mode),
+            Ok(inst) => model = convert(inst, addr, offset, iset, mode, options),
             Err(_) => {
                 model.flags = model.flags.union(InstructionFlags::ILLEGAL);
                 model.control_flow = ControlFlow::Trap;
@@ -78,9 +94,21 @@ fn t32_len(bytes: &[u8], offset: usize) -> usize {
     }
 }
 
-fn convert(inst: ExInsn, addr: u64, offset: usize, iset: InstructionSet, mode: ArmMode) -> Instruction {
+fn convert(
+    inst: ExInsn,
+    addr: u64,
+    offset: usize,
+    iset: InstructionSet,
+    mode: ArmMode,
+    options: DisasmOptions,
+) -> Instruction {
     let mnemonic = inst.mnemonic().name().to_string();
-    let text = normalize_arm_text(&inst.at(addr).to_string());
+    let mut text = normalize_arm_text(&inst.at(addr).to_string());
+    if !options.arm_push_pop_aliases
+        && let Some(original) = stack_multiple_form(&inst, &text)
+    {
+        text = original;
+    }
     let len = match mode {
         ArmMode::A32 => 4,
         ArmMode::T32 => 2,
@@ -263,6 +291,24 @@ fn convert(inst: ExInsn, addr: u64, offset: usize, iset: InstructionSet, mode: A
     }));
     set_syntax(&mut out, text);
     out
+}
+
+/// Turn an ARM/Thumb `push`/`pop` alias back into its stack-multiple
+/// mnemonic (`stmfd`/`ldmfd` with `sp!`) while keeping condition and width
+/// qualifiers from the rendered alias.
+fn stack_multiple_form(inst: &ExInsn, text: &str) -> Option<String> {
+    // Thumb-1 push/pop have no direct 16-bit stm/ldm form; only transform the
+    // 32-bit encodings and A32 instructions that are aliases by definition.
+    let canonical = match inst.encoding() {
+        ex::Encoding::PushStmdbA1 | ex::Encoding::PushStmdbT1 => "stmfd",
+        ex::Encoding::PopLdmA1 | ex::Encoding::PopLdmT2 => "ldmfd",
+        _ => return None,
+    };
+    let rest = text
+        .strip_prefix("push")
+        .or_else(|| text.strip_prefix("pop"))?;
+    let (qualifiers, operands) = rest.split_once(' ')?;
+    Some(format!("{canonical}{qualifiers} sp!, {operands}"))
 }
 
 fn map_branch(

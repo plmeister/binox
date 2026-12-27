@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::annotations::Location;
 use crate::binary::Section;
 use crate::disasm::listing::referenced_addresses;
-use crate::disasm::{self, Arch, Instruction, InstructionExt};
+use crate::disasm::{self, Arch, DisasmOptions, Instruction, InstructionExt};
 use crate::strings::StringHit;
 
 /// A string together with its file offset and mapped virtual address.
@@ -94,6 +94,27 @@ pub fn find_code_refs(
     max_section_bytes: u64,
     max_instructions: usize,
 ) -> Vec<CodeRef> {
+    find_code_refs_with_options(
+        arch,
+        sections,
+        read,
+        targets,
+        max_section_bytes,
+        max_instructions,
+        DisasmOptions::default(),
+    )
+}
+
+/// Like [`find_code_refs`], with explicit instruction rendering options.
+pub fn find_code_refs_with_options(
+    arch: Arch,
+    sections: &[Section],
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    targets: &[u64],
+    max_section_bytes: u64,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Vec<CodeRef> {
     if targets.is_empty() {
         return Vec::new();
     }
@@ -112,7 +133,9 @@ pub fn find_code_refs(
         } else {
             section.offset
         };
-        let Ok(instructions) = disasm::disassemble(arch, &bytes, base, max_instructions) else {
+        let Ok(instructions) =
+            disasm::disassemble_with_options(arch, &bytes, base, max_instructions, options)
+        else {
             continue;
         };
         for instruction in instructions {

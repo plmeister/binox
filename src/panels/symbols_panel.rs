@@ -4,7 +4,9 @@
 use super::*;
 use gpui_kit::component::Selectable as _;
 use crate::binary::{BinaryInfo, SymbolKind};
+use crate::document::Document;
 use crate::util::hex_offset;
+use crate::workspace_view::Workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
@@ -233,8 +235,8 @@ pub fn collect_nav_entries(info: &BinaryInfo, tab: NavTab) -> Vec<NavEntry> {
 
 pub struct SymbolsPanel {
     focus_handle: FocusHandle,
-    app: Entity<AppModel>,
-    root: WeakEntity<Binox>,
+    doc: Entity<Document>,
+    root: WeakEntity<Workspace>,
     tab: NavTab,
     filter: String,
     filter_input: Entity<InputState>,
@@ -243,33 +245,29 @@ pub struct SymbolsPanel {
 
 impl SymbolsPanel {
     pub fn new(
-        app: Entity<AppModel>,
-        root: WeakEntity<Binox>,
+        doc: Entity<Document>,
+        root: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter functions, imports or symbols")
         });
-        let filter_sub = cx.subscribe_in(
-            &filter_input,
-            window,
-            |this, state, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.filter = state.read(cx).value().to_string();
-                    cx.notify();
-                }
-            },
-        );
-        let app_sub = cx.observe(&app, |_, _, cx| cx.notify());
+        let filter_sub = cx.subscribe(&filter_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.filter = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let doc_sub = cx.observe(&doc, |_, _, cx| cx.notify());
         Self {
             focus_handle: cx.focus_handle(),
-            app,
+            doc,
             root,
             tab: NavTab::Functions,
             filter: String::new(),
             filter_input,
-            _subscriptions: vec![app_sub, filter_sub],
+            _subscriptions: vec![doc_sub, filter_sub],
         }
     }
 
@@ -295,7 +293,7 @@ impl BasePanel for SymbolsPanel {
     }
 
     fn closable(&self, _: &App) -> bool {
-        false
+        true
     }
 
     fn zoomable(&self, _: &App) -> bool {
@@ -319,10 +317,7 @@ impl Panel for SymbolsPanel {
 
 impl Render for SymbolsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let info = {
-            let active = self.app.read(cx).active_doc().map(|doc| doc.panel.clone());
-            active.and_then(|panel| panel.read(cx).binary_info.clone())
-        };
+        let info = self.doc.read(cx).binary_info.clone();
         let entries = info
             .as_ref()
             .map(|info| collect_nav_entries(info, self.tab))

@@ -14,6 +14,7 @@ pub mod arm64;
 pub mod clr;
 pub mod jvm;
 pub mod riscv;
+pub mod wasm;
 pub mod x86;
 
 /// Architecture / mode selector for the standalone decoder crate.
@@ -29,6 +30,23 @@ pub enum DecoderArch {
     RiscV64,
     Clr,
     Jvm,
+    Wasm,
+}
+
+/// Rendering options for decoded instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisasmOptions {
+    /// Render ARM/Thumb stack-multiple aliases as `push`/`pop` (default).
+    /// When false, show the canonical `stmfd`/`ldmfd` forms instead.
+    pub arm_push_pop_aliases: bool,
+}
+
+impl Default for DisasmOptions {
+    fn default() -> Self {
+        Self {
+            arm_push_pop_aliases: true,
+        }
+    }
 }
 
 /// Decode up to `max_instructions` instructions from `bytes`.
@@ -41,6 +59,25 @@ pub fn disassemble(
     address: inst_model::Address,
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
+    disassemble_with_options(
+        arch,
+        bytes,
+        address,
+        max_instructions,
+        DisasmOptions::default(),
+    )
+}
+
+/// Decode with explicit rendering options. The common-model instructions,
+/// control flow and flags are identical to [`disassemble`]; options only
+/// change the rendered syntax extension.
+pub fn disassemble_with_options(
+    arch: DecoderArch,
+    bytes: &[u8],
+    address: inst_model::Address,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Result<Vec<Instruction>, String> {
     if max_instructions == 0 {
         return Ok(Vec::new());
     }
@@ -48,13 +85,26 @@ pub fn disassemble(
         DecoderArch::X86_16 => x86::disassemble(x86::X86Mode::Bits16, bytes, address, max_instructions),
         DecoderArch::X86_32 => x86::disassemble(x86::X86Mode::Bits32, bytes, address, max_instructions),
         DecoderArch::X86_64 => x86::disassemble(x86::X86Mode::Bits64, bytes, address, max_instructions),
-        DecoderArch::Arm => arm::disassemble(arm::ArmMode::A32, bytes, address, max_instructions),
-        DecoderArch::Thumb => arm::disassemble(arm::ArmMode::T32, bytes, address, max_instructions),
+        DecoderArch::Arm => arm::disassemble_with_options(
+            arm::ArmMode::A32,
+            bytes,
+            address,
+            max_instructions,
+            options,
+        ),
+        DecoderArch::Thumb => arm::disassemble_with_options(
+            arm::ArmMode::T32,
+            bytes,
+            address,
+            max_instructions,
+            options,
+        ),
         DecoderArch::Arm64 => arm64::disassemble(bytes, address, max_instructions),
         DecoderArch::RiscV32 => riscv::disassemble(false, bytes, address, max_instructions),
         DecoderArch::RiscV64 => riscv::disassemble(true, bytes, address, max_instructions),
         DecoderArch::Clr => clr::disassemble(bytes, address, max_instructions),
         DecoderArch::Jvm => jvm::disassemble(bytes, address, max_instructions),
+        DecoderArch::Wasm => wasm::disassemble(bytes, address, max_instructions),
     }
 }
 

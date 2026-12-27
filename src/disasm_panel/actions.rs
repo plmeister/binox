@@ -13,6 +13,20 @@ impl DisasmPanel {
         let note = self.annotations.note(location).unwrap_or("").to_string();
         let tags = self.annotations.tags(location).join(", ");
         self.selected_row = row;
+        if let Some(function_id) = self
+            .graph_model
+            .as_ref()
+            .as_ref()
+            .and_then(|model| model.function_at(address))
+            && self.graph_focus != Some(function_id)
+        {
+            self.graph_focus = Some(function_id);
+            self.graph_expanded.clear();
+            self.graph_expanded.insert(function_id);
+            if self.show_graph {
+                self.rebuild_graph();
+            }
+        }
         self.external_refs.clear();
         self.external_refs_target = None;
         self.scroll.scroll_to_item(row, ScrollStrategy::Center);
@@ -240,21 +254,25 @@ impl DisasmPanel {
                 return;
             }
         };
-        let Some(file_panel) = self.file_panel.upgrade() else {
-            return;
-        };
-        let result = file_panel.update(cx, |panel, cx| {
-            panel.overwrite_range(file_offset, &bytes, cx)
+        let result = self.doc.update(cx, |doc, cx| {
+            let result = doc
+                .buffer
+                .overwrite(file_offset, &bytes)
+                .map_err(|err| err.to_string());
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
         });
         match result {
-            Ok(written) => {
+            Ok(_written) => {
                 let selected_row = self.selected_row;
                 self.load_section(cx);
                 if selected_row < self.rows.len() {
                     self.selected_row = selected_row;
                 }
                 self.status = format!(
-                    "Patched {written} byte(s) at {} with {} NOPs (unsaved)",
+                    "Patched {_written} byte(s) at {} with {} NOPs (unsaved)",
                     hex_offset(file_offset),
                     self.arch.label()
                 )
@@ -283,19 +301,19 @@ impl DisasmPanel {
                 continue;
             }
             let take = section.size.min(MAX_SECTION_BYTES) as usize;
-            let Some(bytes) = self
-                .file_panel
-                .upgrade()
-                .map(|panel| panel.read(cx).buffer().slice(section.offset, take))
-            else {
-                break;
-            };
+            let bytes = self.doc.read(cx).buffer.slice(section.offset, take);
             let base = if section.address != 0 {
                 section.address
             } else {
                 section.offset
             };
-            let Ok(instructions) = disassemble(self.arch, &bytes, base, MAX_INSTRUCTIONS) else {
+            let Ok(instructions) = crate::disasm::disassemble_with_options(
+                self.arch,
+                &bytes,
+                base,
+                MAX_INSTRUCTIONS,
+                self.options,
+            ) else {
                 continue;
             };
             scanned += 1;
@@ -369,6 +387,32 @@ impl DisasmPanel {
                 self.selected_section = index;
                 self.load_section(cx);
             }
+        }
+        if self.show_graph {
+            if let Some(function_id) = self
+                .graph_model
+                .as_ref()
+                .as_ref()
+                .and_then(|model| model.function_at(address))
+            {
+                let name = self
+                    .graph_model
+                    .as_ref()
+                    .as_ref()
+                    .and_then(|model| model.function(function_id))
+                    .map(|function| function.name.clone())
+                    .unwrap_or_default();
+                self.focus_graph_function(function_id, cx);
+                self.status = format!("Graph focus: {name}").into();
+            } else {
+                self.status = format!(
+                    "No function contains {} — graph stays on the current focus",
+                    hex_offset(address)
+                )
+                .into();
+            }
+            cx.notify();
+            return;
         }
         if let Some(row) = self
             .rows

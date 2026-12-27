@@ -10,6 +10,7 @@
 //! - [`riscv`] — RISC-V RV32/RV64
 //! - [`clr`] — CLR / CIL bytecode
 //! - [`jvm`] — JVM bytecode
+//! - [`wasm`] — WebAssembly bytecode
 //!
 //! Decoding lives in the standalone `inst-decoders` crate; this module is the
 //! application-facing dispatch and formatting layer.
@@ -20,8 +21,10 @@ pub mod clr;
 pub mod jvm;
 pub mod listing;
 pub mod riscv;
+pub mod wasm;
 pub mod x86;
 
+pub use inst_decoders::DisasmOptions;
 pub use inst_model::Instruction;
 
 /// Convenience helpers for rendering and indexing common-model instructions.
@@ -148,10 +151,11 @@ pub enum Arch {
     RiscV64,
     Clr,
     Jvm,
+    Wasm,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 10] = [
+    pub const ALL: [Arch; 11] = [
         Arch::X86_16,
         Arch::X86_32,
         Arch::X86_64,
@@ -162,6 +166,7 @@ impl Arch {
         Arch::RiscV64,
         Arch::Clr,
         Arch::Jvm,
+        Arch::Wasm,
     ];
 
     /// Short toolbar label.
@@ -177,6 +182,7 @@ impl Arch {
             Arch::RiscV64 => "RV64",
             Arch::Clr => "CLR",
             Arch::Jvm => "JVM",
+            Arch::Wasm => "WASM",
         }
     }
 
@@ -194,6 +200,7 @@ impl Arch {
             Arch::RiscV64 => "RISC-V 64-bit (RV64), little-endian",
             Arch::Clr => "CLR / CIL bytecode, method offsets",
             Arch::Jvm => "JVM class-file bytecode, method offsets",
+            Arch::Wasm => "WebAssembly bytecode, file offsets",
         }
     }
 
@@ -207,6 +214,7 @@ impl Arch {
             Arch::RiscV32 | Arch::RiscV64 => riscv::SIMD_EXTENSIONS,
             Arch::Clr => clr::SIMD_EXTENSIONS,
             Arch::Jvm => jvm::SIMD_EXTENSIONS,
+            Arch::Wasm => wasm::SIMD_EXTENSIONS,
         }
     }
 
@@ -223,6 +231,7 @@ impl Arch {
             "riscv64" | "rv64" | "riscv-64" => Some(Arch::RiscV64),
             "clr" | "cil" | "il" | "msil" | "dotnet" => Some(Arch::Clr),
             "jvm" | "java" | "class" | "bytecode" => Some(Arch::Jvm),
+            "wasm" | "webassembly" | "wasm32" => Some(Arch::Wasm),
             _ => None,
         }
     }
@@ -238,13 +247,34 @@ pub fn disassemble(
     address: u64,
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
+    disassemble_with_options(
+        arch,
+        bytes,
+        address,
+        max_instructions,
+        DisasmOptions::default(),
+    )
+}
+
+/// Decode with explicit rendering options; the common-model instruction data
+/// (address, operands, control flow, flags) is unchanged.
+pub fn disassemble_with_options(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Result<Vec<Instruction>, String> {
     match arch {
         Arch::X86_16 | Arch::X86_32 | Arch::X86_64 => x86::disassemble(arch, bytes, address, max_instructions),
-        Arch::Arm | Arch::Thumb => arm::disassemble(arch, bytes, address, max_instructions),
+        Arch::Arm | Arch::Thumb => {
+            arm::disassemble_with_options(arch, bytes, address, max_instructions, options)
+        }
         Arch::Arm64 => arm64::disassemble(bytes, address, max_instructions),
         Arch::RiscV32 | Arch::RiscV64 => riscv::disassemble(arch, bytes, address, max_instructions),
         Arch::Clr => clr::disassemble(bytes, address as u32, max_instructions),
         Arch::Jvm => jvm::disassemble(bytes, address as u32, max_instructions),
+        Arch::Wasm => wasm::disassemble(bytes, address, max_instructions),
     }
 }
 
@@ -270,6 +300,8 @@ mod tests {
         assert_eq!(Arch::parse("rv64"), Some(Arch::RiscV64));
         assert_eq!(Arch::parse("clr"), Some(Arch::Clr));
         assert_eq!(Arch::parse("jvm"), Some(Arch::Jvm));
+        assert_eq!(Arch::parse("wasm"), Some(Arch::Wasm));
+        assert_eq!(Arch::parse("webassembly"), Some(Arch::Wasm));
     }
 
     #[test]
@@ -421,6 +453,19 @@ mod tests {
                 .contains(InstructionFlags::STACK_POINTER_DECREMENT)
         );
         assert_eq!(inst_analysis::stack_effect(&arm64[0]).delta, Some(-32));
+    }
+
+    #[test]
+    fn wasm_decodes_instructions_at_file_offsets() {
+        use inst_model::Address;
+
+        // i32.const 42 ; return ; end
+        let insns = disassemble(Arch::Wasm, &[0x41, 0x2A, 0x0F, 0x0B], 0x40, 8).unwrap();
+        let texts: Vec<String> = insns.iter().map(InstructionExt::text).collect();
+        assert_eq!(texts, ["i32.const 42", "return", "end"]);
+        assert_eq!(insns[0].address, Address::FileOffset(0x40));
+        assert_eq!(insns[1].address, Address::FileOffset(0x42));
+        assert_eq!(insns[2].address, Address::FileOffset(0x43));
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub fn nop_encoding(arch: Arch) -> (&'static [u8], usize) {
         Arch::Arm64 => (&[0x1F, 0x20, 0x03, 0xD5], 4),
         Arch::RiscV32 | Arch::RiscV64 => (&[0x13, 0x00, 0x00, 0x00], 4),
         Arch::Clr | Arch::Jvm => (&[0x00], 1),
+        Arch::Wasm => (&[0x01], 1),
     }
 }
 
@@ -86,6 +87,7 @@ mod tests {
         assert!(nop_fill(Arch::Arm64, 3).is_err());
         assert!(nop_fill(Arch::Thumb, 1).is_err());
         assert!(nop_fill(Arch::Jvm, 0).unwrap().is_empty());
+        assert_eq!(nop_fill(Arch::Wasm, 3).unwrap(), [0x01, 0x01, 0x01]);
     }
 
     #[test]

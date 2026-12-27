@@ -11,6 +11,7 @@ mod decode;
 mod discovery;
 mod disasm_panel;
 mod disasm;
+mod document;
 mod file_panel;
 mod heatmap;
 mod map_panel;
@@ -23,6 +24,7 @@ mod strings_panel;
 mod theme;
 mod util;
 mod workspace;
+mod workspace_view;
 mod xrefs;
 
 use std::path::PathBuf;
@@ -62,6 +64,12 @@ fn main() {
         workspace::StartupTab::None
     };
     let initial_path = initial_path_from_args();
+    let arm_push_pop_aliases = !args.iter().any(|arg| {
+        matches!(arg.as_str(), "--arm-stm" | "--arm-no-aliases" | "--stm-ldm")
+    });
+    let disasm_options = disasm::DisasmOptions {
+        arm_push_pop_aliases,
+    };
     let app = gpui_kit::application().with_assets(Assets);
 
     app.run(move |cx| {
@@ -80,7 +88,9 @@ fn main() {
 
         let path = initial_path.clone();
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| workspace::Binox::new(path.clone(), startup_tab, window, cx))
+            cx.new(|cx| {
+                workspace::Binox::new(path.clone(), startup_tab, disasm_options, window, cx)
+            })
         })
         .detach_and_log_err(cx);
     });

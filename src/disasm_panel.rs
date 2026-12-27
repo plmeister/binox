@@ -1,19 +1,19 @@
 //! Center-dock Disassembly tab.
 //!
-//! Opens on an ELF/PE binary, lists its sections (executable ones first), decodes
-//! a chosen section in full with Capstone, and lets the user label addresses and
-//! write notes about how code is used. Labels are keyed by virtual address so
+//! Opens on a parsed binary, lists its sections (executable ones first), decodes
+//! a chosen section in full through the common-model decoders, and lets the
+//! user label addresses and write notes about how code is used. Labels are keyed by virtual address so
 //! every branch that reaches the address shows the same label; annotations are
 //! saved beside the original file as `<file>.binox.json`. A CFG graph view
 //! renders basic blocks as boxes linked by branch/fallthrough edges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelId};
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -23,18 +23,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::annotations::{Annotations, Location};
-use crate::app_model::AppModel;
+use crate::app_model::{AppModel, PanelSlot};
 use crate::binary::dwarf::SourceLocation;
 use crate::source_map::SourceMap;
-use crate::binary::{self, BinaryFormat, Section, Symbol, raw_section};
+use crate::binary::{BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
-use crate::disasm::{disassemble, Arch, InstructionExt};
-use crate::file_panel::FilePanel;
+use crate::disasm::{Arch, DisasmOptions, InstructionExt};
+use crate::document::Document;
+use crate::workspace_view::Workspace;
 use crate::patch;
 use crate::strings;
 use crate::theme;
 use crate::util::{hex_offset, human_size};
-use crate::workspace::Binox;
 use crate::xrefs::StringIndex;
 use inst_analysis::{Category, DensityBin, ProgramSummary, density_heatmap};
 
@@ -66,10 +66,12 @@ pub struct DisasmPanel {
     doc_id: u64,
     doc_name: SharedString,
     doc_path: Option<PathBuf>,
-    file_panel: WeakEntity<FilePanel>,
+    doc: Entity<Document>,
     app: Entity<AppModel>,
-    root: WeakEntity<Binox>,
+    root: WeakEntity<Workspace>,
     arch: Arch,
+    /// Rendering options (for example ARM push/pop vs stm/ldm forms).
+    options: DisasmOptions,
     format: Option<BinaryFormat>,
     image_base: u64,
     sections: Vec<Section>,
@@ -77,7 +79,6 @@ pub struct DisasmPanel {
     symbols: Vec<Symbol>,
     /// DWARF/PDB source-line lookup for the open binary.
     source_map: SourceMap,
-    show_all_sections: bool,
     selected_section: usize,
     address: u64,
     bytes: Rc<Vec<u8>>,
@@ -93,8 +94,20 @@ pub struct DisasmPanel {
     overlays: Rc<Vec<RowOverlay>>,
     /// Instruction-density bins for the current section.
     density_bins: Rc<Vec<DensityBin>>,
-    /// Cached control-flow graph for the current section, when viewing graph.
+    /// Function-level call/CFG model for the current section.
+    graph_model: Rc<Option<graph::SectionGraph>>,
+    /// Cached filtered control-flow graph for the current section.
     graph: Rc<Option<graph::CfgGraph>>,
+    /// Function id (from the section call graph) focused in the graph view.
+    graph_focus: Option<u64>,
+    /// Call-graph depth around the focused function.
+    graph_depth: usize,
+    /// Function ids whose basic-block listings are expanded in the graph.
+    graph_expanded: BTreeSet<u64>,
+    /// Whether the graph depth filter also follows callers.
+    graph_include_callers: bool,
+    /// Block currently hovered in the CFG graph, if any.
+    hovered_block: Option<usize>,
     show_graph: bool,
     show_categories: bool,
     show_stack_depth: bool,
@@ -116,21 +129,93 @@ pub struct DisasmPanel {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Snapshot of the options shown in the application's Disassembly menu.
+#[derive(Clone, Debug)]
+pub(crate) struct DisasmMenuState {
+    /// Display labels for every section, in the same order as `sections`.
+    pub sections: Vec<String>,
+    pub selected_section: usize,
+    pub arch: Arch,
+    pub arm_push_pop_aliases: bool,
+    pub show_graph: bool,
+    pub show_categories: bool,
+    pub show_stack_depth: bool,
+    pub show_functions: bool,
+    pub show_source: bool,
+    pub show_density: bool,
+    pub graph_depth: usize,
+    pub graph_include_callers: bool,
+    pub graph_has_functions: bool,
+    pub graph_has_expanded: bool,
+}
+
+/// Menu command applied to the active disassembly tab.
+#[derive(Clone, Debug)]
+pub(crate) enum DisasmMenuAction {
+    SelectSection(usize),
+    SelectArch(Arch),
+    SetArmPushPopAliases(bool),
+    ShowListing,
+    ShowGraph,
+    ToggleCategories,
+    ToggleStackDepth,
+    ToggleFunctions,
+    ToggleSource,
+    ToggleDensity,
+    Reload,
+    DecreaseGraphDepth,
+    IncreaseGraphDepth,
+    ToggleGraphCallers,
+    CollapseGraphListings,
+}
+
 impl DisasmPanel {
     pub fn new(
-        doc_id: u64,
-        file_panel: Entity<FilePanel>,
+        doc: Entity<Document>,
         app: Entity<AppModel>,
-        root: WeakEntity<Binox>,
+        root: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (doc_name, doc_path, arch) = {
-            let panel = file_panel.read(cx);
-            let meta = panel.doc_meta();
+        Self::new_with_mode(doc, app, root, window, cx, false)
+    }
+
+    /// Create a CFG graph tab, separate from the assembly listing tab.
+    pub fn new_graph(
+        doc: Entity<Document>,
+        app: Entity<AppModel>,
+        root: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_mode(doc, app, root, window, cx, true)
+    }
+
+    fn new_with_mode(
+        doc: Entity<Document>,
+        app: Entity<AppModel>,
+        root: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        graph_mode: bool,
+    ) -> Self {
+        let doc_id = doc.read(cx).id;
+        let (doc_name, doc_path, arch, options) = {
+            let doc_ref = doc.read(cx);
             let app = app.read(cx);
-            (meta.name, meta.path, app.disasm_arch)
+            (
+                doc_ref.name.clone(),
+                doc_ref.path.clone(),
+                app.disasm_arch,
+                app.disasm_options,
+            )
         };
+        let doc_sub = cx.observe(&doc, |this, doc, cx| {
+            let doc = doc.read(cx);
+            this.doc_name = doc.name.clone();
+            this.doc_path = doc.path.clone();
+            cx.notify();
+        });
         let label_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Label (e.g. main)")
         });
@@ -153,16 +238,16 @@ impl DisasmPanel {
             doc_id,
             doc_name,
             doc_path,
-            file_panel: file_panel.downgrade(),
+            doc,
             app,
             root,
             arch,
+            options,
             format: None,
             image_base: 0,
             sections: Vec::new(),
             symbols: Vec::new(),
             source_map: SourceMap::default(),
-            show_all_sections: false,
             selected_section: 0,
             address: 0,
             bytes: Rc::new(Vec::new()),
@@ -173,8 +258,14 @@ impl DisasmPanel {
             refs: Rc::new(BTreeMap::new()),
             overlays: Rc::new(Vec::new()),
             density_bins: Rc::new(Vec::new()),
+            graph_model: Rc::new(None),
             graph: Rc::new(None),
-            show_graph: false,
+            graph_focus: None,
+            graph_depth: 2,
+            graph_expanded: BTreeSet::new(),
+            graph_include_callers: false,
+            hovered_block: None,
+            show_graph: graph_mode,
             show_categories: false,
             show_stack_depth: false,
             show_functions: true,
@@ -190,7 +281,7 @@ impl DisasmPanel {
             scroll: UniformListScrollHandle::new(),
             error: None,
             status: "Loaded annotations".into(),
-            _subscriptions: vec![label_sub, note_sub, tags_sub],
+            _subscriptions: vec![label_sub, note_sub, tags_sub, doc_sub],
         };
         this.parse_document(cx);
         this
@@ -199,18 +290,12 @@ impl DisasmPanel {
     /// Inspect the document for ELF/PE sections; plain files become one raw
     /// pseudo-section spanning the whole document.
     fn parse_document(&mut self, cx: &mut Context<Self>) {
-        let parsed = match self.file_panel.upgrade() {
-            Some(panel) => {
-                let buffer = panel.read(cx).buffer();
-                binary::parse_file(buffer.len(), &|off, len| buffer.slice(off, len as usize))
-            }
-            None => {
-                self.error = Some("The source document is no longer open".into());
-                return;
-            }
+        let (info, doc_len) = {
+            let doc = self.doc.read(cx);
+            (doc.binary_info.clone(), doc.buffer.len())
         };
-        match parsed {
-            Ok(Some(mut info)) => {
+        match info {
+            Some(mut info) => {
                 crate::binary::attach_sibling_pdb(&mut info, self.doc_path.as_deref());
                 self.source_map = SourceMap::from_binary(&info);
                 self.format = Some(info.format);
@@ -236,25 +321,17 @@ impl DisasmPanel {
                     .collect();
                 sections.sort_by_key(|section| (!section.executable, section.offset));
                 if sections.is_empty() {
-                    self.sections = vec![raw_section(self.document_len(cx))];
+                    self.sections = vec![raw_section(doc_len)];
                 } else {
                     self.sections = sections;
                 }
             }
-            Ok(None) => {
+            None => {
                 self.format = None;
                 self.image_base = 0;
                 self.symbols = Vec::new();
                 self.source_map = SourceMap::default();
-                self.sections = vec![raw_section(self.document_len(cx))];
-            }
-            Err(err) => {
-                self.format = None;
-                self.image_base = 0;
-                self.symbols = Vec::new();
-                self.source_map = SourceMap::default();
-                self.error = Some(err);
-                self.sections = vec![raw_section(self.document_len(cx))];
+                self.sections = vec![raw_section(doc_len)];
             }
         }
         self.selected_section = 0;
@@ -265,11 +342,8 @@ impl DisasmPanel {
     /// Index strings in the first `MAX_STRING_SCAN_BYTES` of the document so
     /// instruction operands can be resolved to their string values.
     fn scan_strings(&self, cx: &App) -> StringIndex {
-        let Some(panel) = self.file_panel.upgrade() else {
-            return StringIndex::default();
-        };
-        let panel = panel.read(cx);
-        let buffer = panel.buffer();
+        let doc = self.doc.read(cx);
+        let buffer = &doc.buffer;
         let len = buffer.len().min(MAX_STRING_SCAN_BYTES);
         if len == 0 {
             return StringIndex::default();
@@ -281,13 +355,6 @@ impl DisasmPanel {
         )
         .unwrap_or_default();
         StringIndex::from_hits(&hits, &self.sections)
-    }
-
-    fn document_len(&self, cx: &App) -> u64 {
-        self.file_panel
-            .upgrade()
-            .map(|panel| panel.read(cx).buffer().len())
-            .unwrap_or(0)
     }
 
     /// Copy the selected section's bytes (capped) and disassemble them.
@@ -304,25 +371,28 @@ impl DisasmPanel {
         self.section_size = section.size;
         let take = section.size.min(MAX_SECTION_BYTES) as usize;
         self.bytes = Rc::new(
-            self.file_panel
-                .upgrade()
-                .map(|panel| panel.read(cx).buffer().slice(section.offset, take))
-                .unwrap_or_default(),
+            self.doc
+                .read(cx)
+                .buffer
+                .slice(section.offset, take),
         );
         self.selected_row = 0;
+        self.graph_focus = None;
+        self.graph_expanded.clear();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.rebuild();
     }
 
     /// Re-decode the cached section bytes with the current arch and annotations.
     fn rebuild(&mut self) {
-        match listing::build_with_symbols(
+        match listing::build_with_symbols_and_options(
             self.arch,
             self.bytes.as_slice(),
             self.address,
             MAX_INSTRUCTIONS,
             &self.annotations,
             &self.symbols,
+            self.options,
         ) {
             Ok(listing) => {
                 let rows = listing.rows;
@@ -343,14 +413,41 @@ impl DisasmPanel {
                 );
                 self.overlays = Rc::new(overlays);
                 self.density_bins = Rc::new(bins);
-                self.graph = Rc::new(graph::build_graph(&self.rows, &symbol_names));
-                self.error = None;
                 if self.selected_row >= self.rows.len() {
                     self.selected_row = 0;
                 }
+                let model = graph::SectionGraph::build(&self.rows, &symbol_names);
+                if let Some(model) = &model {
+                    let valid_focus = self
+                        .graph_focus
+                        .is_some_and(|id| model.function(id).is_some());
+                    if !valid_focus {
+                        self.graph_focus = self
+                            .rows
+                            .get(self.selected_row)
+                            .and_then(|row| {
+                                model.function_at(row.instruction.address_u64())
+                            });
+                        self.graph_expanded.clear();
+                        if let Some(focus) = self.graph_focus {
+                            self.graph_expanded.insert(focus);
+                        }
+                    }
+                    self.graph_expanded.retain(|id| model.function(*id).is_some());
+                } else {
+                    self.graph_focus = None;
+                    self.graph_expanded.clear();
+                }
+                self.graph_model = Rc::new(model);
+                self.rebuild_graph();
+                self.error = None;
             }
             Err(err) => {
                 self.rows = Rc::new(Vec::new());
+                self.graph_model = Rc::new(None);
+                self.graph = Rc::new(None);
+                self.graph_focus = None;
+                self.graph_expanded.clear();
                 self.error = Some(err);
             }
         }
@@ -386,12 +483,134 @@ impl DisasmPanel {
         cx.notify();
     }
 
+    /// Update rendering options (used by the Disassembly menu); the common
+    /// model and analysis results stay unchanged, only the listing text changes.
+    pub(crate) fn set_options(&mut self, options: DisasmOptions, cx: &mut Context<Self>) {
+        if options == self.options {
+            return;
+        }
+        self.options = options;
+        self.app.update(cx, |app, cx| {
+            app.disasm_options = options;
+            cx.notify();
+        });
+        self.rebuild();
+        self.status = if options.arm_push_pop_aliases {
+            "ARM syntax: push/pop aliases".into()
+        } else {
+            "ARM syntax: stmfd/ldmfd forms".into()
+        };
+        cx.notify();
+    }
+
+    /// Capture the current disassembly options for the application menu.
+    pub(crate) fn menu_state(&self) -> DisasmMenuState {
+        let sections = self
+            .sections
+            .iter()
+            .map(|section| {
+                let mut label = format!("{} · {}", section.name, human_size(section.size));
+                if section.executable {
+                    label.push_str("  (code)");
+                }
+                label
+            })
+            .collect();
+        DisasmMenuState {
+            sections,
+            selected_section: self.selected_section,
+            arch: self.arch,
+            arm_push_pop_aliases: self.options.arm_push_pop_aliases,
+            show_graph: self.show_graph,
+            show_categories: self.show_categories,
+            show_stack_depth: self.show_stack_depth,
+            show_functions: self.show_functions,
+            show_source: self.show_source,
+            show_density: self.show_density,
+            graph_depth: self.graph_depth,
+            graph_include_callers: self.graph_include_callers,
+            graph_has_functions: self.graph_model.as_ref().is_some(),
+            graph_has_expanded: !self.graph_expanded.is_empty(),
+        }
+    }
+
+    /// Apply a command chosen from the application menu.
+    pub(crate) fn apply_menu_action(
+        &mut self,
+        action: DisasmMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DisasmMenuAction::SelectSection(index) => self.set_section(index, cx),
+            DisasmMenuAction::SelectArch(arch) => self.set_arch(arch, cx),
+            DisasmMenuAction::SetArmPushPopAliases(enabled) => {
+                let mut options = self.options;
+                options.arm_push_pop_aliases = enabled;
+                self.set_options(options, cx);
+            }
+            // Tabs are opened/focused by the workspace; the panel itself does
+            // not switch between listing and graph views.
+            DisasmMenuAction::ShowListing | DisasmMenuAction::ShowGraph => {}
+            DisasmMenuAction::ToggleCategories => {
+                self.show_categories = !self.show_categories;
+                cx.notify();
+            }
+            DisasmMenuAction::ToggleStackDepth => {
+                self.show_stack_depth = !self.show_stack_depth;
+                cx.notify();
+            }
+            DisasmMenuAction::ToggleFunctions => {
+                self.show_functions = !self.show_functions;
+                cx.notify();
+            }
+            DisasmMenuAction::ToggleSource => {
+                self.show_source = !self.show_source;
+                cx.notify();
+            }
+            DisasmMenuAction::ToggleDensity => {
+                self.show_density = !self.show_density;
+                cx.notify();
+            }
+            DisasmMenuAction::Reload => self.reload(cx),
+            DisasmMenuAction::DecreaseGraphDepth => {
+                self.set_graph_depth(self.graph_depth.saturating_sub(1), cx);
+            }
+            DisasmMenuAction::IncreaseGraphDepth => {
+                self.set_graph_depth((self.graph_depth + 1).min(8), cx);
+            }
+            DisasmMenuAction::ToggleGraphCallers => self.toggle_graph_callers(cx),
+            DisasmMenuAction::CollapseGraphListings => {
+                if !self.graph_expanded.is_empty() {
+                    self.graph_expanded.clear();
+                    self.rebuild_graph();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     pub fn doc_id(&self) -> u64 {
         self.doc_id
     }
 
     pub fn doc_name(&self) -> &SharedString {
         &self.doc_name
+    }
+
+    pub(crate) fn is_graph(&self) -> bool {
+        self.show_graph
+    }
+
+    pub(crate) fn selected_section_ref(&self) -> Option<(u64, String)> {
+        self.sections
+            .get(self.selected_section)
+            .map(|section| (section.offset, section.name.clone()))
+    }
+
+    pub(crate) fn selected_address(&self) -> Option<u64> {
+        self.rows
+            .get(self.selected_row)
+            .map(|row| row.instruction.address_u64())
     }
 
 }
@@ -514,10 +733,9 @@ impl BasePanel for DisasmPanel {
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if active {
             let panel_id = PanelId::from(cx.entity().entity_id());
+            let doc_id = self.doc_id;
             self.app.update(cx, |app, cx| {
-                app.active_disasm = Some(panel_id);
-                app.active_strings = None;
-                app.active_map = None;
+                app.set_active_panel(doc_id, PanelSlot::Disasm, panel_id);
                 cx.notify();
             });
         }
@@ -525,10 +743,9 @@ impl BasePanel for DisasmPanel {
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let panel_id = PanelId::from(cx.entity().entity_id());
+        let doc_id = self.doc_id;
         self.app.update(cx, |app, cx| {
-            if app.active_disasm == Some(panel_id) {
-                app.active_disasm = None;
-            }
+            app.clear_active_panel(doc_id, PanelSlot::Disasm, panel_id);
             cx.notify();
         });
     }

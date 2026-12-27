@@ -1,6 +1,8 @@
 //! Tools panel (bottom dock): goto, find/hex edit helpers.
 
 use super::*;
+use crate::document::Document;
+use crate::workspace_view::Workspace;
 
 // ===========================================================================
 // Tools panel (bottom dock)
@@ -9,7 +11,8 @@ use super::*;
 pub struct ToolsPanel {
     focus_handle: FocusHandle,
     app: Entity<AppModel>,
-    root: WeakEntity<Binox>,
+    doc: Entity<Document>,
+    root: WeakEntity<Workspace>,
     goto_input: Entity<InputState>,
     find_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -18,33 +21,39 @@ pub struct ToolsPanel {
 impl ToolsPanel {
     pub fn new(
         app: Entity<AppModel>,
-        root: WeakEntity<Binox>,
+        doc: Entity<Document>,
+        root: WeakEntity<Workspace>,
         goto_input: Entity<InputState>,
         find_input: Entity<InputState>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let goto_sub = cx.subscribe_in(&goto_input, window, |this, state, ev: &InputEvent, window, cx| {
+        let goto_sub = cx.subscribe(&goto_input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let raw = state.read(cx).value().to_string();
-                this.do_goto(&raw, window, cx);
+                defer_active_window(cx, move |this, window, cx| {
+                    this.do_goto(&raw, window, cx);
+                });
             }
         });
-        let find_sub = cx.subscribe_in(&find_input, window, |this, state, ev: &InputEvent, window, cx| {
+        let find_sub = cx.subscribe(&find_input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let raw = state.read(cx).value().to_string();
-                this.do_find(&raw, window, cx);
+                defer_active_window(cx, move |this, window, cx| {
+                    this.do_find(&raw, window, cx);
+                });
             }
         });
         let app_sub = cx.observe(&app, |_, _, cx| cx.notify());
+        let doc_sub = cx.observe(&doc, |_, _, cx| cx.notify());
 
         Self {
             focus_handle: cx.focus_handle(),
             app,
+            doc,
             root,
             goto_input,
             find_input,
-            _subscriptions: vec![goto_sub, find_sub, app_sub],
+            _subscriptions: vec![goto_sub, find_sub, app_sub, doc_sub],
         }
     }
 
@@ -104,14 +113,8 @@ impl Panel for ToolsPanel {
 impl Render for ToolsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (has_doc, can_undo, can_redo) = {
-            let app = self.app.read(cx);
-            match app.active_doc() {
-                Some(doc) => {
-                    let buffer = doc.panel.read(cx).buffer();
-                    (true, buffer.can_undo(), buffer.can_redo())
-                }
-                None => (false, false, false),
-            }
+            let doc = self.doc.read(cx);
+            (true, doc.buffer.can_undo(), doc.buffer.can_redo())
         };
         let label = |text: &'static str| {
             div()
@@ -119,13 +122,12 @@ impl Render for ToolsPanel {
                 .text_color(rgb(theme::MUTED))
                 .child(text)
         };
-        // Symbols/imports from the active binary, clickable for navigation.
+        // Symbols/imports from the workspace document, clickable for navigation.
         let symbol_entries: Vec<(SharedString, u64)> = {
-            let app = self.app.read(cx);
-            app.active_doc()
-                .and_then(|doc| {
-                    let panel = doc.panel.read(cx);
-                    let info = panel.binary_info.as_ref()?;
+            let doc = self.doc.read(cx);
+            doc.binary_info
+                .as_ref()
+                .and_then(|info| {
                     let mut entries: Vec<(String, u64)> = Vec::new();
                     for symbol in &info.symbols {
                         if let Some(offset) = info

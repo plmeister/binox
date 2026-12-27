@@ -15,10 +15,32 @@ pub fn disassemble(
     address: u64,
     max_instructions: usize,
 ) -> Result<Vec<Instruction>, String> {
+    disassemble_with_options(
+        arch_kind,
+        bytes,
+        address,
+        max_instructions,
+        super::DisasmOptions::default(),
+    )
+}
+
+pub fn disassemble_with_options(
+    arch_kind: Arch,
+    bytes: &[u8],
+    address: u64,
+    max_instructions: usize,
+    options: super::DisasmOptions,
+) -> Result<Vec<Instruction>, String> {
     let mode = match arch_kind {
         Arch::Arm => inst_decoders::arm::ArmMode::A32,
         Arch::Thumb => inst_decoders::arm::ArmMode::T32,
         _ => return Err(format!("{arch_kind:?} is not an ARM mode")),
     };
-    inst_decoders::arm::disassemble(mode, bytes, inst_model::Address::Virtual(address), max_instructions)
+    inst_decoders::arm::disassemble_with_options(
+        mode,
+        bytes,
+        inst_model::Address::Virtual(address),
+        max_instructions,
+        options,
+    )
 }

@@ -1,4 +1,6 @@
-//! Dockable side panels: Files (left), Inspector (right) and Tools (bottom).
+//! Dockable side panels: Navigator (on demand), Tools (bottom) and Data at
+//! cursor (bottom, on demand). The workspace list now lives in the main
+//! window's left sidebar rather than in a docked Files panel.
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::{
@@ -14,14 +16,35 @@ use gpui_kit::*;
 
 use crate::app_model::AppModel;
 use crate::theme;
-use crate::util::human_size;
-use crate::workspace::Binox;
+use crate::workspace_view::Workspace;
+
+/// Defer an update that needs the currently active window. `observe_in` and
+/// `subscribe_in` pin an entity to the window that registered the
+/// subscription, which is wrong once a workspace moves to a popped-out window;
+/// resolving the active window at defer time keeps panel/workspace handlers
+/// window-agnostic.
+pub(crate) fn defer_active_window<T: 'static>(
+    cx: &mut Context<T>,
+    mut f: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+) {
+    let weak = cx.weak_entity();
+    cx.defer(move |cx| {
+        let Some(handle) = cx.active_window() else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |this, cx| f(this, window, cx));
+            }
+        });
+    });
+}
 
 fn run_in_root(
-    root: &WeakEntity<Binox>,
+    root: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
-    f: impl FnOnce(&mut Binox, &mut Window, &mut Context<Binox>),
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
 ) {
     if let Some(root) = root.upgrade() {
         root.update(cx, |root, cx| f(root, window, cx));
@@ -54,10 +77,10 @@ fn panel_heading(title: &'static str, hint: &'static str) -> gpui::Div {
     })
 }
 
-mod files_panel;
+mod cursor_data_panel;
 mod symbols_panel;
 mod tools_panel;
 
-pub use files_panel::FilesPanel;
+pub use cursor_data_panel::CursorDataPanel;
 pub use symbols_panel::SymbolsPanel;
 pub use tools_panel::ToolsPanel;
