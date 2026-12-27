@@ -123,6 +123,8 @@ impl Render for DisasmPanel {
         let row_strings = self.row_strings.clone();
         let source_bytes = self.bytes.clone();
         let overlays = self.overlays.clone();
+        let shared_highlights = self.shared_highlights.clone();
+        let overlap_rows = self.overlap_rows.clone();
         let show_categories = self.show_categories;
         let show_stack_depth = self.show_stack_depth;
         let show_functions = self.show_functions;
@@ -151,6 +153,13 @@ impl Render for DisasmPanel {
                     let row = &rows[ix];
                     let address = row.instruction.address_u64();
                     let selected = ix == selected_row;
+                    let overlapped = overlap_rows.get(ix).copied().unwrap_or(false);
+                    let instruction_end = address.saturating_add(row.instruction.size as u64);
+                    let shared_selected = shared_highlights.iter().any(|&(start, end)| {
+                        let start = start;
+                        let end = end.max(start.saturating_add(1));
+                        address < end && start < instruction_end.max(address.saturating_add(1))
+                    });
                     let is_branch = row.is_branch;
                     // Rows tied to the selection: the address the selected
                     // instruction branches to, and rows that branch to the
@@ -280,6 +289,7 @@ impl Render for DisasmPanel {
                         .when(label.is_empty(), |el| el.bg(rgb(theme::HEX_BG)))
                         .when(!label.is_empty(), |el| el.bg(rgb(theme::CARD_BG)))
                         .when(is_reference, |el| el.bg(rgb(theme::REFERENCE_BG)))
+                        .when(shared_selected && !selected, |el| el.bg(rgb(theme::REFERENCE_BG)))
                         .when(selected, |el| el.bg(rgb(theme::SELECTION_BG)))
                         .child(
                             h_flex()
@@ -292,6 +302,14 @@ impl Render for DisasmPanel {
                                         .text_color(rgb(theme::OFFSET_TEXT))
                                         .child(format!("{address:08X}")),
                                 )
+                                .when(overlapped, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(theme::ACCENT))
+                                            .child("⇄"),
+                                    )
+                                })
                                 .when(ref_count > 0, |el| {
                                     el.child(
                                         div()

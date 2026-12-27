@@ -31,6 +31,32 @@ of these systems. Avoid allowing individual UI panels to independently infer
 control flow, resolve addresses or reconstruct instruction semantics. That
 logic belongs in shared analysis code, with explicit confidence and provenance.
 
+### Foundation status (tracked on `feat/qa-foundation`)
+
+- [x] **BIN-002** — `Document` owns a buffer-derived generation (undo restores
+  earlier ids); metadata re-parses on edit, and disassembly/strings refresh on
+  generation change while selection-only updates avoid byte-derived work.
+  Tests cover header/code edits, metadata refresh, undo/redo and save/reopen.
+- [x] **BIN-003** — `Target::Relative` resolves once from the end of the
+  instruction via `Target::resolve`/`Instruction::resolved_target`; CFG,
+  discovery, xrefs, constants and listings consume it. Tests cover forward and
+  backward targets, variable instruction lengths and x86/ARM/Thumb/AArch64
+  agreement across listing, CFG, xrefs and constants.
+- [x] **BIN-005** — Functions report origin, confidence and all competing
+  candidate origins (symbol/import/debug/entry/call-target/user/heuristic).
+  Seed evidence is preserved, tail calls/shared code do not create spurious
+  boundaries, and user-defined boundaries live in the sidecar (`function` console
+  command) and seed discovery as `FunctionOrigin::UserDefined`.
+- [x] **BIN-009** — Shared selection model (`src/selection.rs`, `Document`)
+  uses explicit address spaces (VA/RVA/file offset/method offset), primary
+  locations, ranges and multiple highlights with conversion through existing
+  binary address helpers. Hex, disassembly and strings views publish and
+  observe document selections, highlight overlaps and navigate cross-view.
+- [x] **BIN-014** — `InterpretationSet` retains multiple decodes (architecture,
+  mode, entry point) of the same bytes; each has its own instructions and CFG,
+  navigation cycles without overwriting, and the disassembly menu can add
+  interpretations at the selected instruction and mark overlapping instructions.
+
 ### Suggested implementation order
 
 The items need not be implemented in numerical order. Some features depend on

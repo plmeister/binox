@@ -184,20 +184,16 @@ pub fn referenced_addresses(instruction: &Instruction) -> Vec<u64> {
 
 /// Direct target address of a branch/call instruction, derived from the model.
 pub(crate) fn branch_target(instruction: &Instruction) -> Option<u64> {
-    use inst_model::{Address, Operand, Target};
+    use inst_model::{Address, Operand};
+    let value = |address: Address| match address {
+        Address::Virtual(v) | Address::FileOffset(v) => Some(v),
+        Address::MethodOffset(v) => Some(v as u64),
+    };
     if let Some(target) = instruction.control_flow.target() {
-        if let Target::Direct(address) = target {
-            return match address {
-                Address::Virtual(v) | Address::FileOffset(v) => Some(v),
-                Address::MethodOffset(v) => Some(v as u64),
-            };
-        }
-        return None;
+        return instruction.resolved_target(target).and_then(value);
     }
     instruction.operands.iter().find_map(|entry| match &entry.operand {
-        Operand::BranchTarget(Target::Direct(Address::Virtual(v))) => Some(*v),
-        Operand::BranchTarget(Target::Direct(Address::FileOffset(v))) => Some(*v),
-        Operand::BranchTarget(Target::Direct(Address::MethodOffset(v))) => Some(*v as u64),
+        Operand::BranchTarget(target) => instruction.resolved_target(*target).and_then(value),
         _ => None,
     })
 }

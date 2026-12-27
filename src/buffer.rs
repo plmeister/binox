@@ -152,6 +152,13 @@ impl DocumentBuffer {
 
     /// Length of the original file backing this buffer.
 
+    /// Content generation identifier. Every edit gets a fresh id; undo/redo
+    /// restore the id recorded with the target state, so analysis caches can
+    /// be keyed by generation and naturally reused after undo.
+    pub fn generation(&self) -> u64 {
+        self.state
+    }
+
     /// True when the content differs from the last saved/opened state.
     pub fn is_dirty(&self) -> bool {
         self.state != self.saved_state

@@ -74,10 +74,20 @@ you actually view or change, not to file size.
   reference a scanned string show its value inline beside the instruction.
   Non-executable sections can be shown with **All N sections**; plain files
   fall back to a `(raw file)` section. The listing has a vertical scrollbar.
+  The **Disassembly → Interpretations** menu retains competing decodes of the
+  same byte range (for example ARM and Thumb, or different entry points):
+  add the current selection as an interpretation, switch architecture/entry,
+  add another, then cycle between them. Instructions that overlap another
+  interpretation are marked `⇄`; each interpretation keeps its own instruction
+  boundaries and CFG and none overwrite the others.
 - **CFG graph and architecture-independent analysis** — `inst-analysis`
   derives function boundaries, CFG blocks/edges, call graphs, xrefs, stack
   depth, categories, constant values, density heatmaps and recursive-descent
-  discovery from common-model facts only. The CFG graph opens in its own tab
+  discovery from common-model facts only. Function provenance records the
+  strongest origin (symbol, import, DWARF, entry point, call target, user
+  boundary or heuristic) plus confidence and every competing candidate origin.
+  Relative branch targets resolve through one canonical `Target::resolve` /
+  `Instruction::resolved_target` path. The CFG graph opens in its own tab
   beside the assembly listing, laying out function-level basic blocks as
   cards linked by branch/fallthrough edges, with callers, depth and collapse
   controls in the Disassembly menu. Branch and call snippets name their target
@@ -292,8 +302,15 @@ src/
                    global actions/keybindings, open/save/close routing
   workspace_view.rs — per-workspace `Workspace` entity: top bar and app menus,
                    its own DockArea/DockSkin, views, optional panels, status
-  document.rs    — shared `Document` (buffer, path/name, parsed BinaryInfo)
-                   owned by one workspace and observed by all its views
+  document.rs    — shared `Document` (buffer, path/name, parsed BinaryInfo,
+                   content generation, address-space conversion and shared
+                   selection state) owned by one workspace and observed by all
+                   its views
+  selection.rs   — unified location/selection value model: explicit address
+                   spaces, ranges, multiple highlights and panel source ids
+  interpretations.rs — competing decode interpretations over one byte range,
+                   each with its own architecture, entry point, instructions
+                   and derived CFG
   app_model.rs   — `AppModel`: workspace entries/metadata, active workspace,
                    active panel slots, status, recents, selected disasm arch
   buffer.rs      — DocumentBuffer: mmap + piece table + undo/redo + save + find
@@ -342,7 +359,8 @@ src/
                    file offset); loads/saves the `<file>.binox.json`
                    sidecar atomically
   decode.rs      — data-format decode table (integers + floats) shared by UI/CLI
-  discover.rs    — recursive-descent function discovery adapter
+  discover.rs    — recursive-descent function discovery adapter with
+                   per-root provenance and user-defined function seeds
   source_map.rs  — source file/line lookup shared by DWARF and PDB views
   disasm/        — application dispatch over `inst-decoders` and listing
                    builder (`listing.rs`); architectures in `x86.rs`,
@@ -412,6 +430,13 @@ multiple disassembly views coexist in the center dock and all observe the same
 document, while per-view state (cursor, selection, chosen section, layout)
 stays local.
 
+Every edit advances the document's content generation (undo restores the
+earlier state id), so metadata is re-parsed and disassembly/string panels
+refresh only when content changed. Selection changes bump a separate revision
+and publish explicit address-space locations/ranges through the shared
+`Document`; hex, disassembly and strings views both highlight and navigate
+cross-view selections.
+
 `AppModel` is a shared `Entity` owned by `Binox`. Each `Document` mirrors its
 metadata (name, path, dirty, length, owned bytes) into `AppModel` through the
 owning workspace, and each panel records which panel id is active for its
@@ -442,7 +467,8 @@ binox> quit
 ```
 
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
-`analyze <arch>`, `discover <arch>`, `info`, `symbols [filter]`,
+`analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
+`info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
 `search text|utf16|utf16le|utf16be|hex|imm|refs ...`,
 `patch <offset> <hex>`, `nop <arch> <offset> [len]`, `save [path]`,

@@ -5,7 +5,7 @@
 //! share one location-keyed store, persisted next to the original file as
 //! `<file>.binox.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,10 @@ pub struct Annotations {
     notes: BTreeMap<Location, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tags: BTreeMap<Location, Vec<String>>,
+    /// User-defined function starts (virtual addresses). These are fed to
+    /// discovery as `FunctionOrigin::UserDefined` boundaries.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    function_starts: BTreeSet<u64>,
 }
 
 impl Annotations {
@@ -242,9 +246,31 @@ impl Annotations {
         true
     }
 
+    /// User-defined function boundaries in ascending address order.
+    pub fn function_starts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.function_starts.iter().copied()
+    }
+
+    /// Mark or clear a user-defined function start. Returns whether the set
+    /// changed.
+    pub fn set_function_start(&mut self, address: u64, start: bool) -> bool {
+        if start {
+            self.function_starts.insert(address)
+        } else {
+            self.function_starts.remove(&address)
+        }
+    }
+
+    pub fn is_function_start(&self, address: u64) -> bool {
+        self.function_starts.contains(&address)
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.labels.is_empty() && self.notes.is_empty() && self.tags.is_empty()
+        self.labels.is_empty()
+            && self.notes.is_empty()
+            && self.tags.is_empty()
+            && self.function_starts.is_empty()
     }
 }
 
@@ -373,4 +399,19 @@ mod tests {
         let loaded = Annotations::load(Path::new("/tmp/does-not-exist-xyz"));
         assert!(loaded.is_empty());
     }
+    #[test]
+    fn user_function_starts_round_trip_with_annotations() {
+        let mut annotations = Annotations::default();
+        assert!(annotations.set_function_start(0x401000, true));
+        assert!(!annotations.set_function_start(0x401000, true));
+        assert!(annotations.is_function_start(0x401000));
+        assert_eq!(annotations.function_starts().collect::<Vec<_>>(), [0x401000]);
+        let json = serde_json::to_string(&annotations).unwrap();
+        assert!(json.contains("function_starts"));
+        let round: Annotations = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, annotations);
+        assert!(annotations.set_function_start(0x401000, false));
+        assert!(!annotations.is_function_start(0x401000));
+    }
+
 }

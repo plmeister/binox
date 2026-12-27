@@ -23,6 +23,9 @@ use crate::annotations::{Annotations, Location};
 use crate::app_model::{AppModel, PanelSlot};
 use crate::binary::{self, BinaryFormat, Section};
 use crate::document::Document;
+use crate::selection::{
+    AddressSpace, SelectionRange, SelectionState, next_selection_source,
+};
 use crate::strings::{self, PointerRef, StringFormat, StringHit, StringTag};
 use crate::theme;
 use crate::util::{hex_offset, human_size};
@@ -42,6 +45,8 @@ pub struct StringsPanel {
     doc_name: SharedString,
     doc_path: Option<PathBuf>,
     doc: Entity<Document>,
+    /// Document generation the cached strings/sections were produced from.
+    doc_generation: u64,
     app: Entity<AppModel>,
     root: WeakEntity<Workspace>,
     format: Option<BinaryFormat>,
@@ -54,6 +59,10 @@ pub struct StringsPanel {
     hits: Rc<Vec<StringHit>>,
     filtered: Rc<Vec<usize>>,
     selected: Option<usize>,
+    /// Identity used when publishing shared selections.
+    selection_source: u64,
+    /// Document selection revision already applied.
+    selection_revision: u64,
     refs: Vec<PointerRef>,
     refs_scanned: bool,
     code_refs: Vec<CodeRef>,
@@ -73,16 +82,53 @@ impl StringsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let doc_id = doc.read(cx).id;
-        let (doc_name, doc_path) = {
+        let (doc_name, doc_path, doc_generation) = {
             let doc = doc.read(cx);
-            (doc.name.clone(), doc.path.clone())
+            (doc.name.clone(), doc.path.clone(), doc.generation)
         };
         let doc_sub = cx.observe(&doc, |this, doc, cx| {
-            let doc = doc.read(cx);
-            this.doc_name = doc.name.clone();
-            this.doc_path = doc.path.clone();
+            let (name, path, generation, revision, source, ranges) = {
+                let doc = doc.read(cx);
+                let ranges: Vec<(u64, u64)> = doc
+                    .selection_ranges_in(AddressSpace::FileOffset)
+                    .into_iter()
+                    .map(|range| (range.start, range.end()))
+                    .collect();
+                (
+                    doc.name.clone(),
+                    doc.path.clone(),
+                    doc.generation,
+                    doc.selection_revision,
+                    doc.selection_source,
+                    ranges,
+                )
+            };
+            this.doc_name = name;
+            this.doc_path = path;
+            if this.doc_generation != generation {
+                this.doc_generation = generation;
+                this.scan(cx);
+                this.status = format!("{} · refreshed after document change", this.status).into();
+            }
+            if this.selection_revision != revision {
+                this.selection_revision = revision;
+                if source != Some(this.selection_source) {
+                    let hit_index = this.hits.iter().position(|hit| {
+                        let start = hit.offset;
+                        let end = start.saturating_add(hit.length.max(1));
+                        ranges.iter().any(|&(s, e)| {
+                            let e = e.max(s.saturating_add(1));
+                            start < e && s < end
+                        })
+                    });
+                    if let Some(index) = hit_index {
+                        this.select_hit_inner(index, false, cx);
+                    }
+                }
+            }
             cx.notify();
         });
+        let selection_source = next_selection_source();
         let annotations = doc_path
             .as_deref()
             .map(Annotations::load)
@@ -135,6 +181,7 @@ impl StringsPanel {
             doc_name,
             doc_path,
             doc,
+            doc_generation,
             app,
             root,
             format: None,
@@ -147,6 +194,8 @@ impl StringsPanel {
             hits: Rc::new(Vec::new()),
             filtered: Rc::new(Vec::new()),
             selected: None,
+            selection_source,
+            selection_revision: 0,
             refs: Vec::new(),
             refs_scanned: false,
             code_refs: Vec::new(),
@@ -184,8 +233,9 @@ impl StringsPanel {
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
-        let (len, format, sections, hits) = {
+        let (len, format, sections, hits, generation) = {
             let doc = self.doc.read(cx);
+            let generation = doc.generation;
             let buffer = &doc.buffer;
             let len = buffer.len();
             let info = binary::parse_file(len, &|offset, read_len| buffer.slice(offset, read_len))
@@ -203,8 +253,9 @@ impl StringsPanel {
             } else {
                 strings::scan(len, &|offset, read_len| buffer.slice(offset, read_len), self.min_len)
             };
-            (len, format, sections, hits)
+            (len, format, sections, hits, generation)
         };
+        self.doc_generation = generation;
         match hits {
             Ok(hits) => {
                 self.format = format;
@@ -264,12 +315,19 @@ impl StringsPanel {
     }
 
     fn select_hit(&mut self, hit_index: usize, cx: &mut Context<Self>) {
-        if self.selected == Some(hit_index) {
-            return;
-        }
+        self.select_hit_inner(hit_index, true, cx);
+    }
+
+    fn select_hit_inner(&mut self, hit_index: usize, publish: bool, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(hit_index).cloned() else {
             return;
         };
+        if self.selected == Some(hit_index) {
+            if publish {
+                self.publish_hit_selection(hit.offset, hit.length, cx);
+            }
+            return;
+        }
         self.selected = Some(hit_index);
         self.refs.clear();
         self.refs_scanned = false;
@@ -298,7 +356,27 @@ impl StringsPanel {
             self.refs.len()
         )
         .into();
+        if publish {
+            self.publish_hit_selection(hit.offset, hit.length, cx);
+        }
         cx.notify();
+    }
+
+    fn publish_hit_selection(&self, offset: u64, length: u64, cx: &mut Context<Self>) {
+        let source = self.selection_source;
+        let mut state = SelectionState::default();
+        let range = SelectionRange::new(
+            AddressSpace::FileOffset,
+            offset,
+            length.max(1),
+        );
+        state.select_range(range, source);
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            if doc.publish_selection(source, state) {
+                cx.notify();
+            }
+        });
     }
 
     fn virtual_address(&self, offset: u64) -> u64 {

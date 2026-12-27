@@ -112,6 +112,42 @@ fn build_disassembly_menu(
         .checked(state.arm_push_pop_aliases),
     );
 
+    let interpretation_count = state.interpretation_count;
+    let active_interpretation = state.active_interpretation.clone();
+    let interpretation_root = root.clone();
+    menu = menu.submenu("Interpretations", window, cx, move |mut submenu, _, _| {
+        if let Some(label) = &active_interpretation {
+            submenu = submenu.item(
+                PopupMenuItem::new(format!("Active: {label}")).disabled(true),
+            );
+        } else {
+            submenu = submenu.item(
+                PopupMenuItem::new("No interpretation active").disabled(true),
+            );
+        }
+        submenu = submenu.item(disasm_menu_item(
+            interpretation_root.clone(),
+            "Add at selected instruction",
+            DisasmMenuAction::AddInterpretation,
+        ));
+        submenu = submenu.item(
+            disasm_menu_item(
+                interpretation_root.clone(),
+                "Next interpretation",
+                DisasmMenuAction::NextInterpretation,
+            )
+            .disabled(interpretation_count == 0),
+        );
+        submenu.item(
+            disasm_menu_item(
+                interpretation_root.clone(),
+                "Previous interpretation",
+                DisasmMenuAction::PreviousInterpretation,
+            )
+            .disabled(interpretation_count == 0),
+        )
+    });
+
     menu = menu.separator();
     menu = menu.item(
         disasm_menu_item(root.clone(), "Listing", DisasmMenuAction::ShowListing)

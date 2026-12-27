@@ -89,27 +89,25 @@ fn is_block_terminator(control_flow: &ControlFlow) -> bool {
     )
 }
 
+fn resolve_target(instruction: &Instruction, target: Target) -> Option<Address> {
+    instruction.resolved_target(target)
+}
+
 fn offset_address(address: Address, delta: i64) -> Option<Address> {
-    let apply = |value: u64| -> Option<u64> {
-        let result = (value as i128).checked_add(delta as i128)?;
-        u64::try_from(result).ok()
-    };
     match address {
-        Address::Virtual(value) => apply(value).map(Address::Virtual),
-        Address::FileOffset(value) => apply(value).map(Address::FileOffset),
+        Address::Virtual(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(Address::Virtual)
+        }
+        Address::FileOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(Address::FileOffset)
+        }
         Address::MethodOffset(value) => {
             let result = (value as i128).checked_add(delta as i128)?;
             let result = u32::try_from(result).ok()?;
             Some(Address::MethodOffset(result))
         }
-    }
-}
-
-fn resolve_target(instruction: &Instruction, target: Target) -> Option<Address> {
-    match target {
-        Target::Direct(address) => Some(address),
-        Target::Relative(displacement) => offset_address(instruction.address, displacement),
-        Target::Indirect | Target::Unknown => None,
     }
 }
 
@@ -473,4 +471,46 @@ mod tests {
         assert_eq!(cfgs[0].edges.len(), 0);
         assert_eq!(cfgs[1].edges.len(), 0);
     }
+    #[test]
+    fn relative_targets_resolve_from_instruction_end_and_match_direct() {
+        use inst_model::{Address, InstructionSet, Target};
+        let relative = Instruction::new(Address::Virtual(0x1000), 2, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(3),
+                condition: Condition::Always,
+            });
+        let direct = Instruction::new(Address::Virtual(0x1002), 2, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Direct(Address::Virtual(0x1005)),
+                condition: Condition::Always,
+            });
+        let target = insn(0x1005, 1, ControlFlow::Return);
+        let cfg_rel = build_cfg(&[relative, target.clone()]);
+        let cfg_direct = build_cfg(&[direct, target]);
+        assert_eq!(cfg_rel.blocks.len(), 2);
+        assert_eq!(cfg_rel.blocks[0].successors, vec![1]);
+        assert_eq!(cfg_rel.edges, cfg_direct.edges);
+        assert_eq!(cfg_rel.blocks[0].successors, cfg_direct.blocks[0].successors);
+
+        // Backward branch relative to the end of a longer instruction.
+        let back = Instruction::new(Address::Virtual(0x1005), 5, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(-0x0A),
+                condition: Condition::Always,
+            });
+        let head = insn(0x1000, 1, ControlFlow::Sequential);
+        let cfg = build_cfg(&[head, back]);
+        assert_eq!(cfg.blocks.len(), 1);
+        assert_eq!(cfg.blocks[0].successors, vec![0]);
+
+        let call = Instruction::new(Address::Virtual(0x2000), 3, InstructionSet::X86_64, "call", 0)
+            .with_control_flow(ControlFlow::Call {
+                target: Target::Relative(0x0D),
+            });
+        let callee = insn(0x2010, 1, ControlFlow::Return);
+        let cfg = build_cfg(&[call, callee]);
+        assert_eq!(cfg.calls.len(), 1);
+        assert_eq!(cfg.calls[0].target_block, Some(0));
+    }
+
 }

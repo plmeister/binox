@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use inst_model::{
     AddressingMode, ControlFlow, Instruction, MetadataKind, Operand, OperandAccess, RegisterClass,
-    Target,
 };
 
 /// Why an instruction references an address.
@@ -93,7 +92,7 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
     let next = address_value(instruction.address).saturating_add(instruction.size as u64);
     let indirect_call_memory = matches!(
         &instruction.control_flow,
-        ControlFlow::Call { target } if !matches!(target, Target::Direct(_))
+        ControlFlow::Call { target } if !target.is_direct()
     )
     .then_some(ReferenceKind::CallTarget);
     let mut out = Vec::new();
@@ -109,18 +108,18 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
 
     match &instruction.control_flow {
         ControlFlow::Branch { target, .. } | ControlFlow::IndirectBranch { target } => {
-            if let Target::Direct(address) = target {
+            if let Some(address) = instruction.resolved_target(*target) {
                 push(
-                    address_value(*address),
+                    address_value(address),
                     ReferenceKind::BranchTarget,
                     OperandAccess::READ,
                 );
             }
         }
         ControlFlow::Call { target } => {
-            if let Target::Direct(address) = target {
+            if let Some(address) = instruction.resolved_target(*target) {
                 push(
-                    address_value(*address),
+                    address_value(address),
                     ReferenceKind::CallTarget,
                     OperandAccess::READ,
                 );
@@ -172,12 +171,10 @@ pub fn references(instruction: &Instruction) -> Vec<Reference> {
                 };
                 push(address, kind, entry.access);
             }
-            Operand::BranchTarget(Target::Direct(address)) => {
-                push(
-                    address_value(*address),
-                    ReferenceKind::BranchTarget,
-                    entry.access,
-                );
+            Operand::BranchTarget(target) => {
+                if let Some(address) = instruction.resolved_target(*target) {
+                    push(address_value(address), ReferenceKind::BranchTarget, entry.access);
+                }
             }
             _ => {}
         }
@@ -302,4 +299,27 @@ mod tests {
             .with_operand(OperandEntry::explicit(meta(MetadataKind::Method), OperandAccess::READ));
         assert_eq!(references(&method)[0].kind, ReferenceKind::Metadata);
     }
+    #[test]
+    fn relative_branch_and_call_targets_are_indexed() {
+        let branch = Instruction::new(Address::Virtual(0x1000), 2, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(3),
+                condition: Condition::Always,
+            });
+        let call = Instruction::new(Address::Virtual(0x1002), 5, InstructionSet::X86_64, "call", 0)
+            .with_control_flow(ControlFlow::Call {
+                target: Target::Relative(-0x0C),
+            });
+        let refs = references(&branch);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].address, 0x1005);
+        assert_eq!(refs[0].kind, ReferenceKind::BranchTarget);
+        let call_refs = references(&call);
+        assert_eq!(call_refs[0].address, 0x0FFB);
+        assert_eq!(call_refs[0].kind, ReferenceKind::CallTarget);
+        let index = build_xrefs(&[branch, call]);
+        assert_eq!(index.references_to(0x1005)[0].from, 0x1000);
+        assert_eq!(index.references_to(0x0FFB)[0].kind, ReferenceKind::CallTarget);
+    }
+
 }

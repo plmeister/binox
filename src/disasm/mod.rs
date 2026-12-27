@@ -484,4 +484,61 @@ mod tests {
             }
         ));
     }
+    #[test]
+    fn branch_targets_agree_across_architectures_and_analysis_layers() {
+        use crate::annotations::Annotations;
+        use inst_analysis::{build_cfg, build_xrefs, resolve_constants};
+
+        // (arch, bytes, base, expected target, expect CFG self-loop)
+        let cases: &[(Arch, &[u8], u64, u64, bool)] = &[
+            // x86 forward short branch: end 0x1002 + 3 = 0x1005
+            (Arch::X86_64, &[0xEB, 0x03, 0x90, 0x90, 0x90, 0xC3], 0x1000, 0x1005, false),
+            // x86 backward short branch to itself: end 0x1002 - 2 = 0x1000
+            (Arch::X86_64, &[0xEB, 0xFE], 0x1000, 0x1000, true),
+            // ARM branch to itself (A32 PC = instr + 8): 0x1008 - 8 = 0x1000
+            (Arch::Arm, &[0xFE, 0xFF, 0xFF, 0xEA], 0x1000, 0x1000, true),
+            // Thumb branch to itself (T32 PC = instr + 4): 0x1004 - 4 = 0x1000
+            (Arch::Thumb, &[0xFE, 0xE7], 0x1000, 0x1000, true),
+            // AArch64 branch to itself (imm26 = 0)
+            (Arch::Arm64, &[0x00, 0x00, 0x00, 0x14], 0x1000, 0x1000, true),
+            // AArch64 forward branch (imm26 = 2)
+            (Arch::Arm64, &[0x02, 0x00, 0x00, 0x14], 0x1000, 0x1008, false),
+        ];
+
+        for &(arch, bytes, base, expected, self_loop) in cases {
+            let listing = listing::build(arch, bytes, base, 16, &Annotations::default()).unwrap();
+            assert_eq!(listing.rows[0].target, Some(expected), "{arch:?} listing");
+            assert_eq!(listing::branch_target(&listing.rows[0].instruction), Some(expected));
+
+            let refs = build_xrefs(std::slice::from_ref(&listing.rows[0].instruction));
+            assert_eq!(refs.references_to(expected).len(), 1, "{arch:?} xrefs");
+
+            let constants = resolve_constants(&listing.rows[0].instruction);
+            assert!(
+                constants.iter().any(|constant| constant.value == expected),
+                "{arch:?} constants"
+            );
+
+            let cfg = build_cfg(
+                &listing
+                    .rows
+                    .iter()
+                    .map(|row| row.instruction.clone())
+                    .collect::<Vec<_>>(),
+            );
+            if self_loop {
+                assert_eq!(cfg.blocks[0].successors, vec![0], "{arch:?} cfg self-loop");
+            } else if expected == 0x1005 {
+                // The x86 case includes the target instruction at 0x1005.
+                let target_block = cfg
+                    .block_for_address(inst_model::Address::Virtual(expected))
+                    .expect("target block");
+                assert!(
+                    cfg.blocks[0].successors.contains(&target_block),
+                    "{arch:?} cfg forward"
+                );
+            }
+        }
+    }
+
 }

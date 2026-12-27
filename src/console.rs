@@ -73,6 +73,44 @@ impl Console {
         }
     }
 
+    /// User-defined function starts persisted in the open file's sidecar.
+    fn user_functions(&self) -> Vec<u64> {
+        self.path
+            .as_deref()
+            .map(crate::annotations::Annotations::load)
+            .map(|annotations| annotations.function_starts().collect())
+            .unwrap_or_default()
+    }
+
+    fn set_user_function(&mut self, address: u64, start: bool) {
+        let Some(path) = self.path.clone() else {
+            self.emit_fail("function", "No file open");
+            return;
+        };
+        let mut annotations = crate::annotations::Annotations::load(&path);
+        let changed = annotations.set_function_start(address, start);
+        if changed {
+            if let Err(err) = annotations.save(&path) {
+                self.emit_fail("function", &format!("Could not save annotations: {err}"));
+                return;
+            }
+        }
+        if self.json_now {
+            emit_json(json!({
+                "command": "function",
+                "ok": true,
+                "address": address,
+                "user_defined": start,
+                "changed": changed,
+            }));
+        } else {
+            println!(
+                "{}user-defined function at {address:#x}",
+                if start { "" } else { "cleared " }
+            );
+        }
+    }
+
     fn emit_fail(&self, command: &str, message: &str) {
         if self.json_now {
             emit_json(json!({"command": command, "ok": false, "error": message}));
@@ -736,8 +774,15 @@ impl Console {
             }
             None => vec![binary::raw_section(len)],
         };
-        let discovered =
-            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options);
+        let user_functions = self.user_functions();
+        let discovered = discovery::discover_with_options_and_user_functions(
+            arch,
+            info.as_ref(),
+            buffer,
+            max_instructions,
+            self.options,
+            &user_functions,
+        );
         let use_discovery = discovered
             .as_ref()
             .is_some_and(|result| !result.instructions.is_empty());
@@ -810,6 +855,13 @@ impl Console {
                     .filter(|address| in_section(address))
                     .copied()
                     .collect();
+                hints.origins = result
+                    .hints
+                    .origins
+                    .iter()
+                    .filter(|(address, _)| in_section(address))
+                    .map(|(address, origins)| (*address, origins.clone()))
+                    .collect();
                 hints.internal_targets = result
                     .hints
                     .internal_targets
@@ -820,6 +872,13 @@ impl Console {
                 for function in &result.functions {
                     if in_section(&function.start) {
                         hints.starts.insert(function.start);
+                        for origin in &function.candidate_origins {
+                            hints
+                                .origins
+                                .entry(function.start)
+                                .or_default()
+                                .insert(*origin);
+                        }
                     }
                 }
                 hints.split_gaps = result.hints.split_gaps;
@@ -945,9 +1004,15 @@ impl Console {
             .as_ref()
             .map(|info| info.format.label())
             .unwrap_or("unknown");
-        let Some(result) =
-            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options)
-        else {
+        let user_functions = self.user_functions();
+        let Some(result) = discovery::discover_with_options_and_user_functions(
+            arch,
+            info.as_ref(),
+            buffer,
+            max_instructions,
+            self.options,
+            &user_functions,
+        ) else {
             self.emit_fail(
                 "discover",
                 &format!(
@@ -1002,12 +1067,14 @@ impl Console {
         println!("functions ({}):", result.functions.len());
         for function in result.functions.iter().take(64) {
             println!(
-                "  [{}] {} {:#x}..{:#x} ({} insns)",
+                "  [{}] {} {:#x}..{:#x} ({} insns) [{} {}%]",
                 function.id,
                 function.name,
                 function.start,
                 function.end,
                 function.instruction_count,
+                function.origin.as_str(),
+                function.confidence,
             );
         }
         if result.functions.len() > 64 {
@@ -2223,6 +2290,22 @@ impl Console {
         }
     }
 
+    fn function_command(&mut self, args: &[String]) {
+        let (clear, raw) = match args {
+            [raw] => (false, raw.as_str()),
+            [mode, raw] if mode == "clear" || mode == "remove" => (true, raw.as_str()),
+            _ => {
+                self.emit_fail("function", "Usage: function <address> | function clear <address>");
+                return;
+            }
+        };
+        let Some(address) = parse_number(raw) else {
+            self.emit_fail("function", &format!("Invalid address: {raw}"));
+            return;
+        };
+        self.set_user_function(address, !clear);
+    }
+
     fn help(&self) {
         let lines = [
             "  open <path>      open a file",
@@ -2231,6 +2314,7 @@ impl Console {
             "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm, wasm)",
             "  analyze <arch> [max] [focus]  recursively discover code and print classification, functions, call graph, constants, CFG, xrefs, jump tables",
             "  discover <arch> [max]  recursively discover reachable functions and jump tables",
+            "  function <address> | function clear <address>  define/remove a user function boundary in the sidecar",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
             "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
@@ -2521,6 +2605,13 @@ fn function_json(function: &inst_analysis::Function) -> Value {
         "start": function.start,
         "end": function.end,
         "instruction_count": function.instruction_count,
+        "origin": function.origin.as_str(),
+        "confidence": function.confidence,
+        "candidate_origins": function
+            .candidate_origins
+            .iter()
+            .map(|origin| origin.as_str())
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -2568,6 +2659,13 @@ fn analysis_json(
                 "start": function.start,
                 "end": function.end,
                 "instruction_count": function.instruction_count,
+                "origin": function.origin.as_str(),
+                "confidence": function.confidence,
+                "candidate_origins": function
+                    .candidate_origins
+                    .iter()
+                    .map(|origin| origin.as_str())
+                    .collect::<Vec<_>>(),
                 "callers": summary.call_graph.callers_of(function.id),
                 "callees": summary.call_graph.callees_of(function.id),
                 "source": source.as_ref().map(source_location_json),
@@ -2926,12 +3024,14 @@ fn print_analysis(
             .map(|line| format!(" @ {}:{}", line.file, line.line))
             .unwrap_or_default();
         println!(
-            "  [{}] {} {:#x}..{:#x} ({} insns) callers={:?} callees={:?}{source}",
+            "  [{}] {} {:#x}..{:#x} ({} insns) [{} {}%] callers={:?} callees={:?}{source}",
             function.id,
             function.name,
             function.start,
             function.end,
             function.instruction_count,
+            function.origin.as_str(),
+            function.confidence,
             callers
                 .iter()
                 .map(|id| names.get(id).copied().unwrap_or("?"))
@@ -3143,6 +3243,7 @@ impl Console {
             "disasm" => self.disasm(&parts[1..]),
             "analyze" => self.analyze(&parts[1..]),
             "discover" => self.discover(&parts[1..]),
+            "function" => self.function_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),

@@ -39,6 +39,8 @@ pub(crate) struct FunctionMeta {
     pub instruction_count: usize,
     pub block_count: usize,
     pub rows: Range<usize>,
+    pub origin: inst_analysis::FunctionOrigin,
+    pub confidence: u8,
 }
 
 /// Call graph and function boundaries for the current section listing.
@@ -89,6 +91,8 @@ impl SectionGraph {
                 instruction_count: function.instruction_count,
                 block_count,
                 rows: start..end,
+                origin: function.origin,
+                confidence: function.confidence,
             });
         }
         if functions.is_empty() {
@@ -173,6 +177,8 @@ pub(crate) struct GraphFunction {
     pub instruction_count: usize,
     pub caller_count: usize,
     pub callee_count: usize,
+    pub origin: inst_analysis::FunctionOrigin,
+    pub confidence: u8,
 }
 
 impl GraphFunction {
@@ -729,6 +735,8 @@ pub(crate) fn build_view(
             instruction_count: draft.meta.instruction_count,
             caller_count: draft.caller_count,
             callee_count: draft.callee_count,
+            origin: draft.meta.origin,
+            confidence: draft.meta.confidence,
         });
     }
 
@@ -982,7 +990,14 @@ impl DisasmPanel {
         let focus_label = graph
             .focus
             .and_then(|id| graph.function(id))
-            .map(|function| function.name.clone())
+            .map(|function| {
+                format!(
+                    "{} [{} {}%]",
+                    function.name,
+                    function.origin.as_str(),
+                    function.confidence
+                )
+            })
             .unwrap_or_else(|| "(no function)".into());
 
         let info = h_flex()
@@ -1181,6 +1196,24 @@ impl DisasmPanel {
                         .text_color(rgb(theme::FAINT))
                         .child(format!("{:#X}..{:#X}", function.start, function.end)),
                 )
+                .when(function.origin != inst_analysis::FunctionOrigin::Symbol, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(8.0))
+                            .text_color(rgb(if function.origin
+                                == inst_analysis::FunctionOrigin::Heuristic
+                            {
+                                theme::DIRTY
+                            } else {
+                                theme::MUTED
+                            }))
+                            .child(format!(
+                                "{} {}%",
+                                function.origin.as_str(),
+                                function.confidence
+                            )),
+                    )
+                })
                 .child(div().flex_1())
                 .child(
                     div()

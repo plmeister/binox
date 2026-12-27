@@ -341,15 +341,60 @@ pub struct MetadataRef {
 }
 
 /// A branch or call target.
+///
+/// `Relative` is a signed displacement from the **end** of the instruction
+/// (the next instruction address). Architectures whose branch base is the
+/// instruction address or an architecturally biased PC (for example ARM's
+/// `PC+8`, Thumb's `PC+4` and AArch64's current PC) have their decoders emit
+/// an absolute [`Target::Direct`] address instead. Analysis code resolves
+/// every target through [`Target::resolve`] or
+/// [`Instruction::resolved_target`] so direct and relative forms behave
+/// identically and no consumer re-implements the offset rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Direct(Address),
-    /// Relative displacement from the instruction address (bytes/bytecode).
+    /// Signed displacement from the end of the instruction (bytes/bytecode).
     Relative(i64),
     /// Register/stack/media indirect target; the full expression lives in an
     /// operand if present.
     Indirect,
     Unknown,
+}
+
+fn offset_address(address: Address, delta: i64) -> Option<Address> {
+    match address {
+        Address::Virtual(value) | Address::FileOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(|value| match address {
+                Address::Virtual(_) => Address::Virtual(value),
+                _ => Address::FileOffset(value),
+            })
+        }
+        Address::MethodOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u32::try_from(result).ok().map(Address::MethodOffset)
+        }
+    }
+}
+
+impl Target {
+    /// Resolve this target to an absolute address in the instruction's address
+    /// space. `Relative` is applied to the end of the instruction
+    /// (`instruction_address + instruction_size`).
+    pub fn resolve(self, instruction_address: Address, instruction_size: u8) -> Option<Address> {
+        match self {
+            Self::Direct(address) => Some(address),
+            Self::Relative(displacement) => offset_address(
+                instruction_address,
+                i64::from(instruction_size).checked_add(displacement)?,
+            ),
+            Self::Indirect | Self::Unknown => None,
+        }
+    }
+
+    pub fn is_direct(self) -> bool {
+        matches!(self, Self::Direct(_) | Self::Relative(_))
+    }
 }
 
 /// Operand variants shared by native and managed instruction sets.
@@ -802,6 +847,13 @@ impl Instruction {
 
     pub fn is_conditional(&self) -> bool {
         self.control_flow.is_conditional()
+    }
+
+    /// Resolve a control-flow or operand target against this instruction's
+    /// address and encoded length. The single canonical target-resolution
+    /// entry point used by analysis, listings and cross-references.
+    pub fn resolved_target(&self, target: Target) -> Option<Address> {
+        target.resolve(self.address, self.size)
     }
 
     pub fn reads_memory(&self) -> bool {
@@ -1492,4 +1544,24 @@ mod tests {
         let mem_effects = memory_effects(&push);
         assert_eq!(mem_effects.writes.len(), 1);
     }
+    #[test]
+    fn relative_targets_resolve_from_instruction_end() {
+        use crate::{Address, Target};
+        // Forward and backward relative branches with different lengths.
+        assert_eq!(Target::Relative(3).resolve(Address::Virtual(0x1000), 2), Some(Address::Virtual(0x1005)));
+        assert_eq!(Target::Relative(-2).resolve(Address::Virtual(0x1000), 2), Some(Address::Virtual(0x1000)));
+        assert_eq!(Target::Relative(-8).resolve(Address::Virtual(0x1000), 4), Some(Address::Virtual(0xFFC)));
+        assert_eq!(Target::Relative(0).resolve(Address::FileOffset(0x20), 5), Some(Address::FileOffset(0x25)));
+        assert_eq!(Target::Relative(4).resolve(Address::MethodOffset(0x10), 2), Some(Address::MethodOffset(0x16)));
+        assert_eq!(Target::Relative(-0x20).resolve(Address::MethodOffset(0x10), 1), None);
+        assert_eq!(Target::Direct(Address::Virtual(0x2000)).resolve(Address::Virtual(0x1000), 7), Some(Address::Virtual(0x2000)));
+        assert_eq!(Target::Indirect.resolve(Address::Virtual(0x1000), 7), None);
+        let mut insn = Instruction::new(Address::Virtual(0x1000), 5, InstructionSet::X86_64, "jmp", 0);
+        insn.control_flow = ControlFlow::Branch {
+            target: Target::Relative(0x20),
+            condition: Condition::Always,
+        };
+        assert_eq!(insn.resolved_target(Target::Relative(0x20)), Some(Address::Virtual(0x1025)));
+    }
+
 }
