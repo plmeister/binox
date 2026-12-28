@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::dock::{
     DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, Panel, PanelId, panel_handle,
@@ -343,6 +344,16 @@ impl Workspace {
         });
         let cursor_panel = cx.new(|cx| CursorDataPanel::new(app.clone(), root.clone(), cx));
 
+        let initial_status: SharedString = if let Some(path) = &path {
+            let notice = doc.read(cx).detection().message();
+            if doc.read(cx).detection().is_recognized() {
+                format!("Opened {}", path.display()).into()
+            } else {
+                format!("Opened {} — {notice}", path.display()).into()
+            }
+        } else {
+            "New untitled document".into()
+        };
         let mut this = Self {
             id,
             doc,
@@ -354,11 +365,7 @@ impl Workspace {
             goto_input,
             find_input,
             layout,
-            status: if let Some(path) = &path {
-                format!("Opened {}", path.display()).into()
-            } else {
-                "New untitled document".into()
-            },
+            status: initial_status,
             hex_tabs: vec![hex_panel.downgrade()],
             disasm_tabs: Vec::new(),
             strings_tabs: Vec::new(),
@@ -409,6 +416,26 @@ impl Workspace {
             cx.notify();
         });
         this._subscriptions = vec![dock_sub, path_sub, app_sub, doc_sub];
+
+        // Poll the backing file so external modification/truncation/replacement
+        // is reported promptly without ever touching invalid mapped pages.
+        let watched_doc = this.doc.downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let alive = watched_doc.update(cx, |doc, cx| {
+                    if doc.check_backing() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         match startup_tab {
             StartupTab::None => {}
@@ -2029,7 +2056,18 @@ impl Render for Workspace {
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx))
             .is_some();
-        let active_info: Option<(SharedString, bool, u64, u64, usize, u64, usize, Option<String>)> = {
+        #[allow(clippy::type_complexity)]
+        let active_info: Option<(
+            SharedString,
+            bool,
+            u64,
+            u64,
+            usize,
+            u64,
+            usize,
+            Option<String>,
+            Option<(String, bool)>,
+        )> = {
             let doc = self.doc.read(cx);
             let app = self.app.read(cx);
             let entry = app.workspace(self.id);
@@ -2037,6 +2075,14 @@ impl Render for Workspace {
             let address_text = self
                 .current_hex_panel(cx)
                 .and_then(|panel| panel.read(cx).cursor_address_text(cx));
+            let notice = if let Some(backing) = doc.backing_notice() {
+                Some((backing, true))
+            } else {
+                match doc.detection() {
+                    crate::binary::DetectionStatus::Recognized(_) => None,
+                    status => Some((status.message(), false)),
+                }
+            };
             Some((
                 doc.name.clone(),
                 doc.buffer.is_dirty(),
@@ -2046,6 +2092,7 @@ impl Render for Workspace {
                 doc.buffer.owned_bytes(),
                 doc.buffer.piece_count(),
                 address_text,
+                notice,
             ))
         };
 
@@ -2097,6 +2144,7 @@ impl Render for Workspace {
             owned,
             pieces,
             address_text,
+            notice,
         )) = active_info
         {
             let mut right = h_flex()
@@ -2115,6 +2163,14 @@ impl Render for Workspace {
                     len,
                     human_size(len)
                 ));
+            if let Some((message, stale)) = notice {
+                right = right.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(if stale { theme::DIRTY } else { theme::ACCENT }))
+                        .child(message),
+                );
+            }
             if let Some(address_text) = address_text {
                 right = right.child(
                     div()

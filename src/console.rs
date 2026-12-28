@@ -126,14 +126,24 @@ impl Console {
                     let display_path = path.display().to_string();
                     self.buffer = Some(buffer);
                     self.path = Some(path);
+                    let detection = match self.parse_info() {
+                        Ok(Some(info)) => binary::DetectionStatus::Recognized(info.format),
+                        Ok(None) => binary::DetectionStatus::Unsupported,
+                        Err(err) => binary::DetectionStatus::Malformed(err),
+                    };
                     if self.json_now {
                         emit_json(json!({
                             "command": "open",
                             "ok": true,
                             "path": display_path,
+                            "detection": detection.message(),
+                            "recognised": detection.is_recognized(),
                         }));
                     } else {
                         println!("Opened {display_path}");
+                        if !detection.is_recognized() {
+                            println!("warning: {}", detection.message());
+                        }
                     }
                 }
                 Err(err) => self.emit_fail("open", &format!("Could not open {raw}: {err}")),
@@ -1138,11 +1148,14 @@ impl Console {
         match self.parse_info() {
             Ok(Some(info)) => Some(info),
             Ok(None) => {
-                self.emit_fail(command, "Unrecognised or unreadable binary format");
+                self.emit_fail(
+                    command,
+                    "Unsupported file format (not a recognised binary container); raw inspection is still available",
+                );
                 None
             }
             Err(err) => {
-                self.emit_fail(command, &err);
+                self.emit_fail(command, &format!("Malformed binary: {err}"));
                 None
             }
         }

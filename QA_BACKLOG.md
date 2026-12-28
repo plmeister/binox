@@ -31,8 +31,21 @@ of these systems. Avoid allowing individual UI panels to independently infer
 control flow, resolve addresses or reconstruct instruction semantics. That
 logic belongs in shared analysis code, with explicit confidence and provenance.
 
-### Foundation status (tracked on `feat/qa-foundation`)
+### Milestone 1 status (tracked on `feat/qa-foundation`)
 
+- [x] **BIN-001** — The buffer records the backing file's path, identity
+  (device/inode/ctime on Unix), length and modification time, and re-checks it
+  on a workspace poll. In-place modification/truncation remaps safely and
+  zero-fills any bytes beyond the new EOF (never touching invalid mapped
+  pages); replacement/removal keep the original mapping readable. Stale state
+  is shown in the status bar and metadata/panels refresh on content changes.
+- [x] **BIN-004** — `DetectionStatus` distinguishes recognised containers from
+  unsupported data and malformed binaries with the parser failure reason.
+  ELF/PE/Mach-O/WASM/Java parsers report truncated headers and out-of-range
+  tables as errors, Document preserves the reason while keeping raw bytes
+  available, the status bar shows it persistently, and console `open`/`info`
+  report the distinction. Tests cover malformed/unsupported inputs and
+  truncated magic prefixes without panics.
 - [x] **BIN-002** — `Document` owns a buffer-derived generation (undo restores
   earlier ids); metadata re-parses on edit, and disassembly/strings refresh on
   generation change while selection-only updates avoid byte-derived work.

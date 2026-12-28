@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
-use crate::buffer::DocumentBuffer;
+use crate::buffer::{BackingStatus, DocumentBuffer};
+use crate::binary::DetectionStatus;
 use crate::selection::{
     AddressSpace, DocumentLocation, SelectionRange, SelectionState,
 };
@@ -40,6 +41,11 @@ pub struct Document {
     pub generation: u64,
     /// Document generation the cached `binary_info` was parsed from.
     pub binary_info_generation: u64,
+    /// Container detection outcome for the current bytes: recognised,
+    /// unsupported or malformed with the parser's failure reason.
+    pub detection: DetectionStatus,
+    /// External state of the backing file (stale warning when it changes).
+    pub backing_status: BackingStatus,
     /// Shared selection state. Every view observes the document entity, so a
     /// publish bumps this revision and all other views refresh their
     /// highlights (and, when appropriate, navigate to the primary location).
@@ -57,6 +63,7 @@ impl Document {
             None => format!("untitled-{id}").into(),
         };
         let generation = buffer.generation();
+        let backing_status = buffer.backing_status().clone();
         let mut document = Self {
             id,
             name,
@@ -65,6 +72,8 @@ impl Document {
             binary_info: None,
             generation,
             binary_info_generation: u64::MAX,
+            detection: DetectionStatus::Unsupported,
+            backing_status,
             selection: SelectionState::default(),
             selection_revision: 0,
             selection_source: None,
@@ -83,18 +92,48 @@ impl Document {
         }
         let len = self.buffer.len();
         let buffer = &self.buffer;
-        let mut binary_info = crate::binary::parse_file(len, &|off, read_len| {
+        let parsed = crate::binary::parse_file(len, &|off, read_len| {
             buffer.slice(off, read_len)
-        })
-        .ok()
-        .flatten();
+        });
+        let (mut binary_info, detection) = match parsed {
+            Ok(Some(info)) => {
+                let detection = DetectionStatus::Recognized(info.format);
+                (Some(info), detection)
+            }
+            Ok(None) => (None, DetectionStatus::Unsupported),
+            Err(reason) => (None, DetectionStatus::Malformed(reason)),
+        };
         if let Some(info) = binary_info.as_mut() {
             crate::binary::attach_sibling_pdb(info, self.path.as_deref());
         }
         self.binary_info = binary_info;
+        self.detection = detection;
         self.generation = generation;
         self.binary_info_generation = generation;
         true
+    }
+
+    /// Current container detection status.
+    pub fn detection(&self) -> &DetectionStatus {
+        &self.detection
+    }
+
+    /// Re-stat the backing file and report external modification, truncation,
+    /// replacement or removal. Returns true when the buffer content or the
+    /// stale status changed; metadata is re-parsed when bytes changed.
+    pub fn check_backing(&mut self) -> bool {
+        let old_status = self.backing_status.clone();
+        let buffer_changed = self.buffer.check_backing();
+        self.backing_status = self.buffer.backing_status().clone();
+        if buffer_changed {
+            self.refresh_metadata();
+        }
+        old_status != self.backing_status || buffer_changed
+    }
+
+    /// Warning shown when the backing file changed externally.
+    pub fn backing_notice(&self) -> Option<String> {
+        self.backing_status.message()
     }
 
     /// Apply an undoable buffer edit and invalidate derived metadata when the
@@ -259,7 +298,8 @@ impl Document {
 mod tests {
     use super::Document;
     use crate::binary::{BinaryFormat, BinaryInfo, Section};
-    use crate::buffer::DocumentBuffer;
+    use crate::buffer::{BackingStatus, DocumentBuffer};
+use crate::binary::DetectionStatus;
     use crate::selection::{
         AddressSpace, DocumentLocation, Highlight, HighlightKind, SelectionRange, SelectionState,
     };
@@ -356,6 +396,50 @@ mod tests {
         assert!(doc.metadata_is_current());
         assert_eq!(doc.binary_info.as_ref().unwrap().entry, Some(0x403000));
         assert!(!doc.refresh_metadata());
+    }
+
+    #[test]
+    fn reports_unsupported_and_malformed_formats_without_blocking_raw_bytes() {
+        let unsupported = document_with(b"hello world");
+        assert_eq!(unsupported.detection, crate::binary::DetectionStatus::Unsupported);
+        assert!(unsupported.binary_info.is_none());
+        assert_eq!(unsupported.buffer.slice(0, 5), b"hello");
+
+        let malformed = document_with(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        assert!(malformed.detection.is_malformed());
+        let message = malformed.detection.message();
+        assert!(message.contains("Malformed binary"), "{message}");
+        assert!(malformed.binary_info.is_none());
+        // Raw bytes remain available for inspection.
+        assert_eq!(malformed.buffer.slice(0, 4), b"\x7fELF");
+    }
+
+    #[test]
+    fn external_truncation_is_reported_and_metadata_refreshes() {
+        let path = std::env::temp_dir().join(format!(
+            "binox-doc-backing-{}.bin",
+            std::process::id()
+        ));
+        let bytes = minimal_elf64(0x401000);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut doc = Document::new(9, DocumentBuffer::open(&path).unwrap(), Some(path.clone()));
+        assert!(doc.detection.is_recognized());
+        assert!(doc.backing_status == crate::buffer::BackingStatus::Current);
+        assert!(!doc.check_backing());
+
+        std::fs::write(&path, &bytes[..32]).unwrap();
+        assert!(doc.check_backing());
+        assert!(matches!(
+            doc.backing_status,
+            crate::buffer::BackingStatus::Truncated { .. }
+        ));
+        assert!(doc.backing_notice().is_some());
+        assert!(doc.metadata_is_current());
+        // Raw access past the truncated file is zero-filled and does not panic.
+        assert_eq!(doc.buffer.slice(0, 64).len(), 64);
+        assert!(doc.buffer.slice(0, 64)[32..].iter().all(|&byte| byte == 0));
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

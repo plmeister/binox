@@ -11,12 +11,12 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 16 {
-        return Ok(None);
-    }
     let head = read(0, len.min(64) as usize);
     if !head.starts_with(b"\x7fELF") {
         return Ok(None);
+    }
+    if head.len() < 16 {
+        return Err("truncated ELF header".into());
     }
     let class = *head.get(4).ok_or_else(|| "truncated ELF ident".to_string())?;
     let data = *head.get(5).ok_or_else(|| "truncated ELF ident".to_string())?;
@@ -76,7 +76,14 @@ pub fn parse_file(
     }
 
     let table_len = shentsize.saturating_mul(shnum);
+    let table_len_u64 = table_len as u64;
+    if shoff.checked_add(table_len_u64).is_none_or(|end| end > len) {
+        return Err("ELF section header table extends past end of file".into());
+    }
     let table = read(shoff, table_len);
+    if table.len() < table_len {
+        return Err("truncated ELF section header table".into());
+    }
     let headers: Vec<RawSection> = (0..shnum)
         .filter_map(|index| parse_header(&table, index * shentsize, is_64, le))
         .collect();
@@ -857,9 +864,8 @@ mod tests {
     fn rejects_truncated_section_table() {
         let mut bytes = elf64_fixture();
         bytes.truncate(0x120);
-        let info = BinaryInfo::parse(&bytes).unwrap().unwrap();
-        // It may stop early, but must not panic.
-        assert!(info.sections.len() <= 1);
+        let err = BinaryInfo::parse(&bytes).unwrap_err();
+        assert!(err.contains("section header table"), "{err}");
     }
 
     /// ELF64 with `.dynsym`, `.dynstr`, `.rela.plt` and `.plt`: imports

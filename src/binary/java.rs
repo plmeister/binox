@@ -102,12 +102,12 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 10 {
-        return Ok(None);
-    }
     let head = read(0, len.min(64) as usize);
     if !looks_like_class(&head) {
         return Ok(None);
+    }
+    if len < 10 || head.len() < 10 {
+        return Err("truncated Java class header".into());
     }
     let bytes = read(0, len.min(MAX_CLASS_BYTES) as usize);
     let info = parse_class(&bytes)?;

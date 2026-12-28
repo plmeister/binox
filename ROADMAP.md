@@ -130,10 +130,10 @@ reproduced before being treated as confirmed defects.** Start with the
 architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 
 ### Milestone 1 — Correctness and reliability (P0)
-- [ ] **BIN-001** Protect against backing-file modification (critical).
+- [x] **BIN-001** Protect against backing-file modification (critical).
 - [x] **BIN-002** Analysis invalidation after edits (critical).
 - [x] **BIN-003** Standardise relative branch target resolution (high).
-- [ ] **BIN-004** Report binary parser failures instead of silent fallback (high).
+- [x] **BIN-004** Report binary parser failures instead of silent fallback (high).
 
 ### Milestone 2 — Analysis quality (P1)
 - [x] **BIN-005** Improve function discovery provenance and confidence.

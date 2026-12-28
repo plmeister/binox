@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 mod pieces;
 
@@ -63,10 +64,144 @@ impl From<io::Error> for BufferError {
     }
 }
 
+/// External state of the file backing a mapped buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum BackingStatus {
+    /// Nothing changed since the buffer was opened or last saved.
+    #[default]
+    Current,
+    /// The source file was modified in place (same identity).
+    Modified { expected_len: u64, actual_len: u64 },
+    /// The source file was truncated in place; missing source bytes read as 0.
+    Truncated { expected_len: u64, actual_len: u64 },
+    /// The path now refers to a different file (renamed or replaced).
+    Replaced { expected_len: u64, actual_len: u64 },
+    /// The source path no longer exists.
+    Removed,
+}
+
+impl BackingStatus {
+    pub fn is_stale(&self) -> bool {
+        !matches!(self, BackingStatus::Current)
+    }
+
+    /// True when the mapped source bytes themselves changed and derived
+    /// metadata must be refreshed.
+    pub fn content_changed(&self) -> bool {
+        matches!(
+            self,
+            BackingStatus::Modified { .. } | BackingStatus::Truncated { .. }
+        )
+    }
+
+    pub fn message(&self) -> Option<String> {
+        match self {
+            BackingStatus::Current => None,
+            BackingStatus::Modified {
+                expected_len,
+                actual_len,
+            } => Some(format!(
+                "Source file changed on disk ({expected_len} -> {actual_len} bytes); analysis refreshed"
+            )),
+            BackingStatus::Truncated {
+                expected_len,
+                actual_len,
+            } => Some(format!(
+                "Source file was truncated externally ({expected_len} -> {actual_len} bytes); missing bytes read as zero"
+            )),
+            BackingStatus::Replaced {
+                expected_len,
+                actual_len,
+            } => Some(format!(
+                "Source file was replaced on disk ({expected_len} -> {actual_len} bytes); showing original bytes"
+            )),
+            BackingStatus::Removed => {
+                Some("Source file was removed or renamed externally; showing original bytes".into())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BackingFile {
+    path: PathBuf,
+    observed_len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl BackingFile {
+    fn from_metadata(path: &Path, metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                path: path.to_path_buf(),
+                observed_len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                path: path.to_path_buf(),
+                observed_len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    fn same_identity(&self, metadata: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.dev == metadata.dev() && self.ino == metadata.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            true
+        }
+    }
+
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        if self.observed_len != metadata.len() || self.modified != metadata.modified().ok() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.ctime != metadata.ctime() || self.ctime_nsec != metadata.ctime_nsec() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// A lazily memory-mapped file with an editable overlay and undo/redo.
 pub struct DocumentBuffer {
     base: Option<Arc<Mmap>>,
+    /// Original source length; the piece table always references this range.
     base_len: u64,
+    /// Path and observed metadata of the original backing file.
+    backing: Option<BackingFile>,
+    backing_status: BackingStatus,
+    /// False when the mapping no longer corresponds to the path (for example
+    /// after saving over the source file); external changes are still
+    /// reported but are not remapped into this buffer.
+    mapping_matches_backing: bool,
     table: PieceTable,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
@@ -97,6 +232,9 @@ impl DocumentBuffer {
         Self {
             base: None,
             base_len: 0,
+            backing: None,
+            backing_status: BackingStatus::Current,
+            mapping_matches_backing: true,
             table: PieceTable::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -119,6 +257,7 @@ impl DocumentBuffer {
             ));
         }
         let base_len = metadata.len();
+        let backing = Some(BackingFile::from_metadata(path, &metadata));
         let base = if base_len == 0 {
             None
         } else {
@@ -132,6 +271,9 @@ impl DocumentBuffer {
         Ok(Self {
             base,
             base_len,
+            backing,
+            backing_status: BackingStatus::Current,
+            mapping_matches_backing: true,
             table: PieceTable::from_source(base_len),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -139,6 +281,76 @@ impl DocumentBuffer {
             saved_state: 0,
             next_state: 1,
         })
+    }
+
+    /// Current external state of the backing file.
+    pub fn backing_status(&self) -> &BackingStatus {
+        &self.backing_status
+    }
+
+    /// Re-stat the backing file and detect external modification, truncation,
+    /// replacement or removal. Returns true when the status or mapped content
+    /// changed. On in-place modification/truncation the source is remapped
+    /// safely (clamped to the new length), so accesses outside the new file
+    /// never touch invalid mapped pages and read as zero instead. The content
+    /// generation advances so metadata caches refresh.
+    pub fn check_backing(&mut self) -> bool {
+        let Some(backing) = self.backing.clone() else {
+            return false;
+        };
+        let old_status = self.backing_status.clone();
+        let metadata = match fs::metadata(&backing.path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                self.backing_status = BackingStatus::Removed;
+                return self.backing_status != old_status;
+            }
+        };
+        let actual_len = metadata.len();
+        if !backing.same_identity(&metadata) {
+            self.backing_status = BackingStatus::Replaced {
+                expected_len: backing.observed_len,
+                actual_len,
+            };
+            return self.backing_status != old_status;
+        }
+        if backing.matches(&metadata) {
+            return false;
+        }
+        let expected_len = backing.observed_len;
+        self.backing = Some(BackingFile::from_metadata(&backing.path, &metadata));
+        if !self.mapping_matches_backing {
+            self.backing_status = BackingStatus::Modified {
+                expected_len,
+                actual_len,
+            };
+            return self.backing_status != old_status;
+        }
+        // Safety: file length/identity changed under the old mapping. Drop it
+        // first and map the current file, clamping all reads to its length.
+        self.base = None;
+        if actual_len > 0
+            && let Ok(file) = File::open(&backing.path)
+            && let Ok(mmap) = unsafe { MmapOptions::new().map(&file) }
+        {
+            self.base = Some(Arc::new(mmap));
+        }
+        self.backing_status = if actual_len < expected_len {
+            BackingStatus::Truncated {
+                expected_len,
+                actual_len,
+            }
+        } else {
+            BackingStatus::Modified {
+                expected_len,
+                actual_len,
+            }
+        };
+        // Advance the content generation so metadata and panels refresh.
+        let state_after = self.next_state;
+        self.next_state += 1;
+        self.state = state_after;
+        true
     }
 
     /// Logical length in bytes (original length plus insertions/deletions).
@@ -441,13 +653,19 @@ impl DocumentBuffer {
             for piece in &self.table.pieces {
                 match piece {
                     Piece::Source { start, len } => {
-                        let mmap = self
-                            .base
-                            .as_ref()
-                            .expect("source piece without backing mmap");
                         let from = *start as usize;
-                        let to = from + *len as usize;
-                        writer.write_all(&mmap[from..to])?;
+                        let want = *len as usize;
+                        let copied = match self.base.as_deref() {
+                            Some(mmap) if from < mmap.len() => {
+                                let to = (from + want).min(mmap.len());
+                                writer.write_all(&mmap[from..to])?;
+                                to - from
+                            }
+                            _ => 0,
+                        };
+                        if copied < want {
+                            writer.write_all(&vec![0u8; want - copied])?;
+                        }
                         written += *len;
                     }
                     Piece::Owned(data) => {
@@ -475,6 +693,18 @@ impl DocumentBuffer {
             let _ = fs::remove_file(&tmp_path);
         } else {
             self.saved_state = self.state;
+            if let Some(backing) = &self.backing
+                && backing.path == path
+            {
+                if let Ok(metadata) = fs::metadata(path) {
+                    self.backing = Some(BackingFile::from_metadata(path, &metadata));
+                    self.backing_status = BackingStatus::Current;
+                    // The old mapping remains valid for source pieces; the
+                    // saved logical bytes live in the overlay. Future external
+                    // changes are reported but not remapped into this buffer.
+                    self.mapping_matches_backing = false;
+                }
+            }
         }
         result
     }
@@ -693,5 +923,65 @@ mod tests {
         assert_eq!(out, b"hi");
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(dst);
+    }
+
+    #[test]
+    fn detects_external_modification_truncation_replacement_and_removal() {
+        let (mut buf, path) = buffer_with(b"abcdefghij");
+        assert!(!buf.check_backing());
+        assert_eq!(buf.backing_status(), &BackingStatus::Current);
+
+        // Truncate in place: detection succeeds and reads outside the new EOF
+        // are zero-filled instead of touching invalid mapped pages.
+        fs::write(&path, b"abcd").unwrap();
+        assert!(buf.check_backing());
+        assert_eq!(
+            buf.backing_status(),
+            &BackingStatus::Truncated {
+                expected_len: 10,
+                actual_len: 4
+            }
+        );
+        assert_eq!(contents(&buf), b"abcd\0\0\0\0\0\0");
+        assert!(!buf.check_backing(), "unchanged metadata is not re-reported");
+        assert!(buf.backing_status().is_stale());
+        let generation = buf.generation();
+
+        // Grow the same file: in-place modification, remapped safely.
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"XYZ").unwrap();
+        }
+        assert!(buf.check_backing());
+        assert!(matches!(buf.backing_status(), BackingStatus::Modified { .. }));
+        assert_ne!(buf.generation(), generation);
+        assert_eq!(contents(&buf), b"abcdXYZ\0\0\0");
+
+        // Atomically replace the path with a different file.
+        let replacement = temp_path("replacement");
+        fs::write(&replacement, b"0123456789").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(buf.check_backing());
+        assert!(matches!(buf.backing_status(), BackingStatus::Replaced { .. }));
+        assert_eq!(&contents(&buf)[..7], b"abcdXYZ");
+
+        // Remove the path entirely.
+        fs::remove_file(&path).unwrap();
+        assert!(buf.check_backing());
+        assert_eq!(buf.backing_status(), &BackingStatus::Removed);
+        assert!(buf.backing_status().message().is_some());
+        assert!(!buf.check_backing());
+    }
+
+    #[test]
+    fn saving_over_source_resets_backing_status() {
+        let (mut buf, path) = buffer_with(b"abcdef");
+        buf.overwrite(0, b"X").unwrap();
+        let written = buf.save(&path).unwrap();
+        assert_eq!(written, 6);
+        assert_eq!(fs::read(&path).unwrap(), b"Xbcdef");
+        assert_eq!(buf.backing_status(), &BackingStatus::Current);
+        assert_eq!(buf.slice(0, 6), b"Xbcdef");
+        let _ = fs::remove_file(path);
     }
 }

@@ -96,12 +96,12 @@ fn parse_fat(
 ) -> Result<Option<BinaryInfo>, String> {
     let head = read(0, len.min(40) as usize);
     if head.len() < 20 {
-        return Ok(None);
+        return Err("truncated Mach-O universal header".into());
     }
     let wide = head[..4] == FAT_MAGIC_64;
     let count = read_u32(&head, 4, false)?;
     if count == 0 {
-        return Ok(None);
+        return Err("Mach-O universal binary has no slices".into());
     }
     let slice_offset = if wide {
         read_u64(&head, 16, false)?
@@ -114,15 +114,15 @@ fn parse_fat(
         read_u32(&head, 20, false)? as u64
     };
     if slice_offset >= len {
-        return Ok(None);
+        return Err("Mach-O universal slice offset lies past end of file".into());
     }
     let slice_size = slice_size.min(len - slice_offset);
     if slice_size < 28 {
-        return Ok(None);
+        return Err("truncated Mach-O universal slice".into());
     }
     let slice_read = |offset: u64, size: usize| read(slice_offset.saturating_add(offset), size);
     let Some(mut info) = parse_thin(slice_size, &slice_read)? else {
-        return Ok(None);
+        return Err("Mach-O universal slice has no recognised header".into());
     };
     // Section offsets from parse_thin are relative to the slice; make them
     // relative to the containing universal file.
@@ -136,13 +136,10 @@ fn parse_thin(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 28 {
+    if len < 4 {
         return Ok(None);
     }
     let head = read(0, len.min(32) as usize);
-    if head.len() < 28 {
-        return Ok(None);
-    }
     let (is_64, le) = match &head[..4] {
         x if x == MH_MAGIC_64 => (true, true),
         x if x == MH_MAGIC_32 => (false, true),
@@ -151,8 +148,8 @@ fn parse_thin(
         _ => return Ok(None),
     };
     let header_size = if is_64 { 32usize } else { 28usize };
-    if len < header_size as u64 {
-        return Ok(None);
+    if len < header_size as u64 || head.len() < header_size {
+        return Err("truncated Mach-O header".into());
     }
     let format = if is_64 {
         BinaryFormat::MachO64
@@ -165,6 +162,9 @@ fn parse_thin(
         return Err("Mach-O load command table is too large".into());
     }
     let commands = read(header_size as u64, sizeofcmds);
+    if commands.len() < sizeofcmds {
+        return Err("truncated Mach-O load commands".into());
+    }
 
     let mut all_sections: Vec<SectionRecord> = Vec::new();
     let mut segments: Vec<SegmentRecord> = Vec::new();
