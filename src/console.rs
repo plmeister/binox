@@ -59,6 +59,8 @@ struct Console {
     rebase: Option<u64>,
     /// Instruction rendering options (ARM push/pop vs stm/ldm).
     options: DisasmOptions,
+    /// Selected slice of a Mach-O universal binary.
+    macho_slice: usize,
 }
 
 impl Console {
@@ -70,6 +72,7 @@ impl Console {
             json_now: json,
             rebase: None,
             options,
+            macho_slice: 0,
         }
     }
 
@@ -126,6 +129,7 @@ impl Console {
                     let display_path = path.display().to_string();
                     self.buffer = Some(buffer);
                     self.path = Some(path);
+                    self.macho_slice = 0;
                     let detection = match self.parse_info() {
                         Ok(Some(info)) => binary::DetectionStatus::Recognized(info.format),
                         Ok(None) => binary::DetectionStatus::Unsupported,
@@ -1141,7 +1145,101 @@ impl Console {
             return Err("No file open".to_string());
         };
         let len = buffer.len();
-        binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len))
+        let read = |off: u64, read_len: usize| buffer.slice(off, read_len);
+        let slices = binary::macho::list_fat_slices(len, &read)?;
+        let selected = (!slices.is_empty()).then_some(self.macho_slice);
+        binary::parse_file_with_macho_slice(len, &read, selected)
+    }
+
+    fn slice_command(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("slice", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let slices = match binary::macho::list_fat_slices(len, &|off, read_len| {
+            buffer.slice(off, read_len)
+        }) {
+            Ok(slices) => slices,
+            Err(err) => {
+                self.emit_fail("slice", &format!("Could not parse Mach-O slices: {err}"));
+                return;
+            }
+        };
+        if slices.is_empty() {
+            self.emit_fail("slice", "Not a Mach-O universal binary");
+            return;
+        }
+        if let Some(raw) = args.first() {
+            if raw == "list" {
+                if json_mode {
+                    let items: Vec<Value> = slices
+                        .iter()
+                        .map(|slice| {
+                            json!({
+                                "index": slice.index,
+                                "arch": slice.arch,
+                                "cputype": slice.cputype,
+                                "cpusubtype": slice.cpusubtype,
+                                "offset": slice.offset,
+                                "size": slice.size,
+                                "selected": slice.index == self.macho_slice,
+                            })
+                        })
+                        .collect();
+                    emit_json(json!({
+                        "command": "slice",
+                        "ok": true,
+                        "selected": self.macho_slice,
+                        "slices": items,
+                    }));
+                } else {
+                    for slice in &slices {
+                        println!(
+                            "{}slice {}: {} (offset {:#x}, {} bytes)",
+                            if slice.index == self.macho_slice { "* " } else { "  " },
+                            slice.index,
+                            slice.arch,
+                            slice.offset,
+                            slice.size
+                        );
+                    }
+                }
+                return;
+            }
+            let index = match raw.parse::<usize>() {
+                Ok(index) => index,
+                Err(_) => {
+                    self.emit_fail("slice", "Usage: slice [list|<index>]");
+                    return;
+                }
+            };
+            if index >= slices.len() {
+                self.emit_fail(
+                    "slice",
+                    &format!("Slice {index} is out of range ({} available)", slices.len()),
+                );
+                return;
+            }
+            self.macho_slice = index;
+        }
+        let selected = &slices[self.macho_slice];
+        if json_mode {
+            emit_json(json!({
+                "command": "slice",
+                "ok": true,
+                "selected": selected.index,
+                "arch": selected.arch,
+                "offset": selected.offset,
+                "size": selected.size,
+            }));
+        } else {
+            println!(
+                "Mach-O slice {}: {} (offset {:#x}, {} bytes)",
+                selected.index, selected.arch, selected.offset, selected.size
+            );
+        }
     }
 
     fn parsed_info_or_fail(&self, command: &str) -> Option<binary::BinaryInfo> {
@@ -1179,6 +1277,12 @@ impl Console {
         } else {
             info.sections.iter().collect()
         };
+        let slices = self.buffer.as_ref().map(|buffer| {
+            let len = buffer.len();
+            binary::macho::list_fat_slices(len, &|off, read_len| buffer.slice(off, read_len))
+                .unwrap_or_default()
+        });
+        let slices = slices.unwrap_or_default();
         if json_mode {
             let sections: Vec<Value> = sections
                 .iter()
@@ -1189,6 +1293,18 @@ impl Console {
                         "offset": section.offset,
                         "size": section.size,
                         "executable": section.executable,
+                    })
+                })
+                .collect();
+            let slice_json: Vec<Value> = slices
+                .iter()
+                .map(|slice| {
+                    json!({
+                        "index": slice.index,
+                        "arch": slice.arch,
+                        "offset": slice.offset,
+                        "size": slice.size,
+                        "selected": slice.index == self.macho_slice,
                     })
                 })
                 .collect();
@@ -1207,10 +1323,17 @@ impl Console {
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
                 "wasm": info.wasm.as_ref().map(wasm_summary_json),
                 "dwarf": info.dwarf.as_ref().map(dwarf_summary_json),
+                "macho_slices": slice_json,
+                "selected_macho_slice": self.macho_slice,
             }));
             return;
         }
         println!("format: {}", info.format.label());
+        if slices.len() > 1 {
+            if let Some(slice) = slices.get(self.macho_slice) {
+                println!("slice: {} ({})", slice.index, slice.label());
+            }
+        }
         println!("size: {size} bytes ({size:#x})");
         if let Some(entry) = info.entry {
             let described = info.describe_address_with_base(entry, self.rebase);
@@ -3260,6 +3383,7 @@ impl Console {
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),
+            "slice" => self.slice_command(&parts[1..]),
             "symbols" => self.show_symbols(&parts[1..]),
             "imports" => self.show_imports(&parts[1..]),
             "v2f" => self.convert_address(&parts[1..], true),

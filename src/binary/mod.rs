@@ -410,12 +410,22 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
+    parse_file_with_macho_slice(len, read, None)
+}
+
+/// Like [`parse_file`], optionally selecting a zero-based slice of a Mach-O
+/// universal binary (`None` uses the first slice).
+pub fn parse_file_with_macho_slice(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    macho_slice: Option<usize>,
+) -> Result<Option<BinaryInfo>, String> {
     let head = read(0, len.min(64) as usize);
     if head.starts_with(b"\x7fELF") {
         return elf::parse_file(len, read);
     }
     if macho::looks_like_macho(&head) {
-        return macho::parse_file(len, read);
+        return macho::parse_file_with_slice(len, read, macho_slice.unwrap_or(0));
     }
     if java::looks_like_class(&head) {
         return java::parse_file(len, read);
@@ -424,7 +434,7 @@ pub fn parse_file(
         return wasm::parse_file(len, read);
     }
     if macho::looks_like_fat(&head) {
-        return macho::parse_file(len, read);
+        return macho::parse_file_with_slice(len, read, macho_slice.unwrap_or(0));
     }
     if head.starts_with(b"MZ") {
         let Some(mut info) = pe::parse_file(len, read)? else {

@@ -137,8 +137,8 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 
 ### Milestone 2 — Analysis quality (P1)
 - [x] **BIN-005** Improve function discovery provenance and confidence.
-- [ ] **BIN-006** ELF program-header support, including sectionless binaries.
-- [ ] **BIN-007** Mach-O universal architecture/slice selection.
+- [x] **BIN-006** ELF program-header support, including sectionless binaries.
+- [x] **BIN-007** Mach-O universal architecture/slice selection.
 - [ ] **BIN-008** Expand analysis regression tests and binary fixtures.
 
 ### Milestone 3 — High-value usability features (P2)

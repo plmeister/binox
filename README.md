@@ -61,7 +61,14 @@ you actually view or change, not to file size.
   Disassembly View** in the **File** menu for an independent second view.
   ELF32/64, PE32/PE32+, Mach-O (32/64, thin/FAT), WASM, CLR and JVM class
   metadata are parsed (random-access reads for ELF/PE, so huge files are not
-  loaded); executable sections are listed first. Pick a section and an
+  loaded); executable sections are listed first. ELF program headers supply
+  fallback executable `PT_LOAD` segments for stripped or sectionless binaries,
+  skipping the ELF header so headers are never decoded as code, and map their
+  file offsets to virtual addresses. Mach-O universal binaries expose a
+  **File → Mach-O Slice** menu (and console `slice [list|<index>]`) that lists
+  every architecture slice, switches entry point/symbols/sections to the
+  selected slice, switches compatible disassembly views to its architecture,
+  and keeps section offsets relative to the original universal file. Pick a section and an
   architecture (`x86-16/32/64`, `ARM`, `Thumb`, `ARM64`, `RV32`, `RV64`, `CLR`,
   `JVM`, `WASM`) to decode it through the common `inst-model` instruction
   layer (`inst-decoders`, x86 in Intel syntax). ARM/Thumb renderer aliases are

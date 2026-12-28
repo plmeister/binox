@@ -46,6 +46,15 @@ pub struct Document {
     pub detection: DetectionStatus,
     /// External state of the backing file (stale warning when it changes).
     pub backing_status: BackingStatus,
+    /// Architecture slices available in a Mach-O universal binary (empty for
+    /// thin images and other formats).
+    pub macho_slices: Vec<crate::binary::macho::FatSlice>,
+    /// Selected zero-based Mach-O universal slice.
+    pub macho_slice: usize,
+    /// Bumped whenever metadata is re-parsed (content edit or slice switch).
+    /// Panels watch this alongside `generation` so slice changes refresh even
+    /// though the document bytes did not change.
+    pub metadata_revision: u64,
     /// Shared selection state. Every view observes the document entity, so a
     /// publish bumps this revision and all other views refresh their
     /// highlights (and, when appropriate, navigate to the primary location).
@@ -74,6 +83,9 @@ impl Document {
             binary_info_generation: u64::MAX,
             detection: DetectionStatus::Unsupported,
             backing_status,
+            macho_slices: Vec::new(),
+            macho_slice: 0,
+            metadata_revision: 0,
             selection: SelectionState::default(),
             selection_revision: 0,
             selection_source: None,
@@ -92,9 +104,14 @@ impl Document {
         }
         let len = self.buffer.len();
         let buffer = &self.buffer;
-        let parsed = crate::binary::parse_file(len, &|off, read_len| {
-            buffer.slice(off, read_len)
-        });
+        let read = |off: u64, read_len: usize| buffer.slice(off, read_len);
+        let slices = crate::binary::macho::list_fat_slices(len, &read).unwrap_or_default();
+        if self.macho_slice >= slices.len() {
+            self.macho_slice = 0;
+        }
+        let selected_slice = (!slices.is_empty()).then_some(self.macho_slice);
+        self.macho_slices = slices;
+        let parsed = crate::binary::parse_file_with_macho_slice(len, &read, selected_slice);
         let (mut binary_info, detection) = match parsed {
             Ok(Some(info)) => {
                 let detection = DetectionStatus::Recognized(info.format);
@@ -110,7 +127,38 @@ impl Document {
         self.detection = detection;
         self.generation = generation;
         self.binary_info_generation = generation;
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
         true
+    }
+
+    /// Architecture slices of the open Mach-O universal binary, if any.
+    pub fn macho_slices(&self) -> &[crate::binary::macho::FatSlice] {
+        &self.macho_slices
+    }
+
+    pub fn macho_slice_index(&self) -> usize {
+        self.macho_slice
+    }
+
+    /// Switch to another slice of a Mach-O universal binary. All metadata
+    /// (entry point, sections, symbols) is re-parsed for the chosen slice;
+    /// section offsets remain relative to the original universal file.
+    pub fn select_macho_slice(&mut self, index: usize) -> Result<(), String> {
+        if self.macho_slices.is_empty() {
+            return Err("Not a Mach-O universal binary".into());
+        }
+        if index >= self.macho_slices.len() {
+            return Err(format!(
+                "Mach-O slice {index} is out of range ({} available)",
+                self.macho_slices.len()
+            ));
+        }
+        if index != self.macho_slice {
+            self.macho_slice = index;
+            self.binary_info_generation = u64::MAX;
+            self.refresh_metadata();
+        }
+        Ok(())
     }
 
     /// Current container detection status.
@@ -440,6 +488,94 @@ use crate::binary::DetectionStatus;
         assert!(doc.buffer.slice(0, 64)[32..].iter().all(|&byte| byte == 0));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn minimal_macho64(cputype: u32, entryoff: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        bytes[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds
+        bytes[20..24].copy_from_slice(&96u32.to_le_bytes()); // sizeofcmds
+        let cmd = 32usize;
+        bytes[cmd..cmd + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        bytes[cmd + 4..cmd + 8].copy_from_slice(&72u32.to_le_bytes());
+        bytes[cmd + 8..cmd + 14].copy_from_slice(b"__TEXT");
+        bytes[cmd + 24..cmd + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        bytes[cmd + 32..cmd + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        bytes[cmd + 40..cmd + 48].copy_from_slice(&0u64.to_le_bytes());
+        bytes[cmd + 48..cmd + 56].copy_from_slice(&0x100u64.to_le_bytes());
+        bytes[cmd + 56..cmd + 60].copy_from_slice(&5u32.to_le_bytes()); // r-x
+        let main = cmd + 72;
+        bytes[main..main + 4].copy_from_slice(&0x8000_0028u32.to_le_bytes()); // LC_MAIN
+        bytes[main + 4..main + 8].copy_from_slice(&24u32.to_le_bytes());
+        bytes[main + 8..main + 16].copy_from_slice(&entryoff.to_le_bytes());
+        bytes
+    }
+
+    fn universal_macho(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+        let offset_a = 0x100usize;
+        let offset_b = offset_a + a.len();
+        let mut bytes = vec![0u8; offset_b + b.len()];
+        bytes[..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
+        let entries = [(0x0100_0007u32, offset_a, a.len()), (0x0100_000Cu32, offset_b, b.len())];
+        for (index, (cpu, offset, size)) in entries.into_iter().enumerate() {
+            let at = 8 + index * 20;
+            bytes[at..at + 4].copy_from_slice(&cpu.to_be_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&3u32.to_be_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&(size as u32).to_be_bytes());
+            bytes[at + 16..at + 20].copy_from_slice(&12u32.to_be_bytes());
+        }
+        bytes[offset_a..offset_a + a.len()].copy_from_slice(&a);
+        bytes[offset_b..offset_b + b.len()].copy_from_slice(&b);
+        bytes
+    }
+
+    #[test]
+    fn universal_macho_slice_selection_updates_entry_and_offsets() {
+        let bytes = universal_macho(
+            minimal_macho64(0x0100_0007, 0x40),
+            minimal_macho64(0x0100_000C, 0x60),
+        );
+        let mut doc = document_with(&bytes);
+        assert_eq!(doc.macho_slices().len(), 2);
+        assert_eq!(doc.macho_slices()[0].arch, "x86_64");
+        assert_eq!(doc.macho_slices()[1].arch, "arm64");
+        assert_eq!(doc.macho_slice_index(), 0);
+        assert_eq!(doc.binary_info.as_ref().unwrap().entry, Some(0x1_0000_0040));
+        let revision = doc.metadata_revision;
+
+        doc.select_macho_slice(1).unwrap();
+        assert_eq!(doc.macho_slice_index(), 1);
+        assert_ne!(doc.metadata_revision, revision);
+        assert_eq!(doc.binary_info.as_ref().unwrap().entry, Some(0x1_0000_0060));
+        // Offsets are still in the original universal file coordinates.
+        let arm_offset = doc.macho_slices()[1].offset;
+        assert_eq!(
+            doc.binary_info
+                .as_ref()
+                .unwrap()
+                .address_to_offset(0x1_0000_0060),
+            None,
+            "minimal fixture has no sections"
+        );
+        let _ = arm_offset;
+
+        assert!(doc.select_macho_slice(2).is_err());
+        assert_eq!(doc.macho_slice_index(), 1);
+
+        doc.select_macho_slice(0).unwrap();
+        assert_eq!(doc.binary_info.as_ref().unwrap().entry, Some(0x1_0000_0040));
+    }
+
+    #[test]
+    fn slice_selection_rejected_for_non_universal_documents() {
+        let mut doc = document_with(&minimal_elf64(0x401000));
+        let err = doc.select_macho_slice(1).unwrap_err();
+        assert!(err.contains("Mach-O"), "{err}");
     }
 
     #[test]

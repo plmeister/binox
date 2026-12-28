@@ -451,6 +451,58 @@ impl Workspace {
         self.id
     }
 
+    /// Switch the active Mach-O universal slice and refresh dependent views.
+    pub fn select_macho_slice(&mut self, index: usize, cx: &mut Context<Self>) {
+        let result = self.doc.update(cx, |doc, cx| {
+            let result = doc.select_macho_slice(index);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(()) => {
+                let label = self
+                    .doc
+                    .read(cx)
+                    .macho_slices()
+                    .get(index)
+                    .map(|slice| slice.label())
+                    .unwrap_or_else(|| format!("slice {index}"));
+                let arch = self
+                    .doc
+                    .read(cx)
+                    .macho_slices()
+                    .get(index)
+                    .and_then(|slice| match slice.arch {
+                        "x86_64" => Some(Arch::X86_64),
+                        "x86" => Some(Arch::X86_32),
+                        "arm64" | "arm64_32" => Some(Arch::Arm64),
+                        "arm" => Some(Arch::Arm),
+                        _ => None,
+                    });
+                if let Some(arch) = arch {
+                    let tabs: Vec<_> = self
+                        .disasm_tabs
+                        .iter()
+                        .filter_map(|weak| self.weak_in_dock(weak, cx))
+                        .collect();
+                    for tab in tabs {
+                        tab.update(cx, |panel, cx| panel.set_arch(arch, cx));
+                    }
+                    self.app.update(cx, |app, cx| {
+                        if app.disasm_arch != arch {
+                            app.disasm_arch = arch;
+                            cx.notify();
+                        }
+                    });
+                }
+                self.set_status(format!("Mach-O slice: {label}"), cx);
+            }
+            Err(err) => self.set_status(err, cx),
+        }
+    }
+
     pub fn set_status(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         let message = message.into();
         self.status = message.clone();
@@ -1717,6 +1769,9 @@ impl Workspace {
     /// Disassembly options that would otherwise fill the disassembly header.
     fn render_app_menus(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let disasm_root = cx.entity().downgrade();
+        let slice_root = cx.entity().downgrade();
+        let macho_slices = self.doc.read(cx).macho_slices().to_vec();
+        let selected_slice = self.doc.read(cx).macho_slice_index();
         let host = self.host.clone();
         let id = self.id;
         h_flex()
@@ -1729,13 +1784,36 @@ impl Workspace {
                     .ghost()
                     .label("File ▾")
                     .tooltip("Workspace, file, view and panel commands")
-                    .dropdown_menu(move |menu, _, cx| {
+                    .dropdown_menu(move |menu, window, cx| {
                         let mut menu = menu
                             .item(PopupMenuItem::new("New Workspace").action(Box::new(NewDoc)))
                             .item(PopupMenuItem::new("Open…").action(Box::new(OpenPath)))
                             .item(PopupMenuItem::new("Save").action(Box::new(SaveDoc)))
                             .item(PopupMenuItem::new("Save As…").action(Box::new(SaveAs)))
-                            .item(PopupMenuItem::new("Close Tab / Workspace").action(Box::new(CloseTab)))
+                            .item(PopupMenuItem::new("Close Tab / Workspace").action(Box::new(CloseTab)));
+                        if macho_slices.len() > 1 {
+                            let slices = macho_slices.clone();
+                            let root = slice_root.clone();
+                            menu = menu.submenu("Mach-O Slice", window, cx, move |mut submenu, _, _| {
+                                for slice in &slices {
+                                    let index = slice.index;
+                                    let root = root.clone();
+                                    submenu = submenu.item(
+                                        PopupMenuItem::new(format!("{} — {}", index, slice.label()))
+                                            .checked(index == selected_slice)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(root) = root.upgrade() {
+                                                    root.update(cx, |root, cx| {
+                                                        root.select_macho_slice(index, cx);
+                                                    });
+                                                }
+                                            }),
+                                    );
+                                }
+                                submenu
+                            });
+                        }
+                        let mut menu = menu
                             .separator()
                             .item(
                                 PopupMenuItem::new("New Hex View")

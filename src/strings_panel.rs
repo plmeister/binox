@@ -47,6 +47,8 @@ pub struct StringsPanel {
     doc: Entity<Document>,
     /// Document generation the cached strings/sections were produced from.
     doc_generation: u64,
+    /// Metadata revision the cached sections were produced from.
+    doc_metadata_revision: u64,
     app: Entity<AppModel>,
     root: WeakEntity<Workspace>,
     format: Option<BinaryFormat>,
@@ -82,12 +84,17 @@ impl StringsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let doc_id = doc.read(cx).id;
-        let (doc_name, doc_path, doc_generation) = {
+        let (doc_name, doc_path, doc_generation, doc_metadata_revision) = {
             let doc = doc.read(cx);
-            (doc.name.clone(), doc.path.clone(), doc.generation)
+            (
+                doc.name.clone(),
+                doc.path.clone(),
+                doc.generation,
+                doc.metadata_revision,
+            )
         };
         let doc_sub = cx.observe(&doc, |this, doc, cx| {
-            let (name, path, generation, revision, source, ranges) = {
+            let (name, path, generation, metadata_revision, revision, source, ranges) = {
                 let doc = doc.read(cx);
                 let ranges: Vec<(u64, u64)> = doc
                     .selection_ranges_in(AddressSpace::FileOffset)
@@ -98,6 +105,7 @@ impl StringsPanel {
                     doc.name.clone(),
                     doc.path.clone(),
                     doc.generation,
+                    doc.metadata_revision,
                     doc.selection_revision,
                     doc.selection_source,
                     ranges,
@@ -105,8 +113,11 @@ impl StringsPanel {
             };
             this.doc_name = name;
             this.doc_path = path;
-            if this.doc_generation != generation {
+            if this.doc_generation != generation
+                || this.doc_metadata_revision != metadata_revision
+            {
                 this.doc_generation = generation;
+                this.doc_metadata_revision = metadata_revision;
                 this.scan(cx);
                 this.status = format!("{} · refreshed after document change", this.status).into();
             }
@@ -182,6 +193,7 @@ impl StringsPanel {
             doc_path,
             doc,
             doc_generation,
+            doc_metadata_revision,
             app,
             root,
             format: None,
@@ -233,14 +245,13 @@ impl StringsPanel {
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
-        let (len, format, sections, hits, generation) = {
+        let (len, format, sections, hits, generation, metadata_revision) = {
             let doc = self.doc.read(cx);
             let generation = doc.generation;
+            let metadata_revision = doc.metadata_revision;
             let buffer = &doc.buffer;
             let len = buffer.len();
-            let info = binary::parse_file(len, &|offset, read_len| buffer.slice(offset, read_len))
-                .ok()
-                .flatten();
+            let info = doc.binary_info.clone();
             let (format, mut sections) = match info {
                 Some(info) => (Some(info.format), info.sections),
                 None => (None, Vec::new()),
@@ -253,9 +264,10 @@ impl StringsPanel {
             } else {
                 strings::scan(len, &|offset, read_len| buffer.slice(offset, read_len), self.min_len)
             };
-            (len, format, sections, hits, generation)
+            (len, format, sections, hits, generation, metadata_revision)
         };
         self.doc_generation = generation;
+        self.doc_metadata_revision = metadata_revision;
         match hits {
             Ok(hits) => {
                 self.format = format;

@@ -46,6 +46,22 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   available, the status bar shows it persistently, and console `open`/`info`
   report the distinction. Tests cover malformed/unsupported inputs and
   truncated magic prefixes without panics.
+- [x] **BIN-006** — ELF program headers are parsed and executable `PT_LOAD`
+  segments provide synthetic sections when the section table is absent or has
+  no executable sections. Segment file offsets map to virtual addresses,
+  executable segments that begin at offset 0 skip the ELF/program headers so
+  header bytes are never decoded as code, and section metadata is retained
+  when available. Tests cover sectionless ELF64, header-starting segments,
+  address mapping and section-table truncation.
+- [x] **BIN-007** — Mach-O universal binaries enumerate architecture slices
+  (`FatSlice` with CPU type, outer-file offset and size) and parse the selected
+  slice while keeping section offsets in original container coordinates.
+  Selection is exposed via the **File → Mach-O Slice** menu, the Document API
+  (`select_macho_slice`), and console `slice [list|<index>]`; `info` reports
+  slices and the selected one. Switching slices refreshes entry point,
+  symbols, sections and dependent views, and updates compatible disassembly
+  architectures. Tests cover x86-64/ARM64 slices, entry points, address-to-
+  offset remapping and out-of-range selection.
 - [x] **BIN-002** — `Document` owns a buffer-derived generation (undo restores
   earlier ids); metadata re-parses on edit, and disassembly/strings refresh on
   generation change while selection-only updates avoid byte-derived work.

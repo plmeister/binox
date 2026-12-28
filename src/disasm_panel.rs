@@ -73,6 +73,8 @@ pub struct DisasmPanel {
     doc: Entity<Document>,
     /// Document generation the cached sections/rows were produced from.
     doc_generation: u64,
+    /// Metadata revision the cached sections/rows were produced from.
+    doc_metadata_revision: u64,
     app: Entity<AppModel>,
     root: WeakEntity<Workspace>,
     arch: Arch,
@@ -223,19 +225,20 @@ impl DisasmPanel {
         graph_mode: bool,
     ) -> Self {
         let doc_id = doc.read(cx).id;
-        let (doc_name, doc_path, doc_generation, arch, options) = {
+        let (doc_name, doc_path, doc_generation, doc_metadata_revision, arch, options) = {
             let doc_ref = doc.read(cx);
             let app = app.read(cx);
             (
                 doc_ref.name.clone(),
                 doc_ref.path.clone(),
                 doc_ref.generation,
+                doc_ref.metadata_revision,
                 app.disasm_arch,
                 app.disasm_options,
             )
         };
         let doc_sub = cx.observe(&doc, |this, doc, cx| {
-            let (name, path, generation, revision, highlights, source) = {
+            let (name, path, generation, metadata_revision, revision, highlights, source) = {
                 let doc = doc.read(cx);
                 let mut highlights: Vec<(u64, u64)> = doc
                     .selection_ranges_in(AddressSpace::Virtual)
@@ -250,6 +253,7 @@ impl DisasmPanel {
                     doc.name.clone(),
                     doc.path.clone(),
                     doc.generation,
+                    doc.metadata_revision,
                     doc.selection_revision,
                     highlights,
                     doc.selection_source,
@@ -262,8 +266,11 @@ impl DisasmPanel {
                 this.selection_revision = revision;
                 this.shared_highlights = Rc::new(highlights);
             }
-            if this.doc_generation != generation {
+            if this.doc_generation != generation
+                || this.doc_metadata_revision != metadata_revision
+            {
                 this.doc_generation = generation;
+                this.doc_metadata_revision = metadata_revision;
                 this.refresh_after_edit(cx);
             }
             cx.notify();
@@ -293,6 +300,7 @@ impl DisasmPanel {
             doc_path,
             doc,
             doc_generation,
+            doc_metadata_revision,
             app,
             root,
             arch,
@@ -350,11 +358,17 @@ impl DisasmPanel {
     /// Inspect the document for ELF/PE sections; plain files become one raw
     /// pseudo-section spanning the whole document.
     fn parse_document(&mut self, cx: &mut Context<Self>) {
-        let (info, doc_len, generation) = {
+        let (info, doc_len, generation, metadata_revision) = {
             let doc = self.doc.read(cx);
-            (doc.binary_info.clone(), doc.buffer.len(), doc.generation)
+            (
+                doc.binary_info.clone(),
+                doc.buffer.len(),
+                doc.generation,
+                doc.metadata_revision,
+            )
         };
         self.doc_generation = generation;
+        self.doc_metadata_revision = metadata_revision;
         match info {
             Some(mut info) => {
                 crate::binary::attach_sibling_pdb(&mut info, self.doc_path.as_deref());
@@ -740,7 +754,7 @@ impl DisasmPanel {
         self.add_interpretation(arch, entry, cx);
     }
 
-    fn set_arch(&mut self, arch: Arch, cx: &mut Context<Self>) {
+    pub(crate) fn set_arch(&mut self, arch: Arch, cx: &mut Context<Self>) {
         if arch == self.arch {
             return;
         }

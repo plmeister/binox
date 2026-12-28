@@ -3,7 +3,18 @@
 use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, read_u16, read_u32, read_u64};
 
 const SHF_EXECINSTR: u64 = 0x4;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 0x1;
 const MAX_SECTIONS: usize = 65_536;
+const MAX_PROGRAM_HEADERS: usize = 16_384;
+
+#[derive(Clone, Debug)]
+struct ProgramSegment {
+    offset: u64,
+    address: u64,
+    file_size: u64,
+    executable: bool,
+}
 
 /// Parse an ELF file using random-access reads, so huge documents do not have
 /// to be loaded into memory just to list their sections.
@@ -37,13 +48,16 @@ pub fn parse_file(
         read_u32(&head, 0x18, le).ok().map(u64::from)
     }
     .filter(|value| *value != 0);
-    let (format, shoff, shentsize, shnum, shstrndx) = if is_64 {
+    let (format, shoff, shentsize, shnum, shstrndx, phoff, phentsize, phnum) = if is_64 {
         (
             BinaryFormat::Elf64,
             read_u64(&head, 0x28, le)?,
             read_u16(&head, 0x3A, le)? as usize,
             read_u16(&head, 0x3C, le)? as usize,
             read_u16(&head, 0x3E, le)? as usize,
+            read_u64(&head, 0x20, le)?,
+            read_u16(&head, 0x36, le)? as usize,
+            read_u16(&head, 0x38, le)? as usize,
         )
     } else {
         (
@@ -52,13 +66,41 @@ pub fn parse_file(
             read_u16(&head, 0x2E, le)? as usize,
             read_u16(&head, 0x30, le)? as usize,
             read_u16(&head, 0x32, le)? as usize,
+            read_u32(&head, 0x1C, le)? as u64,
+            read_u16(&head, 0x2A, le)? as usize,
+            read_u16(&head, 0x2C, le)? as usize,
         )
     };
 
+    let segments = parse_program_headers(
+        len, read, is_64, le, phoff, phentsize, phnum,
+    )?;
+    let header_size = if is_64 { 64u64 } else { 52u64 };
+    let section_table_end = if shoff != 0 && shnum != 0 && shentsize != 0 {
+        shoff.saturating_add((shentsize as u64).saturating_mul(shnum as u64))
+    } else {
+        0
+    };
+    let ph_table_end = if phoff != 0 && phnum != 0 && phentsize != 0 {
+        phoff.saturating_add((phentsize as u64).saturating_mul(phnum as u64))
+    } else {
+        0
+    };
+    let protected_header_end = header_size
+        .max(ph_table_end)
+        .max(section_table_end)
+        .min(len);
+
     if shoff == 0 || shnum == 0 || shentsize == 0 {
+        let sections = synthetic_segment_sections(
+            &segments,
+            len,
+            protected_header_end,
+            true,
+        );
         return Ok(Some(BinaryInfo {
             format,
-            sections: Vec::new(),
+            sections,
             image_base: 0,
             entry,
             little_endian: le,
@@ -95,7 +137,7 @@ pub fn parse_file(
         .map(|header| read(header.offset, clamp_usize(header.size)));
 
     let mut symbols = parse_symbols(&headers, is_64, le, read);
-    let sections = headers
+    let mut sections: Vec<Section> = headers
         .iter()
         .filter(|header| header.kind != 0)
         .map(|header| Section {
@@ -106,6 +148,21 @@ pub fn parse_file(
             executable: header.flags & SHF_EXECINSTR != 0,
         })
         .collect();
+    // If section metadata lacks executable code sections (some stripped or
+    // hand-crafted ELFs), fall back to executable PT_LOAD segments so code
+    // discovery still finds the code without decoding the ELF headers.
+    if !sections.iter().any(|section| section.executable) {
+        let fallback = synthetic_segment_sections(
+            &segments,
+            len,
+            protected_header_end,
+            false,
+        );
+        let mut synthetic = fallback
+            .into_iter()
+            .filter(|section| section.executable);
+        sections.extend(synthetic.by_ref());
+    }
     let machine = read_u16(&head, 0x12, le).unwrap_or(0);
     let imports = parse_imports(
         &headers,
@@ -165,6 +222,130 @@ pub fn parse_file(
         wasm: None,
         dwarf,
     }))
+}
+
+fn parse_program_headers(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    is_64: bool,
+    le: bool,
+    phoff: u64,
+    phentsize: usize,
+    phnum: usize,
+) -> Result<Vec<ProgramSegment>, String> {
+    if phoff == 0 || phentsize == 0 || phnum == 0 {
+        return Ok(Vec::new());
+    }
+    if phnum > MAX_PROGRAM_HEADERS {
+        return Err(format!("ELF program header count {phnum} is too large"));
+    }
+    let min_entry = if is_64 { 56 } else { 32 };
+    if phentsize < min_entry {
+        return Err(format!(
+            "ELF program header entry size {phentsize} is too small"
+        ));
+    }
+    let table_len = phentsize.saturating_mul(phnum);
+    if phoff
+        .checked_add(table_len as u64)
+        .is_none_or(|end| end > len)
+    {
+        return Err("ELF program header table extends past end of file".into());
+    }
+    let table = read(phoff, table_len);
+    if table.len() < table_len {
+        return Err("truncated ELF program header table".into());
+    }
+    let mut segments = Vec::new();
+    for index in 0..phnum {
+        let at = index * phentsize;
+        let kind = read_u32(&table, at, le)?;
+        if kind != PT_LOAD {
+            continue;
+        }
+        let (offset, address, file_size, flags) = if is_64 {
+            (
+                read_u64(&table, at + 8, le)?,
+                read_u64(&table, at + 16, le)?,
+                read_u64(&table, at + 32, le)?,
+                read_u32(&table, at + 4, le)?,
+            )
+        } else {
+            (
+                read_u32(&table, at + 4, le)? as u64,
+                read_u32(&table, at + 8, le)? as u64,
+                read_u32(&table, at + 16, le)? as u64,
+                read_u32(&table, at + 24, le)?,
+            )
+        };
+        if offset >= len || file_size == 0 {
+            continue;
+        }
+        segments.push(ProgramSegment {
+            offset,
+            address,
+            file_size: file_size.min(len - offset),
+            executable: flags & PF_X != 0,
+        });
+    }
+    Ok(segments)
+}
+
+fn synthetic_segment_sections(
+    segments: &[ProgramSegment],
+    len: u64,
+    protected_header_end: u64,
+    include_non_executable: bool,
+) -> Vec<Section> {
+    let mut sections = Vec::new();
+    let mut exec_index = 0usize;
+    let mut load_index = 0usize;
+    for segment in segments {
+        if !segment.executable && !include_non_executable {
+            continue;
+        }
+        let mut offset = segment.offset;
+        let mut address = segment.address;
+        let mut size = segment.file_size;
+        if segment.executable && offset < protected_header_end {
+            let skip = protected_header_end - offset;
+            if skip >= size {
+                continue;
+            }
+            offset += skip;
+            address = address.saturating_add(skip);
+            size -= skip;
+        }
+        if offset >= len || size == 0 {
+            continue;
+        }
+        size = size.min(len - offset);
+        let name = if segment.executable {
+            let name = if exec_index == 0 {
+                ".text".to_string()
+            } else {
+                format!(".text.{}", exec_index)
+            };
+            exec_index += 1;
+            name
+        } else {
+            let name = if load_index == 0 {
+                ".load".to_string()
+            } else {
+                format!(".load.{}", load_index)
+            };
+            load_index += 1;
+            name
+        };
+        sections.push(Section {
+            name,
+            offset,
+            size,
+            address,
+            executable: segment.executable,
+        });
+    }
+    sections
 }
 
 fn parse_eh_frame(
@@ -858,6 +1039,63 @@ mod tests {
                 .map(|line| line.line),
             Some(12)
         );
+    }
+
+    fn sectionless_elf64(segment_offset: u64, segment_addr: u64, segment_size: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELFCLASS64
+        bytes[5] = 1; // little endian
+        bytes[6] = 1;
+        bytes[0x10] = 2; // ET_EXEC
+        bytes[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+        bytes[0x18..0x20].copy_from_slice(&segment_addr.to_le_bytes()); // entry
+        bytes[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        bytes[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // One executable PT_LOAD program header at 0x40.
+        let ph = 0x40;
+        bytes[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        bytes[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        bytes[ph + 8..ph + 16].copy_from_slice(&segment_offset.to_le_bytes());
+        bytes[ph + 16..ph + 24].copy_from_slice(&segment_addr.to_le_bytes());
+        bytes[ph + 24..ph + 32].copy_from_slice(&segment_addr.to_le_bytes());
+        bytes[ph + 32..ph + 40].copy_from_slice(&segment_size.to_le_bytes());
+        bytes[ph + 40..ph + 48].copy_from_slice(&segment_size.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn sectionless_elf_uses_executable_program_segments_and_maps_addresses() {
+        let bytes = sectionless_elf64(0x100, 0x401000, 0x40);
+        let info = BinaryInfo::parse(&bytes).unwrap().unwrap();
+        assert_eq!(info.format, BinaryFormat::Elf64);
+        assert_eq!(info.entry, Some(0x401000));
+        let code: Vec<_> = info.code_sections().collect();
+        assert_eq!(code.len(), 1);
+        assert_eq!(code[0].offset, 0x100);
+        assert_eq!(code[0].address, 0x401000);
+        assert_eq!(code[0].size, 0x40);
+        assert!(info.sections.iter().all(|section| section.offset >= 0x40));
+        assert_eq!(info.address_to_offset(0x401004), Some(0x104));
+        assert_eq!(info.offset_to_address(0x104), Some(0x401004));
+        let described = info.describe_address(0x401008);
+        assert_eq!(described.offset, Some(0x108));
+        assert_eq!(described.va, Some(0x401008));
+        assert_eq!(described.section.as_deref(), Some(".text"));
+    }
+
+    #[test]
+    fn executable_segment_starting_at_offset_zero_skips_elf_headers() {
+        let bytes = sectionless_elf64(0, 0x400000, 0x100);
+        let info = BinaryInfo::parse(&bytes).unwrap().unwrap();
+        let code: Vec<_> = info.code_sections().collect();
+        assert_eq!(code.len(), 1);
+        // Header + one program header = 0x40 + 56 = 0x78.
+        assert_eq!(code[0].offset, 0x78);
+        assert_eq!(code[0].address, 0x400078);
+        assert_eq!(code[0].size, 0x100 - 0x78);
+        assert_eq!(info.offset_to_address(0x78), Some(0x400078));
     }
 
     #[test]
