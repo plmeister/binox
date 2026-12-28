@@ -62,6 +62,15 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   symbols, sections and dependent views, and updates compatible disassembly
   architectures. Tests cover x86-64/ARM64 slices, entry points, address-to-
   offset remapping and out-of-range selection.
+- [x] **BIN-008** — `crates/analysis/tests/fixtures/analysis_cases.json` holds
+  small hex fixtures for every supported architecture plus malformed/truncated
+  inputs; `analysis_snapshots.json` records expected instructions, resolved
+  targets, CFGs, function boundaries, constants, stack depth and categories.
+  `crates/analysis/tests/regression.rs` decodes through `inst-decoders` and
+  analyses purely through the public `inst-analysis` API (no UI code), checks
+  determinism and coverage of all 11 architectures, and runs under
+  `cargo test --workspace`. The RISC-V decoder now marks `jal ra` as a call
+  rather than a branch, covered by the regression fixture.
 - [x] **BIN-002** — `Document` owns a buffer-derived generation (undo restores
   earlier ids); metadata re-parses on edit, and disassembly/strings refresh on
   generation change while selection-only updates avoid byte-derived work.

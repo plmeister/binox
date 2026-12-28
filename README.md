@@ -87,6 +87,11 @@ you actually view or change, not to file size.
   add another, then cycle between them. Instructions that overlap another
   interpretation are marked `⇄`; each interpretation keeps its own instruction
   boundaries and CFG and none overwrite the others.
+- **Analysis regression fixtures** — `crates/analysis/tests/fixtures` stores
+  small per-architecture byte fixtures (including malformed truncations) and
+  expected snapshots of instructions, targets, CFGs, functions and constants.
+  `cargo test --workspace` runs them without UI code; set
+  `BINOX_BLESS_FIXTURES=1` when intentionally updating snapshots.
 - **CFG graph and architecture-independent analysis** — `inst-analysis`
   derives function boundaries, CFG blocks/edges, call graphs, xrefs, stack
   depth, categories, constant values, density heatmaps and recursive-descent

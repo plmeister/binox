@@ -440,13 +440,24 @@ fn classify_flow(
             },
             InstructionFlags::BRANCH.union(InstructionFlags::CONDITIONAL),
         ),
-        0x6f => (
-            ControlFlow::Branch {
-                target: direct_target.map_or(Target::Unknown, Target::Direct),
-                condition: Condition::Always,
-            },
-            InstructionFlags::BRANCH,
-        ),
+        0x6f => {
+            if rd == 1 || is_call {
+                (
+                    ControlFlow::Call {
+                        target: direct_target.map_or(Target::Unknown, Target::Direct),
+                    },
+                    InstructionFlags::CALL,
+                )
+            } else {
+                (
+                    ControlFlow::Branch {
+                        target: direct_target.map_or(Target::Unknown, Target::Direct),
+                        condition: Condition::Always,
+                    },
+                    InstructionFlags::BRANCH,
+                )
+            }
+        }
         0x67 => {
             if is_return || (rd == 0 && rs1 == 1) {
                 (ControlFlow::Return, InstructionFlags::RETURN)

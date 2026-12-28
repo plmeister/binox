@@ -139,7 +139,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 - [x] **BIN-005** Improve function discovery provenance and confidence.
 - [x] **BIN-006** ELF program-header support, including sectionless binaries.
 - [x] **BIN-007** Mach-O universal architecture/slice selection.
-- [ ] **BIN-008** Expand analysis regression tests and binary fixtures.
+- [x] **BIN-008** Expand analysis regression tests and binary fixtures.
 
 ### Milestone 3 — High-value usability features (P2)
 - [x] **BIN-009** Unified document location and selection model.

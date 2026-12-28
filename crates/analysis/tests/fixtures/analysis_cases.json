@@ -1,0 +1,143 @@
+[
+  {
+    "name": "x86-16_call_and_return",
+    "arch": "x86_16",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "b80100e80100c3c3"
+  },
+  {
+    "name": "x86-32_call_and_return",
+    "arch": "x86_32",
+    "address": "virtual",
+    "base": 4198400,
+    "bytes": "5589e5e801000000c3c3"
+  },
+  {
+    "name": "x86-64_call_and_return",
+    "arch": "x86_64",
+    "address": "virtual",
+    "base": 4198400,
+    "bytes": "554889e5e801000000c3c3"
+  },
+  {
+    "name": "arm_a32_call_and_return",
+    "arch": "arm",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "020081e0000000eb1eff2fe11eff2fe1"
+  },
+  {
+    "name": "thumb_call_and_return",
+    "arch": "thumb",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "012000f001f870477047"
+  },
+  {
+    "name": "arm64_call_and_return",
+    "arch": "arm64",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "200080d202000094c0035fd6c0035fd6"
+  },
+  {
+    "name": "riscv32_call_and_return",
+    "arch": "riscv32",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "13051000ef0080006780000067800000"
+  },
+  {
+    "name": "riscv64_call_and_return",
+    "arch": "riscv64",
+    "address": "virtual",
+    "base": 65536,
+    "bytes": "13051000ef0080006780000067800000"
+  },
+  {
+    "name": "clr_nop_return_call",
+    "arch": "clr",
+    "address": "method",
+    "base": 256,
+    "bytes": "002a28010000002a"
+  },
+  {
+    "name": "jvm_nop_return_call",
+    "arch": "jvm",
+    "address": "method",
+    "base": 256,
+    "bytes": "00a900a9"
+  },
+  {
+    "name": "wasm_const_return_call",
+    "arch": "wasm",
+    "address": "file",
+    "base": 64,
+    "bytes": "412a0f100041070f"
+  },
+  {
+    "name": "malformed_x86_64_truncated_prefix",
+    "arch": "x86_64",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "48",
+    "malformed": true
+  },
+  {
+    "name": "malformed_arm_truncated_word",
+    "arch": "arm",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "0200",
+    "malformed": true
+  },
+  {
+    "name": "malformed_thumb_truncated_halfword",
+    "arch": "thumb",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "01",
+    "malformed": true
+  },
+  {
+    "name": "malformed_arm64_truncated_word",
+    "arch": "arm64",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "2000",
+    "malformed": true
+  },
+  {
+    "name": "malformed_riscv32_truncated_word",
+    "arch": "riscv32",
+    "address": "virtual",
+    "base": 4096,
+    "bytes": "1305",
+    "malformed": true
+  },
+  {
+    "name": "malformed_clr_truncated_call_token",
+    "arch": "clr",
+    "address": "method",
+    "base": 256,
+    "bytes": "2801",
+    "malformed": true
+  },
+  {
+    "name": "malformed_jvm_truncated_operand",
+    "arch": "jvm",
+    "address": "method",
+    "base": 256,
+    "bytes": "10",
+    "malformed": true
+  },
+  {
+    "name": "malformed_wasm_truncated_leb128",
+    "arch": "wasm",
+    "address": "file",
+    "base": 64,
+    "bytes": "4180",
+    "malformed": true
+  }
+]
