@@ -26,13 +26,16 @@ use crate::disasm_panel::{DisasmMenuAction, DisasmMenuState, DisasmPanel};
 use crate::document::Document;
 use crate::file_panel::{FilePanel, HexLayout};
 use crate::map_panel::{MapKind, MapPanel};
-use crate::panels::{CursorDataPanel, StructuresPanel, SymbolsPanel, ToolsPanel};
+use crate::panels::{
+    CursorDataPanel, InstructionSearchPanel, StructuresPanel, SymbolsPanel, ToolsPanel,
+};
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
-    OpenByteMap, OpenCursorData, OpenEntropy, OpenPath, OpenStructures, OpenStrings, PopOutWorkspace, PrevTab,
+    OpenByteMap, OpenCursorData, OpenEntropy, OpenInstructionSearch, OpenPath, OpenStructures,
+    OpenStrings, PopOutWorkspace, PrevTab,
     RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock, ToggleNavigator,
     UndoEdit,
 };
@@ -284,6 +287,7 @@ pub struct Workspace {
     navigator: Option<WeakEntity<SymbolsPanel>>,
     cursor_panel: Option<WeakEntity<CursorDataPanel>>,
     structures_panel: Option<WeakEntity<StructuresPanel>>,
+    instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -374,6 +378,7 @@ impl Workspace {
             navigator: None,
             cursor_panel: Some(cursor_panel.downgrade()),
             structures_panel: None,
+            instruction_search_panel: None,
             _subscriptions: Vec::new(),
         };
 
@@ -1606,6 +1611,51 @@ impl Workspace {
         self.open_structures_panel(window, cx);
     }
 
+    fn open_instruction_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .instruction_search_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let app = self.app.clone();
+            let tab = cx.new(|cx| InstructionSearchPanel::new(doc, app, root, window, cx));
+            self.instruction_search_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(230.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        self.set_status("Code search panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_instruction_search_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_instruction_search_panel(window, cx);
+    }
+
     pub(crate) fn toggle_bottom_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_dock(DockPlacement::Bottom, window, cx);
     }
@@ -1700,6 +1750,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_structures_panel(window, cx);
+    }
+
+    fn on_open_instruction_search(
+        &mut self,
+        _: &OpenInstructionSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_instruction_search_panel(window, cx);
     }
 
     fn on_new_hex_view(
@@ -1895,6 +1954,10 @@ impl Workspace {
                             .item(
                                 PopupMenuItem::new("Structures Panel")
                                     .action(Box::new(OpenStructures)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Code Search Panel")
+                                    .action(Box::new(OpenInstructionSearch)),
                             )
                             .separator();
                         let host_pop = host.clone();
@@ -2147,6 +2210,16 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("btn-code-search")
+                    .xsmall()
+                    .ghost()
+                    .label("Search")
+                    .tooltip("Open/close the instruction and value search panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_instruction_search_panel(window, cx);
+                    })),
+            )
+            .child(
                 div()
                     .max_w(px(200.0))
                     .min_w_0()
@@ -2369,6 +2442,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_navigator))
             .on_action(cx.listener(Self::on_open_cursor_data))
             .on_action(cx.listener(Self::on_open_structures))
+            .on_action(cx.listener(Self::on_open_instruction_search))
             .on_action(cx.listener(Self::on_new_hex_view))
             .on_action(cx.listener(Self::on_new_disasm_view))
             .on_action(cx.listener(Self::on_pop_out_workspace))

@@ -21,6 +21,7 @@
 //! - `addr <value>` — describe as VA/RVA/file offset/section
 //! - `rebase <base>|reset` — override the image base for address conversions
 //! - `search <text|utf16|utf16le|utf16be|hex|imm> <query>` — search contents
+//! - `isearch [arch] <query>` — instruction/value search across executable sections
 //! - `struct add <file> | list | show <name> [base] | remove <name> | clear` — load, inspect and parse user-defined binary structures
 //! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
@@ -2443,6 +2444,77 @@ impl Console {
         self.set_user_function(address, !clear);
     }
 
+    fn instruction_search_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail(
+                "isearch",
+                "Usage: isearch [arch] <imm <value> [width=<bits>] | seq <insn> | <insn> ... | reg <register> [read|write|readwrite] | target <address> [any|call|branch]> [reads:<reg>] [writes:<reg>]",
+            );
+            return;
+        }
+        let (arch, query_args): (disasm::Arch, &[String]) =
+            if let Some(arch) = disasm::Arch::parse(&args[0]) {
+                if args.len() < 2 {
+                    self.emit_fail("isearch", "Missing instruction search query");
+                    return;
+                }
+                (arch, &args[1..])
+            } else {
+                (disasm::Arch::default(), args)
+            };
+        let raw_query = query_args.join(" ");
+        let query = match crate::instruction_search::InstructionQuery::parse(&raw_query) {
+            Ok(query) => query,
+            Err(err) => {
+                self.emit_fail("isearch", &err);
+                return;
+            }
+        };
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("isearch", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let info = self.parse_info().ok().flatten();
+        let (sections, _) = crate::instruction_search::collect_sections(
+            info.as_ref(),
+            len,
+            |offset, read_len| buffer.slice(offset, read_len),
+        );
+        let report = crate::instruction_search::search_sections(
+            arch,
+            &sections,
+            &query,
+            self.options,
+            crate::instruction_search::SearchLimits::default(),
+        );
+        if self.json_now {
+            emit_json(report.to_json());
+        } else {
+            println!(
+                "{} {}: {} match(es) · scanned {} instruction(s) in {} section(s){}",
+                report.arch,
+                report.query,
+                report.hits.len(),
+                report.instructions_scanned,
+                report.sections_scanned,
+                if report.truncated { " (truncated)" } else { "" }
+            );
+            for error in &report.errors {
+                println!("  warning: {error}");
+            }
+            for hit in &report.hits {
+                println!(
+                    "  {:>10}  {:>2}  {:<40}  {}",
+                    format!("{:#x}", hit.address),
+                    hit.size,
+                    hit.text,
+                    hit.detail
+                );
+            }
+        }
+    }
+
     fn structure_command(&mut self, args: &[String]) {
         let Some(sub) = args.first().map(String::as_str) else {
             self.emit_fail(
@@ -2713,6 +2785,7 @@ impl Console {
             "  analyze <arch> [max] [focus]  recursively discover code and print classification, functions, call graph, constants, CFG, xrefs, jump tables",
             "  discover <arch> [max]  recursively discover reachable functions and jump tables",
             "  function <address> | function clear <address>  define/remove a user function boundary in the sidecar",
+            "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
             "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
@@ -3671,6 +3744,7 @@ impl Console {
             "analyze" => self.analyze(&parts[1..]),
             "discover" => self.discover(&parts[1..]),
             "function" => self.function_command(&parts[1..]),
+            "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
             "struct" | "structs" => self.structure_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),

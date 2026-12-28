@@ -146,7 +146,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 - [x] **BIN-010** User-defined binary structures.
 - [ ] **BIN-011** Register dependency navigation.
 - [ ] **BIN-012** Binary comparison.
-- [ ] **BIN-013** Instruction and value search.
+- [x] **BIN-013** Instruction and value search.
 
 ### Milestone 4 — Distinctive reverse-engineering features (P3)
 - [x] **BIN-014** Multiple decode interpretations over the same byte range.

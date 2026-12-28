@@ -48,6 +48,14 @@ you actually view or change, not to file size.
     the workspace's document, opened on demand from **File → Navigator Panel**,
     the top-bar **Navigator** button or `Ctrl+B`; click a row to jump the
     workspace to that address. No navigator is created until requested.
+  - **Code Search** (bottom, on demand) — instruction/value search over
+    decoded executable sections: immediates (`imm 0x1234 [width=32]`),
+    instruction sequences (`seq mov eax, 1 | add eax, 2 | ret`, `*` wildcard),
+    register reads/writes (`reg rax write`, `reads:rbx writes:rcx` filters) and
+    branch/call targets (`target 0x401000 call`). Query syntax matches console
+    `isearch`; decoding runs off the UI thread and clicking a result focuses
+    disassembly at that instruction. Open it from **File → Code Search Panel**
+    or the top-bar **Search** button.
   - **Structures** (bottom, on demand) — user-defined declarative structures
     parsed at a chosen base offset. Fields show offset, size, type, value and
     resolved references; clicking a field selects/highlights its byte range in
@@ -487,6 +495,7 @@ binox> quit
 
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
 `analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
+`isearch [arch] <imm|seq|reg|target ...>`,
 `struct add <file.json>|list|show <name> [base]|remove <name>|clear`,
 `info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
@@ -500,6 +509,32 @@ NDJSON objects, and failures are reported as
 `{"command":...,"ok":false,"error":...}`. Architecture names include
 `x86-16`, `x86-32`, `x86-64`, `arm`, `thumb`, `arm64`, `rv32`, `rv64`,
 `clr`, `jvm` and `wasm`.
+
+### Instruction and value search
+
+`isearch [arch] <query>` (and the **Code Search** panel) searches decoded
+instructions across executable sections (or the whole raw file). Common query
+forms:
+
+- `imm <value> [width=<bits>]` — immediate operand match (`0x`, `0b` or decimal;
+  negative values allowed).
+- `seq <insn> | <insn> | ...` — consecutive instruction sequence; each entry is
+  a mnemonic or normalized `mnemonic operands` text, `*` matches any
+  instruction. Literal numbers are compared canonically so hex/`h` suffixes and
+  decimal spellings are equivalent.
+- `reg <register> [read|write|readwrite]` — register-effects match; partial
+  register aliases (e.g. `eax`/`rax`, `w0`/`x0`) resolve to the same register
+  family.
+- `target <address> [any|call|branch]` — direct branch/call target match.
+- Append `reads:<reg[,reg]>` and/or `writes:<reg[,reg]>` to filter any pattern
+  by register accesses.
+
+`--json` returns an NDJSON report with `arch`, `query`, `count`, `truncated`,
+`instructions_scanned`, `sections_scanned`, `errors`, and `results` entries
+containing `section`, `section_offset`, `address`, `size`, `text` and
+`detail`. Search is bounded (8 MiB per section, 200,000 instructions and 512
+results by default); the panel decodes in the background and discards stale
+results when the document or architecture changes.
 
 ### User-defined structures
 

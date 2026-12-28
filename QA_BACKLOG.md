@@ -425,6 +425,21 @@ EOF truncation; `tests/structures_cli.rs` covers console/sidecar round trips.
 - Verify results navigate to the correct instruction.
 - Test large files without blocking the UI.
 
+**Status: implemented.** `src/instruction_search.rs` searches decoded
+common-model `inst-model` instructions: immediate operands (with optional
+width), instruction sequences (wildcards allowed), register reads/writes
+including partial-register aliases via register families, and direct
+branch/call targets. Optional `reads:`/`writes:` filters combine with any
+pattern. The console `isearch [arch] <query>` command (`imm`, `seq`, `reg`,
+`target`, `--json` NDJSON) and the bottom-dock **Code Search** panel (File menu
+/ top-bar **Search**) share the same engine; results open/focus disassembly at
+the exact instruction. Sections are capped to a bounded prefix and decoding
+runs on the GPUI background executor with generation-based cancellation, so
+large files do not block the UI. Unit tests cover all supported architectures,
+variable-length x86 sequences, register effects, branch/call targets, result
+limits and malformed bytes; `tests/instruction_search_cli.rs` covers the
+console and NDJSON output.
+
 ## Milestone 4: Distinctive reverse-engineering features
 
 **P3 — Longer-term differentiators.** These are the features that distinguish

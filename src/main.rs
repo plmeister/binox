@@ -14,6 +14,7 @@ mod disasm;
 mod document;
 mod file_panel;
 mod heatmap;
+mod instruction_search;
 mod map_panel;
 mod panels;
 mod patch;
