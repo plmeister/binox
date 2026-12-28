@@ -143,7 +143,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 
 ### Milestone 3 — High-value usability features (P2)
 - [x] **BIN-009** Unified document location and selection model.
-- [ ] **BIN-010** User-defined binary structures.
+- [x] **BIN-010** User-defined binary structures.
 - [ ] **BIN-011** Register dependency navigation.
 - [ ] **BIN-012** Binary comparison.
 - [ ] **BIN-013** Instruction and value search.

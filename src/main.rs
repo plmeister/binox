@@ -23,6 +23,7 @@ mod selection;
 mod source_map;
 mod strings;
 mod strings_panel;
+mod structures;
 mod theme;
 mod util;
 mod workspace;

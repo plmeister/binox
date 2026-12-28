@@ -349,6 +349,20 @@ capabilities considerably more useful.
 - Highlight individual field ranges.
 - Handle structures extending beyond EOF safely.
 
+**Status: implemented.** `src/structures.rs` parses declarative JSON
+definitions (`name`, `endian`, `fields`, nested `structs`) with
+`u8..u64`/`i8..i64`/`f32`/`f64`, `pointer` widths, explicit offsets, per-field
+endianness, `array`/`count` or `type[N]` arrays, and `space` (`file`/`va`/`rva`)
+references resolved through `BinaryInfo`. Definitions persist in the
+`<file>.binox.json` sidecar (`structures`); console `struct add|list|show|remove|clear`
+inspects them (NDJSON under `--json`), and the bottom-dock **Structures** panel
+(File menu / top-bar **Structs** button) displays parsed fields next to the
+hex view, highlights a field's file range on click and jumps resolved
+references. Reads are bounds-checked with explicit truncated/error fields past
+EOF, plus array/nesting/total-field limits. Unit tests cover simple headers,
+nested structures, arrays, both endian modes, explicit offsets, references and
+EOF truncation; `tests/structures_cli.rs` covers console/sidecar round trips.
+
 ### BIN-011 — Register dependency navigation
 
 - **Severity:** Medium

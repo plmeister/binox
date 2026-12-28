@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 /// A place in the document an annotation can attach to.
 ///
@@ -101,6 +102,9 @@ pub struct Annotations {
     /// discovery as `FunctionOrigin::UserDefined` boundaries.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     function_starts: BTreeSet<u64>,
+    /// User-defined declarative structure definitions keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    structures: BTreeMap<String, Value>,
 }
 
 impl Annotations {
@@ -265,12 +269,70 @@ impl Annotations {
         self.function_starts.contains(&address)
     }
 
+    /// Stored declarative structure definitions keyed by name.
+    pub fn structures(&self) -> &BTreeMap<String, Value> {
+        &self.structures
+    }
+
+    /// Parse one stored structure definition by name.
+    pub fn structure_def(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::structures::StructureDef>, String> {
+        let Some(value) = self.structures.get(name) else {
+            return Ok(None);
+        };
+        crate::structures::StructureDef::from_json_value(value, Some(name))
+            .map(Some)
+            .map_err(|err| format!("Structure '{name}': {err}"))
+    }
+
+    /// Parse every stored structure definition, returning the first error if a
+    /// sidecar entry is malformed.
+    pub fn structure_defs(&self) -> Result<Vec<crate::structures::StructureDef>, String> {
+        let mut defs = Vec::with_capacity(self.structures.len());
+        for (name, value) in &self.structures {
+            let def = crate::structures::StructureDef::from_json_value(value, Some(name))
+                .map_err(|err| format!("Structure '{name}': {err}"))?;
+            defs.push(def);
+        }
+        Ok(defs)
+    }
+
+    /// Insert or replace a validated structure definition. Returns whether the
+    /// stored value changed.
+    pub fn set_structure(&mut self, def: &crate::structures::StructureDef) -> bool {
+        let value = def.to_json_value();
+        if self.structures.get(&def.name) == Some(&value) {
+            false
+        } else {
+            self.structures.insert(def.name.clone(), value);
+            true
+        }
+    }
+
+    /// Remove a stored structure definition by name.
+    pub fn remove_structure(&mut self, name: &str) -> bool {
+        self.structures.remove(name).is_some()
+    }
+
+    /// Remove all stored structure definitions.
+    pub fn clear_structures(&mut self) -> bool {
+        if self.structures.is_empty() {
+            false
+        } else {
+            self.structures.clear();
+            true
+        }
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty()
             && self.notes.is_empty()
             && self.tags.is_empty()
             && self.function_starts.is_empty()
+            && self.structures.is_empty()
     }
 }
 
@@ -399,6 +461,27 @@ mod tests {
         let loaded = Annotations::load(Path::new("/tmp/does-not-exist-xyz"));
         assert!(loaded.is_empty());
     }
+    #[test]
+    fn structure_definitions_round_trip_in_sidecar() {
+        let mut annotations = Annotations::default();
+        let defs = crate::structures::parse_structure_json(
+            r#"{"name":"Header","fields":[{"name":"magic","type":"u32"}]}"#,
+        )
+        .unwrap();
+        assert!(annotations.set_structure(&defs[0]));
+        assert!(!annotations.set_structure(&defs[0]));
+        assert_eq!(annotations.structure_defs().unwrap(), defs);
+        assert!(annotations.structure_def("Header").unwrap().is_some());
+        assert!(annotations.structure_def("Missing").unwrap().is_none());
+        let json = serde_json::to_string(&annotations).unwrap();
+        assert!(json.contains("structures"));
+        let mut round: Annotations = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, annotations);
+        assert!(round.remove_structure("Header"));
+        assert!(!round.remove_structure("Header"));
+        assert!(round.structure_defs().unwrap().is_empty());
+    }
+
     #[test]
     fn user_function_starts_round_trip_with_annotations() {
         let mut annotations = Annotations::default();

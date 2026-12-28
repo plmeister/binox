@@ -48,6 +48,13 @@ you actually view or change, not to file size.
     the workspace's document, opened on demand from **File → Navigator Panel**,
     the top-bar **Navigator** button or `Ctrl+B`; click a row to jump the
     workspace to that address. No navigator is created until requested.
+  - **Structures** (bottom, on demand) — user-defined declarative structures
+    parsed at a chosen base offset. Fields show offset, size, type, value and
+    resolved references; clicking a field selects/highlights its byte range in
+    the hex view, and reference fields jump to their resolved target. Open it
+    from **File → Structures Panel**, the top-bar **Structs** button, or console
+    `struct` commands. Definitions are stored in the document's
+    `<file>.binox.json` sidecar.
 - **Search** — hex pattern input such as `DE AD BE EF`, `deadbeef`, or
   `0xDEADBEEF`; searches forward from the cursor/selection and wraps once.
 - **Virtualized rendering** — only visible rows are built per frame; mouse
@@ -480,6 +487,7 @@ binox> quit
 
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
 `analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
+`struct add <file.json>|list|show <name> [base]|remove <name>|clear`,
 `info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
 `search text|utf16|utf16le|utf16be|hex|imm|refs ...`,
@@ -492,6 +500,35 @@ NDJSON objects, and failures are reported as
 `{"command":...,"ok":false,"error":...}`. Architecture names include
 `x86-16`, `x86-32`, `x86-64`, `arm`, `thumb`, `arm64`, `rv32`, `rv64`,
 `clr`, `jvm` and `wasm`.
+
+### User-defined structures
+
+Structure definitions are plain JSON: a named object with optional `endian`
+(`little`/`big`), a `fields` array and optional nested `structs` keyed by type
+name. Field types are `u8`/`u16`/`u32`/`u64`, `i8`..`i64`, `f32`/`f64`,
+`pointer` (with `width` 1/2/4/8) or a nested structure name. Fields support
+explicit `offset` (number or `0x` string), per-field `endian`, arrays via
+`"array": N` / `"count": N` or a `type[N]` suffix, and `space`
+(`file`/`va`/`rva`) to treat integer/pointer values as document references
+resolved through the parsed binary metadata. Example:
+
+```json
+{
+  "name": "Header",
+  "endian": "little",
+  "fields": [
+    {"name": "magic", "type": "u32"},
+    {"name": "version", "type": "u16"},
+    {"name": "flags", "type": "u8[4]"},
+    {"name": "next", "type": "pointer", "width": 8, "space": "va", "offset": 16}
+  ]
+}
+```
+
+Load with `struct add header.json`, then inspect with `struct show Header
+0x100` or select it in the **Structures** panel. Reads past EOF are reported
+as truncated fields instead of failing, and arrays/nesting are capped to keep
+malformed definitions safe.
 
 ## Disassembly
 

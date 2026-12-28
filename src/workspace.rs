@@ -44,6 +44,7 @@ actions!(
         NewDisasmView,
         ToggleNavigator,
         OpenCursorData,
+        OpenStructures,
         PopOutWorkspace,
         DockWorkspace,
     ]
@@ -670,6 +671,17 @@ impl Binox {
         }
     }
 
+    fn on_open_structures(
+        &mut self,
+        _: &OpenStructures,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.active_workspace_entity(cx) {
+            ws.update(cx, |ws, cx| ws.open_structures_action(window, cx));
+        }
+    }
+
     fn on_pop_out_workspace(
         &mut self,
         _: &PopOutWorkspace,
@@ -943,6 +955,7 @@ impl Render for Binox {
             .on_action(cx.listener(Self::on_toggle_bottom))
             .on_action(cx.listener(Self::on_toggle_navigator))
             .on_action(cx.listener(Self::on_open_cursor_data))
+            .on_action(cx.listener(Self::on_open_structures))
             .on_action(cx.listener(Self::on_pop_out_workspace))
             .on_action(cx.listener(Self::on_dock_workspace))
             .child(self.render_sidebar(cx))
