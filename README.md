@@ -56,6 +56,14 @@ you actually view or change, not to file size.
     `isearch`; decoding runs off the UI thread and clicking a result focuses
     disassembly at that instruction. Open it from **File → Code Search Panel**
     or the top-bar **Search** button.
+  - **Dependencies** (bottom, on demand) — register def-use navigation for
+    the selected instruction: reaching definitions (backward), reached uses
+    (forward) and overwritten definitions, with branch-merge markers and an
+    optional register filter (`eax`/`rax`, `w0`/`x0`, etc. resolve to the same
+    family). Clicking a row jumps disassembly to that instruction; related
+    rows are highlighted in the listing, with overwritten definitions in a
+    distinct colour. Open it from **File → Register Dependencies Panel** or
+    the top-bar **Deps** button.
   - **Structures** (bottom, on demand) — user-defined declarative structures
     parsed at a chosen base offset. Fields show offset, size, type, value and
     resolved references; clicking a field selects/highlights its byte range in
@@ -496,6 +504,7 @@ binox> quit
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
 `analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
 `isearch [arch] <imm|seq|reg|target ...>`,
+`deps [arch] <address> [register]`,
 `struct add <file.json>|list|show <name> [base]|remove <name>|clear`,
 `info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
@@ -535,6 +544,23 @@ containing `section`, `section_offset`, `address`, `size`, `text` and
 `detail`. Search is bounded (8 MiB per section, 200,000 instructions and 512
 results by default); the panel decodes in the background and discards stale
 results when the document or architecture changes.
+
+### Register dependency navigation
+
+`deps [arch] <address> [register]` (and the **Register Dependencies** panel)
+exposes CFG-aware reaching-definition analysis over decoded common-model
+instructions. For the selected instruction it reports the definitions reaching
+each register read (backward), the uses reached by each register write
+(forward), and the previous definitions overwritten by the write. Definitions
+and uses are keyed by canonical register family, so partial-register aliases
+(`eax`/`rax`/`ax`/`al`/`ah`, AArch64 `w0`/`x0`, and similar) share a dependency
+chain while the original register spelling is preserved at each site. Uses with
+multiple reaching definitions from branch paths carry a `branch_merge` flag.
+`--json` emits the selected instruction's `address`, `index`, `size`, `text`,
+`reads`, `writes`, `filter`, `filter_matched`, plus `backward`, `forward` and
+`overwritten` arrays of `{register, address, size, text, branch_merge}` links.
+The panel follows the active disassembly selection, lets you enter an optional
+register filter, and navigates to a linked instruction on click.
 
 ### User-defined structures
 

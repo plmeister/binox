@@ -29,6 +29,7 @@ use crate::source_map::SourceMap;
 use crate::binary::{BinaryFormat, Section, Symbol, raw_section};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{Arch, DisasmOptions, InstructionExt};
+use crate::dependencies::{DependencyHighlights, DependencySnapshot, highlights_for, snapshot_with_flow};
 use crate::document::Document;
 use crate::interpretations::InterpretationSet;
 use crate::selection::{
@@ -100,6 +101,10 @@ pub struct DisasmPanel {
     refs: Rc<BTreeMap<u64, Vec<usize>>>,
     /// Indexed analysis results per listing row (shared by every overlay).
     overlays: Rc<Vec<RowOverlay>>,
+    /// Instructions decoded for the current section (parallel to `rows`).
+    instructions: Rc<Vec<inst_model::Instruction>>,
+    /// CFG-aware register def-use / reaching-definition analysis.
+    dataflow: Rc<inst_analysis::DataFlow>,
     /// Instruction-density bins for the current section.
     density_bins: Rc<Vec<DensityBin>>,
     /// Function-level call/CFG model for the current section.
@@ -319,6 +324,8 @@ impl DisasmPanel {
             string_index: StringIndex::default(),
             refs: Rc::new(BTreeMap::new()),
             overlays: Rc::new(Vec::new()),
+            instructions: Rc::new(Vec::new()),
+            dataflow: Rc::new(inst_analysis::DataFlow::default()),
             density_bins: Rc::new(Vec::new()),
             graph_model: Rc::new(None),
             graph: Rc::new(None),
@@ -476,6 +483,10 @@ impl DisasmPanel {
                     .map(|row| self.string_index.for_instruction(&row.instruction).cloned())
                     .collect();
                 self.row_strings = Rc::new(row_strings);
+                let instructions: Vec<inst_model::Instruction> =
+                    rows.iter().map(|row| row.instruction.clone()).collect();
+                self.dataflow = Rc::new(inst_analysis::analyze_dataflow(&instructions));
+                self.instructions = Rc::new(instructions);
                 self.rows = Rc::new(rows);
                 let active = self.displayed_interpretation;
                 self.overlap_rows = Rc::new(
@@ -532,6 +543,8 @@ impl DisasmPanel {
             }
             Err(err) => {
                 self.rows = Rc::new(Vec::new());
+                self.instructions = Rc::new(Vec::new());
+                self.dataflow = Rc::new(inst_analysis::DataFlow::default());
                 self.graph_model = Rc::new(None);
                 self.graph = Rc::new(None);
                 self.graph_focus = None;
@@ -914,6 +927,24 @@ impl DisasmPanel {
         self.rows
             .get(self.selected_row)
             .map(|row| row.instruction.address_u64())
+    }
+
+    /// Register dependency snapshot for the selected instruction, optionally
+    /// filtered to one canonical register family.
+    pub(crate) fn dependency_snapshot(&self, filter: Option<&str>) -> Option<DependencySnapshot> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        snapshot_with_flow(&self.instructions, &self.dataflow, self.selected_row, filter)
+    }
+
+    /// Rows to highlight in the listing for the selected instruction's
+    /// register dependencies and overwritten definitions.
+    pub(crate) fn dependency_highlights(&self) -> DependencyHighlights {
+        if self.rows.is_empty() {
+            return DependencyHighlights::default();
+        }
+        highlights_for(&self.dataflow, self.selected_row)
     }
 
     /// Publish the selected instruction as a shared virtual-addressed range.

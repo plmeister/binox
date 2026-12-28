@@ -370,12 +370,12 @@ fn map_reg(reg: Reg) -> Register {
         Reg::W(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 32, Some((0, num))),
         Reg::WSp(r) => {
             let class = if r.is_sp() { RegisterClass::StackPointer } else { RegisterClass::GeneralPurpose };
-            reg_named(InstructionSet::AArch64, &name, class, 31, 32, Some((0, 31)))
+            reg_named(InstructionSet::AArch64, &name, class, num, 32, Some((0, num)))
         }
         Reg::X(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 64, None),
         Reg::XSp(r) => {
             let class = if r.is_sp() { RegisterClass::StackPointer } else { RegisterClass::GeneralPurpose };
-            reg_named(InstructionSet::AArch64, &name, class, 31, 64, None)
+            reg_named(InstructionSet::AArch64, &name, class, num, 64, None)
         }
         Reg::Gp(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 64, None),
         Reg::WX(r) => reg_width_by_name(InstructionSet::AArch64, &name, num, r.is_64()),

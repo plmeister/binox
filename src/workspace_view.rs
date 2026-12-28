@@ -27,15 +27,16 @@ use crate::document::Document;
 use crate::file_panel::{FilePanel, HexLayout};
 use crate::map_panel::{MapKind, MapPanel};
 use crate::panels::{
-    CursorDataPanel, InstructionSearchPanel, StructuresPanel, SymbolsPanel, ToolsPanel,
+    CursorDataPanel, DependencyPanel, InstructionSearchPanel, StructuresPanel, SymbolsPanel,
+    ToolsPanel,
 };
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
-    OpenByteMap, OpenCursorData, OpenEntropy, OpenInstructionSearch, OpenPath, OpenStructures,
-    OpenStrings, PopOutWorkspace, PrevTab,
+    OpenByteMap, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch, OpenPath,
+    OpenStructures, OpenStrings, PopOutWorkspace, PrevTab,
     RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock, ToggleNavigator,
     UndoEdit,
 };
@@ -288,6 +289,7 @@ pub struct Workspace {
     cursor_panel: Option<WeakEntity<CursorDataPanel>>,
     structures_panel: Option<WeakEntity<StructuresPanel>>,
     instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
+    dependency_panel: Option<WeakEntity<DependencyPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -379,6 +381,7 @@ impl Workspace {
             cursor_panel: Some(cursor_panel.downgrade()),
             structures_panel: None,
             instruction_search_panel: None,
+            dependency_panel: None,
             _subscriptions: Vec::new(),
         };
 
@@ -598,6 +601,29 @@ impl Workspace {
 
     fn active_hex_panel(&self, cx: &App) -> Option<Entity<FilePanel>> {
         self.current_hex_panel(cx)
+    }
+
+    /// Register dependency snapshot for the active listing's selected
+    /// instruction, plus the section coordinates needed to navigate to its
+    /// related rows.
+    pub(crate) fn dependency_snapshot(
+        &self,
+        filter: Option<&str>,
+        cx: &App,
+    ) -> Option<(crate::dependencies::DependencySnapshot, u64, String)> {
+        let active = self
+            .active_disasm_panel(cx)
+            .filter(|panel| !panel.read(cx).is_graph())
+            .or_else(|| {
+                self.disasm_tabs.iter().find_map(|weak| {
+                    let panel = self.weak_in_dock(weak, cx)?;
+                    (!panel.read(cx).is_graph()).then_some(panel)
+                })
+            })?;
+        let panel = active.read(cx);
+        let (section_offset, section_name) = panel.selected_section_ref()?;
+        let snapshot = panel.dependency_snapshot(filter)?;
+        Some((snapshot, section_offset, section_name))
     }
 
     /// The disassembly panel currently selected in the center dock, if any.
@@ -1611,6 +1637,50 @@ impl Workspace {
         self.open_structures_panel(window, cx);
     }
 
+    fn open_dependency_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .dependency_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let app = self.app.clone();
+            let tab = cx.new(|cx| DependencyPanel::new(doc, app, root, window, cx));
+            self.dependency_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(230.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        self.set_status("Register dependency panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_dependency_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dependency_panel(window, cx);
+    }
+
     fn open_instruction_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let existing = self
             .instruction_search_panel
@@ -1759,6 +1829,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_instruction_search_panel(window, cx);
+    }
+
+    fn on_open_dependencies(
+        &mut self,
+        _: &OpenDependencies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dependency_panel(window, cx);
     }
 
     fn on_new_hex_view(
@@ -1958,6 +2037,10 @@ impl Workspace {
                             .item(
                                 PopupMenuItem::new("Code Search Panel")
                                     .action(Box::new(OpenInstructionSearch)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Register Dependencies Panel")
+                                    .action(Box::new(OpenDependencies)),
                             )
                             .separator();
                         let host_pop = host.clone();
@@ -2220,6 +2303,16 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("btn-dependencies")
+                    .xsmall()
+                    .ghost()
+                    .label("Deps")
+                    .tooltip("Open/close the register dependency panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_dependency_panel(window, cx);
+                    })),
+            )
+            .child(
                 div()
                     .max_w(px(200.0))
                     .min_w_0()
@@ -2443,6 +2536,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_cursor_data))
             .on_action(cx.listener(Self::on_open_structures))
             .on_action(cx.listener(Self::on_open_instruction_search))
+            .on_action(cx.listener(Self::on_open_dependencies))
             .on_action(cx.listener(Self::on_new_hex_view))
             .on_action(cx.listener(Self::on_new_disasm_view))
             .on_action(cx.listener(Self::on_pop_out_workspace))

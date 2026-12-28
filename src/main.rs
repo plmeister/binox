@@ -7,6 +7,7 @@ mod app_model;
 mod binary;
 mod buffer;
 mod console;
+mod dependencies;
 mod decode;
 mod discovery;
 mod disasm_panel;

@@ -22,6 +22,7 @@
 //! - `rebase <base>|reset` — override the image base for address conversions
 //! - `search <text|utf16|utf16le|utf16be|hex|imm> <query>` — search contents
 //! - `isearch [arch] <query>` — instruction/value search across executable sections
+//! - `deps [arch] <address> [register]` — register definitions/uses reaching an instruction
 //! - `struct add <file> | list | show <name> [base] | remove <name> | clear` — load, inspect and parse user-defined binary structures
 //! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
@@ -2444,6 +2445,128 @@ impl Console {
         self.set_user_function(address, !clear);
     }
 
+    fn dependency_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail(
+                "deps",
+                "Usage: deps [arch] <address> [register]  (address is instruction VA/file-offset)",
+            );
+            return;
+        }
+        let (arch, rest): (disasm::Arch, &[String]) =
+            if let Some(arch) = disasm::Arch::parse(&args[0]) {
+                (arch, &args[1..])
+            } else {
+                (disasm::Arch::default(), args)
+            };
+        let Some(raw_address) = rest.first() else {
+            self.emit_fail("deps", "Missing instruction address");
+            return;
+        };
+        let address = match crate::util::parse_offset(raw_address) {
+            Ok(address) => address,
+            Err(err) => {
+                self.emit_fail("deps", &err);
+                return;
+            }
+        };
+        let filter = rest.get(1).map(String::as_str);
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("deps", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let info = self.parse_info().ok().flatten();
+        let (sections, _) = crate::instruction_search::collect_sections(
+            info.as_ref(),
+            len,
+            |offset, read_len| buffer.slice(offset, read_len),
+        );
+        let mut found = None;
+        for section in &sections {
+            let Ok(instructions) = disasm::disassemble_with_options(
+                arch,
+                &section.bytes,
+                section.address,
+                crate::instruction_search::DEFAULT_MAX_INSTRUCTIONS,
+                self.options,
+            ) else {
+                continue;
+            };
+            if let Some(index) = instructions
+                .iter()
+                .position(|insn| insn.address_u64() == address)
+            {
+                let snapshot = crate::dependencies::snapshot_for_instruction(
+                    &instructions,
+                    index,
+                    filter,
+                );
+                if let Some(snapshot) = snapshot {
+                    found = Some((section.name.clone(), snapshot));
+                    break;
+                }
+            }
+        }
+        let Some((section_name, snapshot)) = found else {
+            self.emit_fail(
+                "deps",
+                &format!(
+                    "No decoded {} instruction at {address:#x}; provide the address used by disassembly (section VA for mapped binaries, file offset for raw files)",
+                    arch.label()
+                ),
+            );
+            return;
+        };
+        if self.json_now {
+            let mut value = snapshot.to_json();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("arch".into(), json!(arch.label()));
+                object.insert("section".into(), json!(section_name));
+            }
+            emit_json(value);
+        } else {
+            println!(
+                "{} {:#x}  {}  [reads: {} | writes: {}]",
+                arch.label(),
+                snapshot.selected_address,
+                snapshot.selected_text,
+                if snapshot.reads.is_empty() {
+                    "-".to_string()
+                } else {
+                    snapshot.reads.join(", ")
+                },
+                if snapshot.writes.is_empty() {
+                    "-".to_string()
+                } else {
+                    snapshot.writes.join(", ")
+                }
+            );
+            if !snapshot.filter_matched {
+                println!(
+                    "  register filter '{}' did not match any register in {}",
+                    snapshot.filter.as_deref().unwrap_or(""),
+                    section_name
+                );
+            }
+            let print_links = |title: &str, links: &[crate::dependencies::DependencyLink]| {
+                println!("  {title}: {}", links.len());
+                for link in links {
+                    println!(
+                        "    {:#010x}  {:<8}  {}{}",
+                        link.address,
+                        link.register,
+                        link.text,
+                        if link.branch_merge { "  [merge]" } else { "" }
+                    );
+                }
+            };
+            print_links("definitions reaching selected uses", &snapshot.backward);
+            print_links("uses reached by selected writes", &snapshot.forward);
+            print_links("overwritten definitions", &snapshot.overwritten);
+        }
+    }
+
     fn instruction_search_command(&mut self, args: &[String]) {
         if args.is_empty() {
             self.emit_fail(
@@ -2786,6 +2909,7 @@ impl Console {
             "  discover <arch> [max]  recursively discover reachable functions and jump tables",
             "  function <address> | function clear <address>  define/remove a user function boundary in the sidecar",
             "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
+            "  deps [arch] <address> [register]  show register definitions/uses and overwritten values for an instruction",
             "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
@@ -3745,6 +3869,7 @@ impl Console {
             "discover" => self.discover(&parts[1..]),
             "function" => self.function_command(&parts[1..]),
             "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
+            "deps" | "dependencies" | "dataflow" => self.dependency_command(&parts[1..]),
             "struct" | "structs" => self.structure_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),

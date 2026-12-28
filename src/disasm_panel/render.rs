@@ -96,11 +96,16 @@ impl Render for DisasmPanel {
                 Some(err) => format!("{} · {err}", self.status),
                 None => self.status.to_string(),
             });
+        let dependency_highlights = self.dependency_highlights();
+        let dep_related = dependency_highlights.related;
+        let dep_overwritten = dependency_highlights.overwritten;
         let legend = h_flex()
             .gap_2()
             .items_center()
             .child(swatch(theme::SELECTION_BG, "selected"))
             .child(swatch(theme::REFERENCE_BG, "related to selection"))
+            .child(swatch(theme::DEPENDENCY_BG, "register dependency"))
+            .child(swatch(theme::OVERWRITTEN_BG, "overwritten"))
             .child(swatch(theme::DIRTY, "branch"))
             .child(
                 div()
@@ -161,6 +166,8 @@ impl Render for DisasmPanel {
                         address < end && start < instruction_end.max(address.saturating_add(1))
                     });
                     let is_branch = row.is_branch;
+                    let in_dependency = dep_related.contains(&ix);
+                    let is_overwritten = dep_overwritten.contains(&ix);
                     // Rows tied to the selection: the address the selected
                     // instruction branches to, and rows that branch to the
                     // selected address.
@@ -290,6 +297,12 @@ impl Render for DisasmPanel {
                         .when(!label.is_empty(), |el| el.bg(rgb(theme::CARD_BG)))
                         .when(is_reference, |el| el.bg(rgb(theme::REFERENCE_BG)))
                         .when(shared_selected && !selected, |el| el.bg(rgb(theme::REFERENCE_BG)))
+                        .when(in_dependency && !selected && !is_overwritten, |el| {
+                            el.bg(rgb(theme::DEPENDENCY_BG))
+                        })
+                        .when(is_overwritten && !selected, |el| {
+                            el.bg(rgb(theme::OVERWRITTEN_BG))
+                        })
                         .when(selected, |el| el.bg(rgb(theme::SELECTION_BG)))
                         .child(
                             h_flex()

@@ -24,6 +24,10 @@ pub const SELECTION_BG: u32 = 0x263B63;
 /// Rows related to the selected instruction (its branch target, or rows that
 /// branch to the selected address).
 pub const REFERENCE_BG: u32 = 0x332A52;
+/// Rows related through register dependencies (reaching definitions or uses).
+pub const DEPENDENCY_BG: u32 = 0x1E3A3A;
+/// Definitions overwritten by the selected instruction's register write.
+pub const OVERWRITTEN_BG: u32 = 0x4A2626;
 pub const SELECTION_CURSOR_BG: u32 = 0x4D7DF0;
 pub const DIRTY: u32 = 0xF5B85A;
 pub const SUCCESS: u32 = 0x73DACA;

@@ -85,6 +85,13 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   Seed evidence is preserved, tail calls/shared code do not create spurious
   boundaries, and user-defined boundaries live in the sidecar (`function` console
   command) and seed discovery as `FunctionOrigin::UserDefined`.
+- [x] **BIN-011** — CFG-aware reaching definitions now record overwritten
+  definitions, and the dependency layer exposes backward definitions,
+  forward uses and overwritten values for the selected instruction, with
+  canonical register-family aliases and branch-merge markers. The bottom-dock
+  **Register Dependencies** panel and console `deps` command share the same
+  snapshot; the listing highlights related and overwritten rows and panel rows
+  navigate to the instruction.
 - [x] **BIN-009** — Shared selection model (`src/selection.rs`, `Document`)
   uses explicit address spaces (VA/RVA/file offset/method offset), primary
   locations, ranges and multiple highlights with conversion through existing
@@ -383,6 +390,23 @@ EOF truncation; `tests/structures_cli.rs` covers console/sidecar round trips.
 - Verify branch merges are represented correctly.
 - Verify register aliases and architecture-specific register widths are
   handled.
+
+**Status: implemented.** `inst-analysis`'s reaching-definition pass now records
+the definitions overwritten by each write (including definitions arriving on
+multiple CFG paths), and `src/dependencies.rs` builds per-instruction snapshots
+of backward reaching definitions, forward uses and overwritten definitions.
+Queries use canonical `RegisterKey`s, so x86 `rax/eax/ax/al/ah` and AArch64
+`wN/xN` aliases share a dependency chain while displaying the register
+spelling at each site; branch merges are marked on each link. The bottom-dock
+**Register Dependencies** panel (File menu / top-bar **Deps**) tracks the active
+disassembly selection, supports an optional register filter, shows backward,
+forward and overwritten groups, and clicking a row navigates to that
+instruction. The disassembly listing highlights related and overwritten rows
+with distinct colours. The console `deps [arch] <address> [register]` command
+emits the same snapshot as text or NDJSON. Unit tests in `src/dependencies.rs`
+cover a basic block, cross-block branch merges, overwritten values, x86/AArch64
+aliases and widths; `tests/dependencies_cli.rs` covers console navigation,
+merges and error handling.
 
 ### BIN-012 — Binary comparison
 
