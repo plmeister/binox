@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use inst_model::{
-    Address, AddressingMode, Condition, ControlFlow, Instruction, InstructionFlags, Operand,
-    RegisterClass,
+    Address, AddressingMode, Condition, ControlFlow, ExecutionState, Instruction, InstructionFlags,
+    ItState, Operand, RegisterClass,
 };
 
 use crate::effects::RegisterKey;
@@ -98,13 +98,35 @@ fn address_value(address: Address) -> u64 {
 pub struct DiscoverSeed {
     pub address: u64,
     pub origin: FunctionOrigin,
+    /// Initial execution state for architectures that can switch modes. Use
+    /// `Unknown` for architectures whose decoder has a single fixed state.
+    pub execution_state: ExecutionState,
+    /// Initial IT-block state for Thumb entry points, when already inside one.
+    pub it_state: Option<ItState>,
 }
 
 impl DiscoverSeed {
     pub const fn new(address: u64, origin: FunctionOrigin) -> Self {
-        Self { address, origin }
+        Self {
+            address,
+            origin,
+            execution_state: ExecutionState::Unknown,
+            it_state: None,
+        }
+    }
+
+    pub const fn with_execution_state(mut self, state: ExecutionState) -> Self {
+        self.execution_state = state;
+        self
+    }
+
+    pub const fn with_it_state(mut self, state: Option<ItState>) -> Self {
+        self.it_state = state;
+        self
     }
 }
+
+type WorkLocation = (u64, ExecutionState, Option<ItState>);
 
 /// Recursively discover reachable code and functions from `roots`.
 pub fn discover_functions<D, M>(
@@ -154,7 +176,7 @@ pub fn discover_functions_with_seeds<D, M>(
     roots: &[DiscoverSeed],
     names: &BTreeMap<u64, String>,
     mut decode: D,
-    mut read_memory: M,
+    read_memory: M,
     endian: Endian,
     max_instructions: usize,
 ) -> DiscoveryResult
@@ -162,92 +184,177 @@ where
     D: FnMut(u64) -> Option<Instruction>,
     M: FnMut(u64, usize) -> Option<Vec<u8>>,
 {
+    discover_functions_with_state(
+        roots,
+        names,
+        |address, _state, _it_state| decode(address),
+        read_memory,
+        endian,
+        max_instructions,
+    )
+}
+
+/// Recursively discover reachable code while tracking execution and IT state.
+///
+/// The decoder is called with the target location's state, so a mixed
+/// ARM/Thumb image can decode each reachable target in the state selected by
+/// its incoming control flow. State transitions are read exclusively from
+/// common-model facts (`Instruction::state_transition`, `it_state_set`).
+pub fn discover_functions_with_state<D, M>(
+    roots: &[DiscoverSeed],
+    names: &BTreeMap<u64, String>,
+    mut decode: D,
+    mut read_memory: M,
+    endian: Endian,
+    max_instructions: usize,
+) -> DiscoveryResult
+where
+    D: FnMut(u64, ExecutionState, Option<ItState>) -> Option<Instruction>,
+    M: FnMut(u64, usize) -> Option<Vec<u8>>,
+{
     let mut seed_origins: BTreeMap<u64, BTreeSet<FunctionOrigin>> = BTreeMap::new();
+    let mut seed_states: BTreeMap<(u64, ExecutionState), Option<ItState>> = BTreeMap::new();
     for seed in roots {
         seed_origins
             .entry(seed.address)
             .or_default()
             .insert(seed.origin);
+        seed_states
+            .entry((seed.address, seed.execution_state))
+            .or_insert(seed.it_state);
     }
     let initial_roots: BTreeSet<u64> = seed_origins.keys().copied().collect();
-    let mut queue: VecDeque<u64> = initial_roots.iter().copied().collect();
-    let mut queued: BTreeSet<u64> = initial_roots.clone();
-    let mut processed_roots: BTreeSet<u64> = BTreeSet::new();
-    let mut decoded: BTreeMap<u64, Instruction> = BTreeMap::new();
+    let mut queue: VecDeque<WorkLocation> = seed_states
+        .iter()
+        .map(|(&(address, state), &it_state)| (address, state, it_state))
+        .collect();
+    let mut queued_states: BTreeSet<(u64, ExecutionState)> = seed_states.keys().copied().collect();
+    let mut queued_addresses: BTreeSet<u64> = initial_roots.clone();
+    let mut processed_roots: BTreeSet<(u64, ExecutionState)> = BTreeSet::new();
+    // Preserve both states when alternative executions decode the same address.
+    let mut decoded: BTreeMap<(u64, ExecutionState), Instruction> = BTreeMap::new();
+    let mut by_address: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut jump_tables: Vec<JumpTable> = Vec::new();
     let mut internal_targets: BTreeSet<u64> = BTreeSet::new();
 
-    'roots: while let Some(root) = queue.pop_front() {
-        if !processed_roots.insert(root) || decoded.contains_key(&root) {
+    'roots: while let Some((root, root_state, root_it)) = queue.pop_front() {
+        if !processed_roots.insert((root, root_state)) || decoded.contains_key(&(root, root_state)) {
             continue;
         }
-        let mut work: VecDeque<u64> = VecDeque::from([root]);
-        let mut local_seen: BTreeSet<u64> = BTreeSet::new();
-        while let Some(addr) = work.pop_front() {
+        let mut work: VecDeque<WorkLocation> = VecDeque::from([(root, root_state, root_it)]);
+        let mut local_seen: BTreeSet<(u64, ExecutionState)> = BTreeSet::new();
+        while let Some((addr, state, it_state)) = work.pop_front() {
             if decoded.len() >= max_instructions {
                 break 'roots;
             }
-            if !local_seen.insert(addr) || decoded.contains_key(&addr) {
+            if !local_seen.insert((addr, state)) || decoded.contains_key(&(addr, state)) {
                 continue;
             }
-            let Some(insn) = decode(addr) else {
+            let Some(insn) = decode(addr, state, it_state) else {
                 continue;
             };
             if insn.size == 0 {
                 continue;
             }
+            let effective_state = if state == ExecutionState::Unknown {
+                insn.execution_state
+            } else {
+                state
+            };
             let next = addr.saturating_add(insn.size as u64);
+            let next_it = insn.it_state_after();
             let flow = insn.control_flow.clone();
-            decoded.insert(addr, insn.clone());
+            decoded.insert((addr, effective_state), insn.clone());
+            by_address.entry(addr).or_insert_with(|| insn.clone());
 
             match flow {
                 ControlFlow::Sequential => {
-                    work.push_back(next);
+                    work.push_back((next, effective_state, next_it));
                 }
                 ControlFlow::Branch { target, .. } => match insn.resolved_target(target) {
                     Some(address) => {
+                        let raw = address_value(address);
+                        let (target, target_state) =
+                            resolve_state_target(&insn, effective_state, raw);
                         push_branch(
                             &mut work,
                             &mut internal_targets,
-                            address_value(address),
+                            target,
+                            target_state,
                             root,
-                            &queued,
+                            &queued_addresses,
                         );
                     }
                     None => {
                         if let Some(targets) = resolve_indirect(
                             &insn,
                             &decoded,
+                            effective_state,
                             &mut read_memory,
                             endian,
                             &mut jump_tables,
                         ) {
-                            for target in targets {
-                                push_branch(&mut work, &mut internal_targets, target, root, &queued);
+                            for raw in targets {
+                                let (target, target_state) =
+                                    resolve_state_target(&insn, effective_state, raw);
+                                push_branch(
+                                    &mut work,
+                                    &mut internal_targets,
+                                    target,
+                                    target_state,
+                                    root,
+                                    &queued_addresses,
+                                );
                             }
                         }
                     }
                 },
                 ControlFlow::Call { target } => {
-                    let callee = insn.resolved_target(target).map(address_value);
-                    if let Some(callee) = callee
-                        && !decoded.contains_key(&callee)
-                        && queued.insert(callee)
-                    {
-                        queue.push_back(callee);
+                    let resolved = insn.resolved_target(target).map(address_value);
+                    let raw_targets: Vec<u64> = if let Some(callee) = resolved {
+                        vec![callee]
+                    } else {
+                        resolve_indirect(
+                            &insn,
+                            &decoded,
+                            effective_state,
+                            &mut read_memory,
+                            endian,
+                            &mut jump_tables,
+                        )
+                        .unwrap_or_default()
+                    };
+                    for raw in raw_targets {
+                        let (callee, callee_state) =
+                            resolve_state_target(&insn, effective_state, raw);
+                        let key = (callee, callee_state);
+                        if !decoded.contains_key(&key) && queued_states.insert(key) {
+                            queue.push_back((callee, callee_state, None));
+                            queued_addresses.insert(callee);
+                        }
                     }
-                    work.push_back(next);
+                    work.push_back((next, effective_state, next_it));
                 }
                 ControlFlow::IndirectBranch { .. } => {
                     if let Some(targets) = resolve_indirect(
                         &insn,
                         &decoded,
+                        effective_state,
                         &mut read_memory,
                         endian,
                         &mut jump_tables,
                     ) {
-                        for target in targets {
-                            push_branch(&mut work, &mut internal_targets, target, root, &queued);
+                        for raw in targets {
+                            let (target, target_state) =
+                                resolve_state_target(&insn, effective_state, raw);
+                            push_branch(
+                                &mut work,
+                                &mut internal_targets,
+                                target,
+                                target_state,
+                                root,
+                                &queued_addresses,
+                            );
                         }
                     }
                 }
@@ -255,16 +362,13 @@ where
             }
 
             if condition_is_conditional(&flow) {
-                work.push_back(next);
+                work.push_back((next, effective_state, next_it));
             }
         }
     }
 
     let instructions: Vec<Instruction> = decoded.into_values().collect();
-    let decoded_addresses: BTreeSet<u64> = instructions
-        .iter()
-        .map(|instruction| address_value(instruction.address))
-        .collect();
+    let decoded_addresses: BTreeSet<u64> = by_address.keys().copied().collect();
     jump_tables.sort_by_key(|table| table.branch);
     jump_tables.dedup_by(|later, earlier| later.branch == earlier.branch && later.table == earlier.table);
     for table in &mut jump_tables {
@@ -297,6 +401,18 @@ where
     }
 }
 
+fn resolve_state_target(
+    instruction: &Instruction,
+    current: ExecutionState,
+    raw_target: u64,
+) -> (u64, ExecutionState) {
+    let transition = instruction.state_transition;
+    (
+        transition.normalize_target(raw_target),
+        transition.target_state(current, Some(raw_target)),
+    )
+}
+
 fn condition_is_conditional(flow: &ControlFlow) -> bool {
     matches!(
         flow,
@@ -308,9 +424,10 @@ fn condition_is_conditional(flow: &ControlFlow) -> bool {
 }
 
 fn push_branch(
-    work: &mut VecDeque<u64>,
+    work: &mut VecDeque<WorkLocation>,
     internal_targets: &mut BTreeSet<u64>,
     target: u64,
+    target_state: ExecutionState,
     root: u64,
     known_functions: &BTreeSet<u64>,
 ) {
@@ -320,12 +437,13 @@ fn push_branch(
         return;
     }
     internal_targets.insert(target);
-    work.push_back(target);
+    work.push_back((target, target_state, None));
 }
 
 fn resolve_indirect<M>(
     insn: &Instruction,
-    decoded: &BTreeMap<u64, Instruction>,
+    decoded: &BTreeMap<(u64, ExecutionState), Instruction>,
+    execution_state: ExecutionState,
     read_memory: &mut M,
     endian: Endian,
     jump_tables: &mut Vec<JumpTable>,
@@ -334,7 +452,7 @@ where
     M: FnMut(u64, usize) -> Option<Vec<u8>>,
 {
     let branch_address = address_value(insn.address);
-    let window = backward_window(branch_address, decoded);
+    let window = backward_window(branch_address, decoded, execution_state);
     let mut state = RegState::default();
     for previous in &window {
         simulate(previous, &mut state);
@@ -435,12 +553,21 @@ where
 
 fn backward_window<'a>(
     branch_address: u64,
-    decoded: &'a BTreeMap<u64, Instruction>,
+    decoded: &'a BTreeMap<(u64, ExecutionState), Instruction>,
+    execution_state: ExecutionState,
 ) -> Vec<&'a Instruction> {
+    // Only instructions decoded in the same execution state can fall through
+    // into this branch. Alternative ARM/Thumb decodes at the same addresses
+    // must not leak into this path's register/value simulation.
+    let in_state: BTreeMap<u64, &Instruction> = decoded
+        .iter()
+        .filter(|((_, state), _)| *state == execution_state)
+        .map(|((address, _), instruction)| (*address, instruction))
+        .collect();
     let mut window = Vec::new();
     let mut cursor = branch_address;
     for _ in 0..MAX_BACKWARD_WINDOW {
-        let Some((_, previous)) = decoded.range(..cursor).next_back() else {
+        let Some((_, previous)) = in_state.range(..cursor).next_back() else {
             break;
         };
         let previous_address = address_value(previous.address);
@@ -450,7 +577,7 @@ fn backward_window<'a>(
         if stops_backward_scan(previous) {
             break;
         }
-        window.push(previous);
+        window.push(*previous);
         cursor = previous_address;
     }
     window.reverse();
@@ -1174,6 +1301,147 @@ mod tests {
         assert!(result.hints.internal_targets.contains(&0x1010));
         // Tail call into an established root does not become an internal target.
         assert!(!result.hints.internal_targets.contains(&0x2000));
+    }
+
+    fn arm_reg(index: u16) -> Register {
+        Register::new(InstructionSet::Arm, RegisterClass::GeneralPurpose, index, 32)
+            .named(format!("r{index}"))
+    }
+
+    fn arm_mov_immediate(address: u64, dest: Register, value: i64) -> Instruction {
+        insn(address, 4, InstructionSet::Arm, "mov", ControlFlow::Sequential)
+            .with_execution_state(ExecutionState::Arm)
+            .with_operand(OperandEntry::explicit(
+                Operand::Register(dest),
+                OperandAccess::WRITE,
+            ))
+            .with_operand(OperandEntry::explicit(
+                Operand::Immediate(Immediate::new(value as i128, 32, false)),
+                OperandAccess::READ,
+            ))
+    }
+
+    fn arm_mov_register(address: u64, dest: Register, source: Register) -> Instruction {
+        insn(address, 4, InstructionSet::Arm, "mov", ControlFlow::Sequential)
+            .with_execution_state(ExecutionState::Arm)
+            .with_operand(OperandEntry::explicit(
+                Operand::Register(dest),
+                OperandAccess::WRITE,
+            ))
+            .with_operand(OperandEntry::explicit(
+                Operand::Register(source),
+                OperandAccess::READ,
+            ))
+    }
+
+    fn arm_bx(address: u64, target: Register) -> Instruction {
+        insn(
+            address,
+            4,
+            InstructionSet::Arm,
+            "bx",
+            ControlFlow::IndirectBranch {
+                target: Target::Indirect,
+            },
+        )
+        .with_execution_state(ExecutionState::Arm)
+        .with_state_transition(inst_model::ExecutionStateTransition::Interworking)
+        .with_operand(OperandEntry::explicit(
+            Operand::Register(target),
+            OperandAccess::READ,
+        ))
+    }
+
+    fn arm_target(address: u64, state: ExecutionState) -> Instruction {
+        insn(address, 4, InstructionSet::Arm, "bx", ControlFlow::Return)
+            .with_execution_state(state)
+    }
+
+    #[test]
+    fn indirect_branch_resolves_immediate_target_and_switches_to_thumb() {
+        let r0 = arm_reg(0);
+        let mut code = BTreeMap::new();
+        code.insert(
+            (0x1000, ExecutionState::Arm),
+            arm_mov_immediate(0x1000, r0.clone(), 0x2001),
+        );
+        code.insert(
+            (0x1004, ExecutionState::Arm),
+            arm_bx(0x1004, r0),
+        );
+        let thumb_target = arm_target(0x2000, ExecutionState::Thumb);
+        code.insert((0x2000, ExecutionState::Thumb), thumb_target);
+        let mut requested = BTreeSet::new();
+        let mut decode = |address: u64, state: ExecutionState, _it: Option<ItState>| {
+            requested.insert((address, state));
+            code.get(&(address, state)).cloned()
+        };
+        let read_memory = |_: u64, _: usize| None;
+        let seeds = [
+            DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
+                .with_execution_state(ExecutionState::Arm),
+        ];
+        let result = discover_functions_with_state(
+            &seeds,
+            &BTreeMap::new(),
+            &mut decode,
+            read_memory,
+            Endian::Little,
+            100,
+        );
+        let target = result
+            .instructions
+            .iter()
+            .find(|instruction| address_value(instruction.address) == 0x2000)
+            .expect("thumb target decoded");
+        assert_eq!(target.execution_state, ExecutionState::Thumb);
+        assert!(requested.contains(&(0x2000, ExecutionState::Thumb)));
+        assert!(!requested.contains(&(0x2000, ExecutionState::Arm)));
+    }
+
+    #[test]
+    fn indirect_branch_resolves_target_through_register_copy() {
+        let r0 = arm_reg(0);
+        let r1 = arm_reg(1);
+        let mut code = BTreeMap::new();
+        code.insert(
+            (0x1000, ExecutionState::Arm),
+            arm_mov_immediate(0x1000, r1.clone(), 0x2000),
+        );
+        code.insert(
+            (0x1004, ExecutionState::Arm),
+            arm_mov_register(0x1004, r0.clone(), r1),
+        );
+        code.insert(
+            (0x1008, ExecutionState::Arm),
+            arm_bx(0x1008, r0),
+        );
+        code.insert(
+            (0x2000, ExecutionState::Arm),
+            arm_target(0x2000, ExecutionState::Arm),
+        );
+        let decode = |address: u64, state: ExecutionState, _it: Option<ItState>| {
+            code.get(&(address, state)).cloned()
+        };
+        let read_memory = |_: u64, _: usize| None;
+        let seeds = [
+            DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
+                .with_execution_state(ExecutionState::Arm),
+        ];
+        let result = discover_functions_with_state(
+            &seeds,
+            &BTreeMap::new(),
+            decode,
+            read_memory,
+            Endian::Little,
+            100,
+        );
+        let target = result
+            .instructions
+            .iter()
+            .find(|instruction| address_value(instruction.address) == 0x2000)
+            .expect("arm target decoded");
+        assert_eq!(target.execution_state, ExecutionState::Arm);
     }
 
 }

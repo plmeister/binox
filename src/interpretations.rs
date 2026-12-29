@@ -10,7 +10,7 @@
 use crate::disasm::{self, Arch, DisasmOptions, InstructionExt};
 use crate::disasm::listing::ListingRow;
 use inst_analysis::Cfg;
-use inst_model::Instruction;
+use inst_model::{ExecutionState, Instruction};
 
 /// Maximum instructions decoded for one interpretation.
 pub const MAX_INTERPRETATION_INSTRUCTIONS: usize = 50_000;
@@ -22,6 +22,10 @@ pub struct Interpretation {
     /// Human-readable name shown in navigation/UI.
     pub label: String,
     pub arch: Arch,
+    /// Initial execution state used to decode this interpretation. For ARM
+    /// and Thumb this can differ from `arch` to preserve alternative views of
+    /// the same bytes (for example ARM bytes also decoded as Thumb).
+    pub execution_state: ExecutionState,
     /// Address where decoding begins (may be inside `range_start..range_end`).
     pub entry: u64,
     /// Start address of the source byte range.
@@ -46,26 +50,62 @@ impl Interpretation {
         entry: u64,
         options: DisasmOptions,
     ) -> Self {
+        let state = match arch {
+            Arch::Arm => ExecutionState::Arm,
+            Arch::Thumb => ExecutionState::Thumb,
+            _ => ExecutionState::Unknown,
+        };
+        Self::decode_with_state(
+            id,
+            label,
+            arch,
+            range_start,
+            bytes,
+            entry,
+            options,
+            state,
+        )
+    }
+
+    /// Decode `bytes` mapped at `range_start` from `entry` in an explicit
+    /// initial execution state.
+    pub fn decode_with_state(
+        id: u64,
+        label: Option<String>,
+        arch: Arch,
+        range_start: u64,
+        bytes: &[u8],
+        entry: u64,
+        options: DisasmOptions,
+        execution_state: ExecutionState,
+    ) -> Self {
         let offset = entry.saturating_sub(range_start);
         let slice = usize::try_from(offset)
             .ok()
             .filter(|offset| *offset <= bytes.len())
             .map(|offset| &bytes[offset..])
             .unwrap_or(&[]);
+        let state_label = match execution_state {
+            ExecutionState::Arm => " / ARM",
+            ExecutionState::Thumb => " / Thumb",
+            ExecutionState::Unknown => "",
+        };
         let label = label.unwrap_or_else(|| {
             format!(
-                "{} @ {:#x}",
+                "{}{} @ {:#x}",
                 arch.label(),
+                state_label,
                 entry
             )
         });
         let (instructions, error) = if slice.is_empty() {
             (Vec::new(), None)
         } else {
-            match disasm::disassemble_with_options(
+            match disasm::disassemble_with_state(
                 arch,
                 slice,
                 entry,
+                execution_state,
                 MAX_INTERPRETATION_INSTRUCTIONS,
                 options,
             ) {
@@ -77,6 +117,7 @@ impl Interpretation {
             id,
             label,
             arch,
+            execution_state,
             entry,
             range_start,
             range_len: bytes.len() as u64,
@@ -221,6 +262,35 @@ impl InterpretationSet {
         id
     }
 
+    /// Add an interpretation with an explicit initial execution state.
+    /// Alternative ARM/Thumb views of the same bytes remain distinct entries.
+    pub fn add_with_state(
+        &mut self,
+        arch: Arch,
+        range_start: u64,
+        bytes: &[u8],
+        entry: u64,
+        execution_state: ExecutionState,
+        options: DisasmOptions,
+        label: Option<String>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let interpretation = Interpretation::decode_with_state(
+            id,
+            label,
+            arch,
+            range_start,
+            bytes,
+            entry,
+            options,
+            execution_state,
+        );
+        self.interpretations.push(interpretation);
+        self.active = Some(id);
+        id
+    }
+
     pub fn set_active(&mut self, id: u64) -> bool {
         if self.get(id).is_some() {
             self.active = Some(id);
@@ -341,6 +411,44 @@ mod tests {
         assert_eq!(set.select_next(), Some(thumb));
         assert_eq!(set.select_previous(), Some(arm));
         assert!(set.set_active(thumb));
+    }
+
+    #[test]
+    fn add_with_state_keeps_alternative_arm_and_thumb_views_of_same_bytes() {
+        // ARM: mov r0, #1; bx lr
+        let bytes = [0x01, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1];
+        let options = DisasmOptions::default();
+        let mut set = InterpretationSet::new();
+        let arm = set.add_with_state(
+            Arch::Arm,
+            0x1000,
+            &bytes,
+            0x1000,
+            ExecutionState::Arm,
+            options,
+            Some("ARM view".into()),
+        );
+        let thumb = set.add_with_state(
+            Arch::Arm,
+            0x1000,
+            &bytes,
+            0x1000,
+            ExecutionState::Thumb,
+            options,
+            Some("Thumb view".into()),
+        );
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.get(arm).unwrap().execution_state, ExecutionState::Arm);
+        assert_eq!(set.get(thumb).unwrap().execution_state, ExecutionState::Thumb);
+        assert!(set.has_alternative_overlap(Some(arm), 0x1000, 4));
+        assert!(set.has_alternative_overlap(Some(thumb), 0x1000, 4));
+        let arm_insns = &set.get(arm).unwrap().instructions;
+        let thumb_insns = &set.get(thumb).unwrap().instructions;
+        assert!(arm_insns.iter().all(|i| i.execution_state == ExecutionState::Arm));
+        assert!(thumb_insns
+            .iter()
+            .all(|i| i.execution_state == ExecutionState::Thumb));
+        assert!(thumb_insns.iter().any(|i| i.size == 2));
     }
 
     #[test]

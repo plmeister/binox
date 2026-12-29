@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use inst_analysis::{DiscoverSeed, DiscoveryResult, Endian, FunctionOrigin, discover_functions_with_seeds};
-use inst_model::Instruction;
+use inst_analysis::{
+    DiscoverSeed, DiscoveryResult, Endian, FunctionOrigin, discover_functions_with_state,
+};
+use inst_model::{ExecutionState, Instruction, ItState};
 
 use crate::binary::{self, BinaryInfo, Section, SymbolKind};
 use crate::buffer::DocumentBuffer;
@@ -177,7 +179,49 @@ pub fn discover_with_options_and_user_functions(
         Some(false) => Endian::Big,
         _ => Endian::Little,
     };
-    let decode = |address: u64| -> Option<Instruction> {
+    let arm_family = matches!(arch, Arch::Arm | Arch::Thumb);
+    let default_state = match arch {
+        Arch::Arm => ExecutionState::Arm,
+        Arch::Thumb => ExecutionState::Thumb,
+        _ => ExecutionState::Unknown,
+    };
+    // ELF mapping symbols (`$a`, `$t`, `$d` and suffixed variants) record the
+    // instruction set for following addresses. Use them as state hints for
+    // seed addresses without turning data markers into code roots.
+    let mut mapping_states: Vec<(u64, ExecutionState)> = Vec::new();
+    if arm_family && let Some(info) = info {
+        for symbol in &info.symbols {
+            if symbol.kind != SymbolKind::Other {
+                continue;
+            }
+            let state = if symbol.name == "$a" || symbol.name.starts_with("$a.") {
+                Some(ExecutionState::Arm)
+            } else if symbol.name == "$t" || symbol.name.starts_with("$t.") {
+                Some(ExecutionState::Thumb)
+            } else {
+                None
+            };
+            if let Some(state) = state {
+                mapping_states.push((symbol.address, state));
+            }
+        }
+        mapping_states.sort_by_key(|(address, _)| *address);
+    }
+    let state_for_seed = |address: u64| -> ExecutionState {
+        if !arm_family {
+            return ExecutionState::Unknown;
+        }
+        mapping_states
+            .iter()
+            .rev()
+            .find(|(marker, _)| *marker <= address)
+            .map(|(_, state)| *state)
+            .unwrap_or(default_state)
+    };
+    let decode = |address: u64,
+                  state: ExecutionState,
+                  it_state: Option<ItState>|
+     -> Option<Instruction> {
         let range = ranges.iter().find(|range| range.contains(address))?;
         let offset = range.offset.checked_add(address - range.start)?;
         let take = (range.end - address).min(MAX_INSTRUCTION_BYTES) as usize;
@@ -185,9 +229,8 @@ pub fn discover_with_options_and_user_functions(
         if bytes.is_empty() {
             return None;
         }
-        let mut decoded =
-            disasm::disassemble_with_options(arch, &bytes, address, 1, options).ok()?;
-        let instruction = decoded.pop()?;
+        let instruction =
+            disasm::decode_with_state(arch, &bytes, address, state, it_state, options)?;
         if instruction.size == 0
             || address.checked_add(instruction.size as u64)? > range.end
         {
@@ -213,12 +256,13 @@ pub fn discover_with_options_and_user_functions(
     let seeds: Vec<DiscoverSeed> = seed_origins
         .into_iter()
         .flat_map(|(address, origins)| {
-            origins
-                .into_iter()
-                .map(move |origin| DiscoverSeed::new(address, origin))
+            let state = state_for_seed(address);
+            origins.into_iter().map(move |origin| {
+                DiscoverSeed::new(address, origin).with_execution_state(state)
+            })
         })
         .collect();
-    Some(discover_functions_with_seeds(
+    Some(discover_functions_with_state(
         &seeds,
         &names,
         decode,

@@ -39,24 +39,52 @@ pub fn disassemble_with_options(
     max_instructions: usize,
     options: DisasmOptions,
 ) -> Result<Vec<Instruction>, String> {
+    Ok(disassemble_with_state(
+        mode,
+        bytes,
+        address,
+        max_instructions,
+        options,
+        None,
+    ))
+}
+
+/// Decode a byte sequence with an optional initial ARM/Thumb IT state.
+pub fn disassemble_with_state(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: Address,
+    max_instructions: usize,
+    options: DisasmOptions,
+    initial_it: Option<inst_model::ItState>,
+) -> Vec<Instruction> {
     let base = native_address(address);
     let iset = match mode {
         ArmMode::A32 => InstructionSet::Arm,
         ArmMode::T32 => InstructionSet::Thumb,
     };
-    let items: Vec<(u64, Result<ExInsn, ex::DecodeError>)> = match mode {
-        ArmMode::A32 => a32::disassemble(bytes, base).collect(),
-        ArmMode::T32 => t32::disassemble(bytes, base, ItState::Outside).collect(),
-    };
     let mut out = Vec::new();
-    for (idx, (addr, result)) in items.into_iter().enumerate() {
-        if out.len() >= max_instructions {
-            break;
-        }
-        let offset = addr.saturating_sub(base) as usize;
+    let mut offset = 0usize;
+    let mut ex_state = match (mode, initial_it) {
+        (ArmMode::T32, Some(state)) => it_state_to_ex(state),
+        (ArmMode::T32, None) => ItState::Outside,
+        (ArmMode::A32, _) => ItState::Outside,
+    };
+    while offset < bytes.len() && out.len() < max_instructions {
+        let addr = base.saturating_add(offset as u64);
+        let slice = &bytes[offset..];
+        let result = match mode {
+            ArmMode::A32 => a32::decode_bytes(slice),
+            ArmMode::T32 => t32::decode_bytes(slice, ex_state),
+        };
         let len = match mode {
-            ArmMode::A32 => 4,
+            ArmMode::A32 => 4usize,
             ArmMode::T32 => t32_len(bytes, offset),
+        };
+        let step = len.min(slice.len()).max(1);
+        let it_state_common = match mode {
+            ArmMode::T32 => it_state_from_ex(ex_state),
+            ArmMode::A32 => None,
         };
         let mut model = Instruction::new(
             Address::Virtual(addr),
@@ -64,20 +92,149 @@ pub fn disassemble_with_options(
             iset,
             "???",
             offset as u64,
-        );
+        )
+        .with_execution_state(ExecutionState::from_iset(iset));
         match result {
-            Ok(inst) => model = convert(inst, addr, offset, iset, mode, options),
+            Ok(inst) => {
+                model = convert(
+                    inst.clone(),
+                    addr,
+                    offset,
+                    iset,
+                    options,
+                    len.min(u8::MAX as usize) as u8,
+                    it_state_common,
+                );
+                // Advance for the next iteration (convert records it_state_set
+                // only on the IT instruction itself).
+                if mode == ArmMode::T32 {
+                    ex_state = ex_state.after(&inst);
+                }
+            }
             Err(_) => {
                 model.flags = model.flags.union(InstructionFlags::ILLEGAL);
                 model.control_flow = ControlFlow::Trap;
-                let text = format!("{}.byte 0x??", ".inst");
+                let text = ".inst.byte 0x??".to_string();
                 set_syntax(&mut model, text);
+                if mode == ArmMode::T32 {
+                    ex_state = advance_ex_state(ex_state);
+                }
             }
         }
-        let _ = idx;
+        let _ = result;
+        offset = offset.saturating_add(step);
         out.push(model);
     }
-    Ok(out)
+    out
+}
+
+fn it_state_from_ex(state: ItState) -> Option<inst_model::ItState> {
+    match state {
+        ItState::Inside { cond, mask } => {
+            Some(inst_model::ItState::new(cond_map(cond), mask))
+        }
+        ItState::Unknown | ItState::Outside => None,
+    }
+}
+
+fn it_state_to_ex(state: inst_model::ItState) -> ItState {
+    ItState::from_bits(state.bits())
+}
+
+fn advance_ex_state(state: ItState) -> ItState {
+    match it_state_from_ex(state) {
+        Some(common) => match common.advance() {
+            Some(next) => it_state_to_ex(next),
+            None => ItState::Outside,
+        },
+        None => ItState::Outside,
+    }
+}
+
+/// Decode exactly one instruction at `address` in the given execution and IT
+/// state. Returns `None` when no bytes are available or the instruction does
+/// not fit in `bytes`.
+pub fn decode_with_state(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: Address,
+    execution_state: ExecutionState,
+    it_state: Option<inst_model::ItState>,
+    options: DisasmOptions,
+) -> Option<Instruction> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let effective_mode = match execution_state {
+        ExecutionState::Arm => ArmMode::A32,
+        ExecutionState::Thumb => ArmMode::T32,
+        ExecutionState::Unknown => mode,
+    };
+    let iset = match effective_mode {
+        ArmMode::A32 => InstructionSet::Arm,
+        ArmMode::T32 => InstructionSet::Thumb,
+    };
+    let addr = native_address(address);
+    let ex_state = match (effective_mode, it_state) {
+        (ArmMode::T32, Some(state)) => it_state_to_ex(state),
+        _ => ItState::Outside,
+    };
+    let result = match effective_mode {
+        ArmMode::A32 => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            a32::decode_bytes(bytes)
+        }
+        ArmMode::T32 => {
+            let len = t32_len(bytes, 0);
+            if bytes.len() < len {
+                return None;
+            }
+            t32::decode_bytes(bytes, ex_state)
+        }
+    };
+    let len = match effective_mode {
+        ArmMode::A32 => 4,
+        ArmMode::T32 => t32_len(bytes, 0),
+    };
+    let it_state_common = match effective_mode {
+        ArmMode::T32 => it_state_from_ex(ex_state),
+        ArmMode::A32 => None,
+    };
+    let mut model = Instruction::new(
+        Address::Virtual(addr),
+        len.min(u8::MAX as usize) as u8,
+        iset,
+        "???",
+        0,
+    )
+    .with_execution_state(ExecutionState::from_iset(iset));
+    match result {
+        Ok(inst) => {
+            let next_state = if effective_mode == ArmMode::T32 {
+                ex_state.after(&inst)
+            } else {
+                ItState::Outside
+            };
+            model = convert(
+                inst,
+                addr,
+                0,
+                iset,
+                options,
+                len.min(u8::MAX as usize) as u8,
+                it_state_common,
+            );
+            let _ = next_state;
+        }
+        Err(_) => {
+            model.flags = model.flags.union(InstructionFlags::ILLEGAL);
+            model.control_flow = ControlFlow::Trap;
+            set_syntax(&mut model, ".inst.byte 0x??".to_string());
+        }
+    }
+    Some(model)
 }
 
 fn t32_len(bytes: &[u8], offset: usize) -> usize {
@@ -99,8 +256,9 @@ fn convert(
     addr: u64,
     offset: usize,
     iset: InstructionSet,
-    mode: ArmMode,
     options: DisasmOptions,
+    size: u8,
+    it_state: Option<inst_model::ItState>,
 ) -> Instruction {
     let mnemonic = inst.mnemonic().name().to_string();
     let mut text = normalize_arm_text(&inst.at(addr).to_string());
@@ -109,23 +267,32 @@ fn convert(
     {
         text = original;
     }
-    let len = match mode {
-        ArmMode::A32 => 4,
-        ArmMode::T32 => 2,
-    };
     let mut out = Instruction::new(
         Address::Virtual(addr),
-        len,
+        size,
         iset,
         mnemonic.clone(),
         offset as u64,
-    );
+    )
+    .with_execution_state(ExecutionState::from_iset(iset))
+    .with_it_state(it_state);
     let mut flags = InstructionFlags::NONE;
     let mut cond_operand = None;
     let mut shift = None;
     let ops = inst.operands();
     for (ix, op) in ops.iter().enumerate() {
-        let access = operand_access(ix, op, &mnemonic);
+        // Condition and modifier operands are rendered as prefixes/suffixes,
+        // not positional operands; they must not shift destination detection.
+        let positional = ops[..ix]
+            .iter()
+            .filter(|previous| {
+                !matches!(
+                    previous,
+                    ExOperand::Cond(_) | ExOperand::Modifier(_) | ExOperand::Symbol(_)
+                )
+            })
+            .count();
+        let access = operand_access(positional, op, &mnemonic);
         let mut mapped = None;
         match op {
             ExOperand::Reg(reg_op) => {
@@ -275,6 +442,14 @@ fn convert(
         flags = flags.union(InstructionFlags::NO_OPERANDS);
     }
 
+    if let Some(it) = it_state
+        && it.condition != ArmCondition::Al
+    {
+        if cond_operand.is_none() {
+            cond_operand = Some(it.condition);
+        }
+        flags = flags.union(InstructionFlags::CONDITIONAL);
+    }
     let condition = cond_operand.or(if branch.conditional {
         Some(ArmCondition::Custom(0))
     } else {
@@ -282,6 +457,10 @@ fn convert(
     });
     out.flags = out.flags.union(flags);
     out.control_flow = flow;
+    out.state_transition = state_transition_for(&inst, branch.kind);
+    if let Some(next) = inst.it_state_set() {
+        out.it_state_set = it_state_from_ex(next);
+    }
     out.extensions.push(ArchExtension::Arm(ArmExtension {
         condition,
         set_flags: !flag_effect.writes.is_empty(),
@@ -291,6 +470,26 @@ fn convert(
     }));
     set_syntax(&mut out, text);
     out
+}
+
+fn state_transition_for(inst: &ExInsn, kind: BranchKind) -> inst_model::ExecutionStateTransition {
+    use ex::Encoding;
+    use inst_model::ExecutionStateTransition as Transition;
+    match inst.encoding() {
+        Encoding::BlIA2 => Transition::SwitchTo(ExecutionState::Thumb),
+        Encoding::BlIT2 => Transition::SwitchTo(ExecutionState::Arm),
+        Encoding::BxA1
+        | Encoding::BxT1
+        | Encoding::BlxRA1
+        | Encoding::BlxRT1
+        | Encoding::BxjA1
+        | Encoding::BxjT1 => Transition::Interworking,
+        Encoding::TbbT1 | Encoding::TbhT1 => Transition::SwitchTo(ExecutionState::Thumb),
+        _ => match kind {
+            BranchKind::Indirect | BranchKind::IndirectCall => Transition::Interworking,
+            _ => Transition::None,
+        },
+    }
 }
 
 /// Turn an ARM/Thumb `push`/`pop` alias back into its stack-multiple
@@ -491,5 +690,130 @@ fn operand_access(ix: usize, op: &ExOperand, mnemonic: &str) -> OperandAccess {
                 OperandAccess::READ
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inst_model::ExecutionStateTransition;
+
+    fn decode(mode: ArmMode, bytes: &[u8], address: u64) -> Vec<Instruction> {
+        disassemble(mode, bytes, Address::Virtual(address), 16).expect("decode")
+    }
+
+    #[test]
+    fn tracks_it_state_and_conditions_across_thumb_instructions() {
+        // it eq ; movs r0, #1 ; movs r0, #2
+        let bytes = [0x08, 0xBF, 0x01, 0x20, 0x02, 0x20];
+        let instructions = decode(ArmMode::T32, &bytes, 0x1000);
+        assert_eq!(instructions.len(), 3);
+        assert_eq!(instructions[0].execution_state, ExecutionState::Thumb);
+        assert_eq!(instructions[0].it_state, None);
+        let block = instructions[0].it_state_set.expect("IT establishes state");
+        assert_eq!(block.condition, ArmCondition::Eq);
+        assert_eq!(block.mask, 0b1000);
+
+        assert_eq!(instructions[1].it_state, Some(block));
+        assert!(instructions[1].flags.contains(InstructionFlags::CONDITIONAL));
+        assert_eq!(instructions[1].it_state_after(), None);
+
+        assert_eq!(instructions[2].it_state, None);
+        assert!(!instructions[2].flags.contains(InstructionFlags::CONDITIONAL));
+    }
+
+    #[test]
+    fn decode_with_explicit_it_state_applies_condition() {
+        // movs r0, #1 decoded as the last instruction of an IT EQ block.
+        let block = inst_model::ItState::new(ArmCondition::Eq, 0b1000);
+        let instruction = decode_with_state(
+            ArmMode::T32,
+            &[0x01, 0x20],
+            Address::Virtual(0x1000),
+            ExecutionState::Thumb,
+            Some(block),
+            DisasmOptions::default(),
+        )
+        .expect("decode");
+        assert_eq!(instruction.it_state, Some(block));
+        assert!(instruction.flags.contains(InstructionFlags::CONDITIONAL));
+    }
+
+    #[test]
+    fn condition_prefix_does_not_hide_destination_register_access() {
+        // ARM: movw r0, #0x2001; r0 is a destination, the immediate is read.
+        let instructions = decode(ArmMode::A32, &[0x01, 0x00, 0x02, 0xE3], 0x1000);
+        let instruction = &instructions[0];
+        let r0 = instruction
+            .operands
+            .iter()
+            .find(|entry| matches!(&entry.operand, inst_model::Operand::Register(r) if r.index == 0))
+            .expect("r0 operand");
+        assert!(r0.access.writes());
+        assert!(!r0.access.reads());
+        let immediate = instruction
+            .operands
+            .iter()
+            .find(|entry| matches!(entry.operand, inst_model::Operand::Immediate(_)))
+            .expect("immediate operand");
+        assert!(immediate.access.reads());
+    }
+
+    #[test]
+    fn records_blx_and_bx_state_transitions() {
+        // ARM blx +8 (to Thumb at 0x1008) and bx r3.
+        let arm = decode(ArmMode::A32, &[0x00, 0x00, 0x00, 0xFA], 0x1000);
+        assert_eq!(arm[0].execution_state, ExecutionState::Arm);
+        assert_eq!(
+            arm[0].state_transition,
+            ExecutionStateTransition::SwitchTo(ExecutionState::Thumb)
+        );
+        let arm_bx = decode(ArmMode::A32, &[0x13, 0xFF, 0x2F, 0xE1], 0x1000);
+        assert_eq!(
+            arm_bx[0].state_transition,
+            ExecutionStateTransition::Interworking
+        );
+
+        // Thumb blx immediate switches to ARM; Thumb bx stays interworking.
+        let thumb = decode(ArmMode::T32, &[0x00, 0xF0, 0x00, 0xE8], 0x1000);
+        assert_eq!(thumb[0].execution_state, ExecutionState::Thumb);
+        assert_eq!(
+            thumb[0].state_transition,
+            ExecutionStateTransition::SwitchTo(ExecutionState::Arm)
+        );
+        let thumb_bx = decode(ArmMode::T32, &[0x13, 0x47], 0x1000);
+        assert_eq!(
+            thumb_bx[0].state_transition,
+            ExecutionStateTransition::Interworking
+        );
+    }
+
+    #[test]
+    fn decode_with_state_honours_requested_execution_state() {
+        let thumb = decode_with_state(
+            ArmMode::A32,
+            &[0x01, 0x20],
+            Address::Virtual(0x2000),
+            ExecutionState::Thumb,
+            None,
+            DisasmOptions::default(),
+        )
+        .expect("thumb decode");
+        assert_eq!(thumb.execution_state, ExecutionState::Thumb);
+        assert_eq!(thumb.iset, InstructionSet::Thumb);
+        assert_eq!(thumb.size, 2);
+
+        let arm = decode_with_state(
+            ArmMode::T32,
+            &[0x1E, 0xFF, 0x2F, 0xE1],
+            Address::Virtual(0x2000),
+            ExecutionState::Arm,
+            None,
+            DisasmOptions::default(),
+        )
+        .expect("arm decode");
+        assert_eq!(arm.execution_state, ExecutionState::Arm);
+        assert_eq!(arm.iset, InstructionSet::Arm);
+        assert_eq!(arm.size, 4);
     }
 }

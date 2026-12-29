@@ -101,6 +101,17 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   mode, entry point) of the same bytes; each has its own instructions and CFG,
   navigation cycles without overwriting, and the disassembly menu can add
   interpretations at the selected instruction and mark overlapping instructions.
+- [x] **BIN-015** — Instructions/analysis locations carry ARM/Thumb
+  `ExecutionState`, Thumb `ItState` (condition/mask with architectural
+  advance) and `ExecutionStateTransition` (`SwitchTo`/`Interworking`/`Return`)
+  derived from common-model facts. `BX`/`BLX` transitions drive mixed-mode
+  discovery (including known register-indirect targets and ELF `$a`/`$t`
+  mapping-symbol seeds), CFG blocks split on state/IT boundaries with
+  `target_state` on edges, and `InterpretationSet::add_with_state` preserves
+  competing ARM/Thumb views of the same bytes. Tests cover mixed ARM/Thumb
+  discovery, interworking bit-0 target selection for immediate and copied
+  registers, IT-block flow, CFG state splitting, alternative views and console
+  JSON state output.
 
 ### Suggested implementation order
 

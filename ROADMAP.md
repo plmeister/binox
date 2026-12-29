@@ -150,7 +150,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 
 ### Milestone 4 — Distinctive reverse-engineering features (P3)
 - [x] **BIN-014** Multiple decode interpretations over the same byte range.
-- [ ] **BIN-015** ARM/Thumb execution-state tracking.
+- [x] **BIN-015** ARM/Thumb execution-state tracking.
 - [ ] **BIN-016** Memory and pointer analysis.
 - [ ] **BIN-017** Dynamic execution trace import.
 - [ ] **BIN-018** Persistent analysis projects.

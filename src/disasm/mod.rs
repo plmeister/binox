@@ -278,6 +278,75 @@ pub fn disassemble_with_options(
     }
 }
 
+/// Decode linearly in an explicit execution state. ARM/Thumb honour the
+/// requested state and thread IT state across instructions; other
+/// architectures ignore it.
+pub fn disassemble_with_state(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    execution_state: inst_model::ExecutionState,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Result<Vec<Instruction>, String> {
+    let decoder = decoder_arch(arch);
+    let address = if matches!(arch, Arch::Clr | Arch::Jvm) {
+        inst_model::Address::MethodOffset(address as u32)
+    } else {
+        inst_model::Address::Virtual(address)
+    };
+    inst_decoders::disassemble_with_state(
+        decoder,
+        bytes,
+        address,
+        execution_state,
+        max_instructions,
+        options,
+    )
+}
+
+fn decoder_arch(arch: Arch) -> inst_decoders::DecoderArch {
+    match arch {
+        Arch::X86_16 => inst_decoders::DecoderArch::X86_16,
+        Arch::X86_32 => inst_decoders::DecoderArch::X86_32,
+        Arch::X86_64 => inst_decoders::DecoderArch::X86_64,
+        Arch::Arm => inst_decoders::DecoderArch::Arm,
+        Arch::Thumb => inst_decoders::DecoderArch::Thumb,
+        Arch::Arm64 => inst_decoders::DecoderArch::Arm64,
+        Arch::RiscV32 => inst_decoders::DecoderArch::RiscV32,
+        Arch::RiscV64 => inst_decoders::DecoderArch::RiscV64,
+        Arch::Clr => inst_decoders::DecoderArch::Clr,
+        Arch::Jvm => inst_decoders::DecoderArch::Jvm,
+        Arch::Wasm => inst_decoders::DecoderArch::Wasm,
+    }
+}
+
+/// Decode one instruction in an explicit execution and IT state. Returns
+/// `None` when the architecture cannot decode the supplied bytes.
+pub fn decode_with_state(
+    arch: Arch,
+    bytes: &[u8],
+    address: u64,
+    execution_state: inst_model::ExecutionState,
+    it_state: Option<inst_model::ItState>,
+    options: DisasmOptions,
+) -> Option<Instruction> {
+    let decoder = decoder_arch(arch);
+    let address = if matches!(arch, Arch::Clr | Arch::Jvm) {
+        inst_model::Address::MethodOffset(address as u32)
+    } else {
+        inst_model::Address::Virtual(address)
+    };
+    inst_decoders::decode_with_state(
+        decoder,
+        bytes,
+        address,
+        execution_state,
+        it_state,
+        options,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

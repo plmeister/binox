@@ -14,6 +14,7 @@
 //! - [`functions`]: function identification and call graphs.
 //! - [`constants`]: resolved immediates, addresses and branch targets.
 //! - [`compare`]: architecture-independent sequence comparison.
+//! - [`execution`]: ARM/Thumb execution-state and IT-state helpers.
 //! - [`summary`]: combined sequence-level analysis results.
 
 pub mod classification;
@@ -24,6 +25,7 @@ pub mod functions;
 pub mod cfg;
 pub mod dataflow;
 pub mod effects;
+pub mod execution;
 pub mod references;
 pub mod stack;
 pub mod summary;
@@ -49,11 +51,19 @@ pub use effects::{
     SequenceEffects, analyze_instruction, analyze_sequence, flow_effects, memory_effects,
     register_effects,
 };
+pub use execution::{
+    changes_state, it_state_at, location, locations, next_sequential_state,
+    resolve_target_state, state_at,
+};
 pub use references::{
     Reference, ReferenceKind, Xref, XrefIndex, build_xrefs, referenced_addresses, references,
 };
 pub use stack::{
     StackAccess, StackDirection, StackEffect, StackState, stack_effect, track_stack,
 };
-pub use discovery::{DiscoverSeed, DiscoveryResult, Endian, JumpTable, discover_functions, discover_functions_with_endian, discover_functions_with_seeds};
+pub use discovery::{
+    DiscoverSeed, DiscoveryResult, Endian, JumpTable, discover_functions,
+    discover_functions_with_endian, discover_functions_with_seeds,
+    discover_functions_with_state,
+};
 pub use summary::{ProgramSummary, analyze_program, analyze_program_with_hints, analyze_program_with_names};

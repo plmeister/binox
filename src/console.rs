@@ -336,6 +336,8 @@ impl Console {
                                 "address": insn.address_u64(),
                                 "size": insn.size,
                                 "text": insn.text(),
+                                "execution_state": execution_state_json(insn.execution_state),
+                                "it_state": it_state_json(insn.it_state),
                             })
                         })
                         .collect();
@@ -3349,6 +3351,8 @@ fn analysis_json(
                 "successors": block.successors,
                 "predecessors": block.predecessors,
                 "indirect": block.has_indirect_successor,
+                "execution_state": execution_state_json(block.execution_state),
+                "it_state": it_state_json(block.it_state),
             })
         })
         .collect();
@@ -3360,6 +3364,7 @@ fn analysis_json(
                 "from": edge.from,
                 "to": edge.to,
                 "kind": format!("{:?}", edge.kind),
+                "target_state": execution_state_json(edge.target_state),
             })
         })
         .collect();
@@ -3404,6 +3409,25 @@ fn analysis_json(
             "unresolved": summary.stack_state.unresolved,
         },
     })
+}
+
+fn execution_state_json(state: inst_model::ExecutionState) -> Value {
+    let label = match state {
+        inst_model::ExecutionState::Unknown => "Unknown",
+        inst_model::ExecutionState::Arm => "Arm",
+        inst_model::ExecutionState::Thumb => "Thumb",
+    };
+    json!(label)
+}
+
+fn it_state_json(state: Option<inst_model::ItState>) -> Value {
+    match state {
+        Some(it) => json!({
+            "condition": format!("{:?}", it.condition),
+            "mask": it.mask,
+        }),
+        None => Value::Null,
+    }
 }
 
 fn parse_number(raw: &str) -> Option<u64> {

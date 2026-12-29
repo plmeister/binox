@@ -110,6 +110,15 @@ you actually view or change, not to file size.
   add another, then cycle between them. Instructions that overlap another
   interpretation are marked `⇄`; each interpretation keeps its own instruction
   boundaries and CFG and none overwrite the others.
+- **ARM/Thumb execution-state tracking** — the common model records ARM/Thumb
+  execution state, Thumb IT-block condition/mask state and `BX`/`BLX`
+  interworking transitions on every instruction. Discovery seeds state from
+  ELF `$a`/`$t` mapping symbols, follows `BLX` immediate switches and known
+  register-indirect `BX`/`BLX` targets (bit 0 selects Thumb), decodes targets
+  in the resulting state, and never mixes states when simulating backwards.
+  CFG blocks split at state/IT boundaries and edges carry their target state;
+  the console `disasm` JSON reports `execution_state` and `it_state` per
+  instruction.
 - **Analysis regression fixtures** — `crates/analysis/tests/fixtures` stores
   small per-architecture byte fixtures (including malformed truncations) and
   expected snapshots of instructions, targets, CFGs, functions and constants.
