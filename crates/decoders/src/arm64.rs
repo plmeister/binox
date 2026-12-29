@@ -202,6 +202,7 @@ fn convert(inst: ExInsn, addr: u64, offset: usize) -> Instruction {
         }
     }
 
+    out.operation = classify_operation(&mnemonic);
     let flag_effect = inst.flags();
     if !flag_effect.writes.is_empty() {
         flags = flags.union(InstructionFlags::SET_FLAGS);
@@ -476,6 +477,27 @@ fn cond_map(cond: ex::Cond) -> ArmCondition {
         Le => ArmCondition::Le,
         Al => ArmCondition::Al,
         Nv => ArmCondition::Nv,
+    }
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    match mnemonic {
+        "mov" | "movz" | "movn" | "movk" | "mvn" | "csel" | "csinc" | "csinv" | "csneg" => {
+            DataOperation::Move
+        }
+        "adr" | "adrp" => DataOperation::AddressOf,
+        "add" | "adds" | "adc" | "adcs" => DataOperation::Add,
+        "sub" | "subs" | "sbc" | "sbcs" => DataOperation::Subtract,
+        "mul" | "madd" | "msub" | "smull" | "umull" | "smulh" | "umulh" => {
+            DataOperation::Multiply
+        }
+        "and" | "ands" | "orr" | "eor" | "bic" | "bics" | "orn" | "eon" | "tst" => {
+            DataOperation::Bitwise
+        }
+        "lsl" | "lslv" | "lsr" | "lsrv" | "asr" | "asrv" | "ror" | "rorv" => {
+            DataOperation::Shift
+        }
+        _ => DataOperation::Unknown,
     }
 }
 

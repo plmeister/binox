@@ -3454,6 +3454,82 @@ fn analysis_json(
             }));
         }
     }
+    let memory_references: Vec<Value> = summary
+        .memory
+        .references
+        .iter()
+        .map(|reference| {
+            json!({
+                "instruction": reference.instruction,
+                "address": reference.address,
+                "function_id": reference.function_id,
+                "function": reference.function_name,
+                "access": operand_access_label(reference.access),
+                "region": memory_region_json(reference.region),
+                "confidence": reference.confidence.label(),
+                "displacement": reference.displacement,
+                "indexed": reference.indexed,
+            })
+        })
+        .collect();
+    let pointer_facts: Vec<Value> = summary
+        .memory
+        .pointers
+        .iter()
+        .map(|fact| {
+            json!({
+                "instruction": fact.instruction,
+                "address": fact.address,
+                "function_id": fact.function_id,
+                "register": fact.register,
+                "operation": format!("{:?}", fact.operation),
+                "target": pointer_target_json(fact.value.target),
+                "confidence": fact.value.confidence.label(),
+            })
+        })
+        .collect();
+    let pointer_arithmetic: Vec<Value> = summary
+        .memory
+        .arithmetic
+        .iter()
+        .map(|pattern| {
+            json!({
+                "instruction": pattern.instruction,
+                "address": pattern.address,
+                "function_id": pattern.function_id,
+                "register": pattern.register,
+                "operation": format!("{:?}", pattern.operation),
+                "input": pointer_target_json(pattern.input.target),
+                "offset": pattern.offset,
+                "result": pattern.result.map(|value| pointer_target_json(value.target)),
+                "confidence": pattern.confidence.label(),
+            })
+        })
+        .collect();
+    let structures: Vec<Value> = summary
+        .memory
+        .structures
+        .iter()
+        .map(|structure| {
+            json!({
+                "function_id": structure.function_id,
+                "function": structure.function_name,
+                "base": pointer_target_json(structure.base),
+                "confidence": structure.confidence.label(),
+                "fields": structure
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        json!({
+                            "offset": field.offset,
+                            "instruction_indices": field.instruction_indices,
+                            "addresses": field.addresses,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     json!({
         "name": name,
         "base": base,
@@ -3478,7 +3554,55 @@ fn analysis_json(
             "final_depth": summary.stack_state.depth,
             "unresolved": summary.stack_state.unresolved,
         },
+        "memory": {
+            "references": memory_references,
+            "pointers": pointer_facts,
+            "arithmetic": pointer_arithmetic,
+            "structures": structures,
+        },
     })
+}
+
+fn operand_access_label(access: inst_model::OperandAccess) -> &'static str {
+    if access == inst_model::OperandAccess::ADDRESS_ONLY {
+        "address"
+    } else if access.reads() && access.writes() {
+        "read_write"
+    } else if access.writes() {
+        "write"
+    } else if access.reads() {
+        "read"
+    } else {
+        "none"
+    }
+}
+
+fn pointer_target_json(target: inst_analysis::PointerTarget) -> Value {
+    match target {
+        inst_analysis::PointerTarget::Stack { offset } => {
+            json!({"kind": "stack", "offset": offset})
+        }
+        inst_analysis::PointerTarget::Global { address } => {
+            json!({"kind": "global", "address": address})
+        }
+    }
+}
+
+fn memory_region_json(region: inst_analysis::MemoryRegion) -> Value {
+    match region {
+        inst_analysis::MemoryRegion::Stack { offset } => {
+            json!({"kind": "stack", "offset": offset})
+        }
+        inst_analysis::MemoryRegion::Global { address } => {
+            json!({"kind": "global", "address": address})
+        }
+        inst_analysis::MemoryRegion::Indexed { base, offset } => json!({
+            "kind": "indexed",
+            "base": pointer_target_json(base),
+            "offset": offset,
+        }),
+        inst_analysis::MemoryRegion::Unknown => json!({"kind": "unknown"}),
+    }
 }
 
 fn execution_state_json(state: inst_model::ExecutionState) -> Value {
@@ -3922,6 +4046,56 @@ fn print_analysis(
     }
     if named.len() > 16 {
         println!("  … {} more named xrefs", named.len() - 16);
+    }
+
+    let memory_refs: Vec<_> = summary
+        .memory
+        .references
+        .iter()
+        .filter(|reference| in_focus(reference.address))
+        .collect();
+    let pointer_facts = summary
+        .memory
+        .pointers
+        .iter()
+        .filter(|fact| in_focus(fact.address))
+        .count();
+    let arithmetic = summary
+        .memory
+        .arithmetic
+        .iter()
+        .filter(|pattern| in_focus(pattern.address))
+        .count();
+    let structures = summary.memory.structures.len();
+    println!(
+        "memory: {} references, {pointer_facts} pointer facts, {arithmetic} arithmetic patterns, {structures} structures",
+        memory_refs.len()
+    );
+    for reference in memory_refs.iter().take(16) {
+        let region = match reference.region {
+            inst_analysis::MemoryRegion::Stack { offset } => format!("stack[{offset:+}]"),
+            inst_analysis::MemoryRegion::Global { address } => format!("global {address:#x}"),
+            inst_analysis::MemoryRegion::Indexed { base, offset } => {
+                let base = match base {
+                    inst_analysis::PointerTarget::Stack { offset: base_offset } => {
+                        format!("stack[{base_offset:+}]")
+                    }
+                    inst_analysis::PointerTarget::Global { address } => format!("global {address:#x}"),
+                };
+                format!("{base}{offset:+} indexed")
+            }
+            inst_analysis::MemoryRegion::Unknown => "unknown".to_string(),
+        };
+        println!(
+            "  {:#x}: {} {region} ({}){}",
+            reference.address,
+            operand_access_label(reference.access),
+            reference.confidence.label(),
+            if reference.indexed { " indexed" } else { "" },
+        );
+    }
+    if memory_refs.len() > 16 {
+        println!("  … {} more memory references", memory_refs.len() - 16);
     }
 }
 

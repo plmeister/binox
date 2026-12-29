@@ -269,6 +269,7 @@ fn convert(ins: DotInsn, offset: u64, base: u64, managed: bool) -> Instruction {
     };
     flags = flags.union(flow_flag);
     model.control_flow = flow;
+    model.operation = classify_operation(&mnemonic);
     if model.operands.iter().all(|e| e.implicit) {
         flags = flags.union(InstructionFlags::NO_OPERANDS);
     }
@@ -298,6 +299,45 @@ fn convert(ins: DotInsn, offset: u64, base: u64, managed: bool) -> Instruction {
     }
     set_syntax(&mut model, text);
     model
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    let m = mnemonic.strip_prefix("volatile.").unwrap_or(mnemonic);
+    let m = m.strip_prefix("unaligned.").unwrap_or(m);
+    if m.starts_with("ldloca")
+        || m.starts_with("ldarga")
+        || m.starts_with("ldsflda")
+        || m.starts_with("ldflda")
+        || m.starts_with("ldelema")
+    {
+        return DataOperation::AddressOf;
+    }
+    if m.starts_with("ld")
+        || m.starts_with("st")
+        || m.starts_with("mov")
+        || m.starts_with("dup")
+        || m.starts_with("newobj")
+        || m.starts_with("conv")
+        || m.starts_with("castclass")
+    {
+        return DataOperation::Move;
+    }
+    if m == "add" || m.starts_with("add.") {
+        return DataOperation::Add;
+    }
+    if m == "sub" || m.starts_with("sub.") || m == "neg" {
+        return DataOperation::Subtract;
+    }
+    if m == "mul" || m.starts_with("mul.") {
+        return DataOperation::Multiply;
+    }
+    if m == "and" || m == "or" || m == "xor" || m == "not" {
+        return DataOperation::Bitwise;
+    }
+    if m == "shl" || m == "shr" || m == "shr.un" {
+        return DataOperation::Shift;
+    }
+    DataOperation::Unknown
 }
 
 fn render_operand(ins: &DotInsn, base: u64) -> Option<String> {

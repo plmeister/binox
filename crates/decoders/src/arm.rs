@@ -388,6 +388,7 @@ fn convert(
         }
     }
 
+    out.operation = classify_operation(&mnemonic);
     let flag_effect = inst.flags();
     if !flag_effect.writes.is_empty() {
         flags = flags.union(InstructionFlags::SET_FLAGS);
@@ -615,6 +616,26 @@ fn modifier_extend(m: &ex::Modifier) -> Option<IndexExtend> {
         ex::ModifierKind::Ror => IndexExtend::Ror(amount),
         _ => return None,
     })
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    let base = mnemonic.trim_end_matches('s');
+    if mnemonic == "mov" || mnemonic == "movs" || mnemonic.starts_with("movw")
+        || mnemonic.starts_with("movt") || mnemonic == "mvn" || mnemonic == "mvns"
+    {
+        return DataOperation::Move;
+    }
+    if mnemonic == "adr" || mnemonic == "adrl" {
+        return DataOperation::AddressOf;
+    }
+    match base {
+        "add" | "adc" | "addw" => DataOperation::Add,
+        "sub" | "sbc" | "subw" => DataOperation::Subtract,
+        "mul" | "mla" | "mls" => DataOperation::Multiply,
+        "and" | "orr" | "eor" | "bic" | "orn" => DataOperation::Bitwise,
+        "lsl" | "lsr" | "asr" | "ror" => DataOperation::Shift,
+        _ => DataOperation::Unknown,
+    }
 }
 
 fn cond_map(cond: Cond) -> ArmCondition {

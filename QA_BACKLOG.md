@@ -121,6 +121,17 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   discovery, interworking bit-0 target selection for immediate and copied
   registers, IT-block flow, CFG state splitting, alternative views and console
   JSON state output.
+- [x] **BIN-016** — Decoders expose architecture-independent `DataOperation`
+  facts (move, address formation, add/subtract/multiply, bitwise, shift) that
+  `inst-analysis::memory` consumes without inspecting mnemonics. CFG-aware
+  register tracking resolves stack-frame slots, global/static addresses,
+  pointer arithmetic (including scaled/indexed formation) and repeated
+  base-relative accesses grouped into probable structure field layouts. Every
+  pointer, arithmetic and memory fact carries `proven`/`heuristic`/`unresolved`
+  confidence, and `ProgramSummary` plus console `analyze` text/JSON expose the
+  results. Tests cover synthetic and decoder-backed x86, AArch64, RISC-V, CLR,
+  JVM and WASM operation facts, global/stack resolution, arithmetic, structure
+  grouping, branch merges and provenance.
 
 ### Suggested implementation order
 

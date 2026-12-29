@@ -12,6 +12,7 @@ use crate::classification::{Category, classify_sequence};
 use crate::constants::{ResolvedConstant, resolve_sequence};
 use crate::effects::{SequenceEffects, analyze_sequence};
 use crate::functions::{CallGraph, Function, FunctionHints};
+use crate::memory::{MemoryAnalysis, analyze_memory};
 use crate::stack::{StackEffect, StackState, track_stack};
 
 /// All sequence-level analysis results for one decoded instruction slice.
@@ -29,6 +30,8 @@ pub struct ProgramSummary {
     pub categories: BTreeMap<Category, usize>,
     /// Identified functions and call graph.
     pub call_graph: CallGraph,
+    /// Pointer values, classified memory references and structure hints.
+    pub memory: MemoryAnalysis,
 }
 
 impl ProgramSummary {
@@ -56,6 +59,7 @@ impl ProgramSummary {
         let constants = resolve_sequence(instructions);
         let categories = classify_sequence(instructions);
         let call_graph = CallGraph::build_with_hints(instructions, names, hints);
+        let memory = analyze_memory(instructions);
         Self {
             effects,
             stack_effects,
@@ -63,6 +67,7 @@ impl ProgramSummary {
             constants,
             categories,
             call_graph,
+            memory,
         }
     }
 

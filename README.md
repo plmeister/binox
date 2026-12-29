@@ -126,8 +126,8 @@ you actually view or change, not to file size.
   `BINOX_BLESS_FIXTURES=1` when intentionally updating snapshots.
 - **CFG graph and architecture-independent analysis** — `inst-analysis`
   derives function boundaries, CFG blocks/edges, call graphs, xrefs, stack
-  depth, categories, constant values, density heatmaps and recursive-descent
-  discovery from common-model facts only. Function provenance records the
+  depth, pointer/memory facts, categories, constant values, density heatmaps
+  and recursive-descent discovery from common-model facts only. Function provenance records the
   strongest origin (symbol, import, DWARF, entry point, call target, user
   boundary or heuristic) plus confidence and every competing candidate origin.
   Relative branch targets resolve through one canonical `Target::resolve` /
@@ -573,6 +573,20 @@ corresponding locations navigable. Sequence-level semantic comparison over
 common-model instruction facts remains available in
 `inst-analysis::compare::compare_sequences`.
 
+### Memory and pointer analysis
+
+Decoders attest architecture-independent `DataOperation` facts (move, address
+formation, arithmetic, bitwise, shift) on each `inst-model` instruction.
+`inst-analysis::memory` runs a CFG-aware pointer pass over those facts to track
+register pointer values, resolve stack-frame slots and global/static addresses,
+record pointer arithmetic (including scaled base+index formation), and group
+repeated base-relative accesses into probable structure field layouts. Every
+pointer, arithmetic and memory-reference result is labelled `proven`,
+`heuristic` or `unresolved`, so computed PC-relative/stack facts stay distinct
+from raw-immediate guesses. Results are included in `ProgramSummary` and in
+console `analyze` text/JSON output under `memory` (`references`, `pointers`,
+`arithmetic`, `structures`).
+
 ### Register dependency navigation
 
 `deps [arch] <address> [register]` (and the **Register Dependencies** panel)
@@ -654,8 +668,8 @@ and provides an explicit executable-section scan for Strings → Disassembly
 cross-references.
 
 `inst-analysis` derives CFGs, functions, call graphs, xrefs, stack depth,
-categories, constants and recursive-descent discovery from `inst-model` facts
-only. The disassembly view also builds a reverse index from branch target to
+pointers/memory references, categories, constants and recursive-descent
+discovery from `inst-model` facts only. The disassembly view also builds a reverse index from branch target to
 the rows that reference it: that index drives `◀n` incoming-reference counts,
 selection highlighting, and the REFERENCES list. **Find all sections** decodes
 the other executable sections to collect cross-section references.

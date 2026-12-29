@@ -392,6 +392,7 @@ impl Builder {
         instruction.operands = self.operands;
         instruction.flags = self.flags;
         instruction.control_flow = self.control_flow;
+        instruction.operation = classify_operation(self.mnemonic);
         instruction.extensions.push(ArchExtension::Wasm(WasmExtension {
             opcode,
             prefix,
@@ -405,6 +406,37 @@ impl Builder {
         set_syntax(&mut instruction, text);
         instruction
     }
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    let suffix = mnemonic.rsplit('.').next().unwrap_or(mnemonic);
+    match suffix {
+        "add" | "add128" => return DataOperation::Add,
+        "sub" | "sub128" => return DataOperation::Subtract,
+        "mul" | "mul_wide_s" | "mul_wide_u" => return DataOperation::Multiply,
+        "and" | "or" | "xor" | "andnot" => return DataOperation::Bitwise,
+        "shl" | "shr_s" | "shr_u" | "rotl" | "rotr" => return DataOperation::Shift,
+        _ => {}
+    }
+    let base = mnemonic.rsplit('.').next().unwrap_or(mnemonic);
+    if mnemonic.starts_with("local.get")
+        || mnemonic.starts_with("local.set")
+        || mnemonic.starts_with("local.tee")
+        || mnemonic.starts_with("global.get")
+        || mnemonic.starts_with("global.set")
+        || mnemonic.ends_with(".const")
+        || mnemonic.ends_with(".load")
+        || mnemonic.ends_with(".store")
+        || mnemonic.contains(".load")
+        || mnemonic.contains(".store")
+        || matches!(
+            base,
+            "drop" | "select" | "ref.null" | "ref.func" | "ref.is_null"
+        )
+    {
+        return DataOperation::Move;
+    }
+    DataOperation::Unknown
 }
 
 fn decode(bytes: &[u8], pos: usize, base: u64) -> Result<Instruction, String> {

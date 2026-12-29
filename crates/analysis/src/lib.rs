@@ -13,6 +13,7 @@
 //! - [`classification`]: instruction categories and density summaries.
 //! - [`functions`]: function identification and call graphs.
 //! - [`constants`]: resolved immediates, addresses and branch targets.
+//! - [`memory`]: pointer values, stack/global references and structure hints.
 //! - [`compare`]: architecture-independent sequence comparison.
 //! - [`execution`]: ARM/Thumb execution-state and IT-state helpers.
 //! - [`summary`]: combined sequence-level analysis results.
@@ -27,6 +28,7 @@ pub mod cfg;
 pub mod dataflow;
 pub mod effects;
 pub mod execution;
+pub mod memory;
 pub mod references;
 pub mod stack;
 pub mod summary;
@@ -38,6 +40,10 @@ pub use classification::{
 };
 pub use compare::{Comparison, Difference, InstructionShape, compare_sequences, instruction_shape};
 pub use constants::{ConstantSource, ResolvedConstant, resolve_constants, resolve_sequence};
+pub use memory::{
+    Confidence, MemoryAnalysis, MemoryReference, MemoryRegion, PointerArithmetic, PointerFact,
+    PointerTarget, PointerValue, StructureAssociation, StructureField, analyze_memory,
+};
 pub use diff::{ByteChange, ByteChangeKind, diff_bytes, translate_offset};
 pub use functions::{Function, FunctionOrigin, CallEdge, CallKind, CallGraph, FunctionCallEdge, FunctionHints, identify_functions, identify_functions_with_names, identify_functions_with_hints, call_edges, function_call_edges, function_containing};
 pub use cfg::{

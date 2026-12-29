@@ -944,6 +944,31 @@ pub enum ArchExtension {
     },
 }
 
+/// Data operation performed by an instruction, derived by the decoder from
+/// its native opcode/encoding rather than from rendered mnemonic text. Analysis
+/// uses this to track pointer arithmetic and address formation without
+/// architecture-specific string checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DataOperation {
+    /// Not a recognised data-flow operation (control flow, compare, unknown).
+    #[default]
+    Unknown,
+    /// Copy a value or load from memory into a destination.
+    Move,
+    /// Compute an effective address without accessing memory (`lea`, `adr`).
+    AddressOf,
+    /// Integer/pointer addition.
+    Add,
+    /// Integer/pointer subtraction.
+    Subtract,
+    /// Integer/pointer multiplication or scaling.
+    Multiply,
+    /// Logical/bitwise operation.
+    Bitwise,
+    /// Shift or rotate operation.
+    Shift,
+}
+
 /// Decoded instruction in the common model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
@@ -973,6 +998,9 @@ pub struct Instruction {
     pub it_state_set: Option<ItState>,
     /// Effect of this instruction's control flow on the target execution state.
     pub state_transition: ExecutionStateTransition,
+    /// Decoder-derived data-flow operation (move, address formation,
+    /// arithmetic). Analysis uses this instead of inspecting mnemonics.
+    pub operation: DataOperation,
 }
 
 impl Instruction {
@@ -998,6 +1026,7 @@ impl Instruction {
             it_state: None,
             it_state_set: None,
             state_transition: ExecutionStateTransition::None,
+            operation: DataOperation::Unknown,
         }
     }
 
@@ -1038,6 +1067,11 @@ impl Instruction {
 
     pub fn with_state_transition(mut self, transition: ExecutionStateTransition) -> Self {
         self.state_transition = transition;
+        self
+    }
+
+    pub fn with_operation(mut self, operation: DataOperation) -> Self {
+        self.operation = operation;
         self
     }
 

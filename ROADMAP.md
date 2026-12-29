@@ -80,6 +80,11 @@ independent of any particular architecture or view.
 - [x] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
 - [x] CFG graph view in the disassembly tab: basic blocks rendered as boxes containing assembly, linked by branch/fallthrough edges.
 
+### Feature 11: Memory and pointer analysis
+- [x] Decoder-derived `DataOperation` facts in `inst-model` for move/address formation/arithmetic across native and managed decoders; no analysis mnemonic string checks.
+- [x] CFG-aware pointer value tracking, stack-relative and global/static memory classification, pointer arithmetic patterns and probable structure field layouts with explicit proven/heuristic/unresolved provenance (`inst-analysis::memory`).
+- [x] Integrate into `ProgramSummary` and console `analyze` text/JSON output.
+
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
 - New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
@@ -151,7 +156,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 ### Milestone 4 — Distinctive reverse-engineering features (P3)
 - [x] **BIN-014** Multiple decode interpretations over the same byte range.
 - [x] **BIN-015** ARM/Thumb execution-state tracking.
-- [ ] **BIN-016** Memory and pointer analysis.
+- [x] **BIN-016** Memory and pointer analysis.
 - [ ] **BIN-017** Dynamic execution trace import.
 - [ ] **BIN-018** Persistent analysis projects.
 
