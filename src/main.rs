@@ -6,6 +6,7 @@ mod annotations;
 mod app_model;
 mod binary;
 mod buffer;
+mod compare;
 mod console;
 mod dependencies;
 mod decode;

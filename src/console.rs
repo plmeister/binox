@@ -2569,6 +2569,75 @@ impl Console {
         }
     }
 
+    fn compare_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail("compare", "Usage: compare <other-file>");
+            return;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("compare", "No file open");
+            return;
+        };
+        let raw_path = args.join(" ");
+        let other_path = match crate::util::resolve_path(&raw_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.emit_fail("compare", &err);
+                return;
+            }
+        };
+        let other_buffer = match DocumentBuffer::open(&other_path) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                self.emit_fail(
+                    "compare",
+                    &format!("Could not open {}: {err}", other_path.display()),
+                );
+                return;
+            }
+        };
+        let first_label = self
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "current buffer".to_string());
+        let second_label = other_path.display().to_string();
+        let first_info = self.parse_info().ok().flatten();
+        let second_info = crate::compare::parse_buffer_info(&other_buffer).ok().flatten();
+        let comparison = crate::compare::compare_buffers(
+            &first_label,
+            buffer,
+            first_info.as_ref(),
+            &second_label,
+            &other_buffer,
+            second_info.as_ref(),
+        );
+        if self.json_now {
+            emit_json(comparison.to_json());
+            return;
+        }
+        println!(
+            "{} vs {} — {}",
+            first_label,
+            second_label,
+            crate::compare::summary_line(&comparison)
+        );
+        for section in &comparison.sections {
+            if section.status != crate::compare::SectionStatus::Identical {
+                println!(
+                    "  section {:<20} {:<9} {} change(s){}",
+                    section.name,
+                    section.status.label(),
+                    section.changes.len(),
+                    if section.executable { "  [code]" } else { "" }
+                );
+            }
+        }
+        for change in &comparison.changes {
+            println!("  {}", crate::compare::change_label(change));
+        }
+    }
+
     fn instruction_search_command(&mut self, args: &[String]) {
         if args.is_empty() {
             self.emit_fail(
@@ -2913,6 +2982,7 @@ impl Console {
             "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
             "  deps [arch] <address> [register]  show register definitions/uses and overwritten values for an instruction",
             "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
+            "  compare <other-file>  diff current bytes and named sections against another file",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
             "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
@@ -3895,6 +3965,7 @@ impl Console {
             "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
             "deps" | "dependencies" | "dataflow" => self.dependency_command(&parts[1..]),
             "struct" | "structs" => self.structure_command(&parts[1..]),
+            "compare" | "diff" => self.compare_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),

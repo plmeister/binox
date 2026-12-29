@@ -119,7 +119,7 @@ independent of any particular architecture or view.
 ### Later / hard
 - [ ] Type propagation and signature recovery across calls.
 - [ ] Decompiler / expression lifting over the common instruction model.
-- [ ] Diffing workflow in GUI over `inst-analysis::compare`.
+- [x] Byte/section binary compare and side-by-side offset navigation (`inst-analysis::diff`, Compare panel); function-level instruction-sequence diff UI still pending over `inst-analysis::compare`.
 
 ## Phase 7: QA Correctness and Reliability Backlog
 
@@ -145,7 +145,7 @@ architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 - [x] **BIN-009** Unified document location and selection model.
 - [x] **BIN-010** User-defined binary structures.
 - [x] **BIN-011** Register dependency navigation.
-- [ ] **BIN-012** Binary comparison.
+- [x] **BIN-012** Binary comparison.
 - [x] **BIN-013** Instruction and value search.
 
 ### Milestone 4 — Distinctive reverse-engineering features (P3)

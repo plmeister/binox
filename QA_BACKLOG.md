@@ -101,6 +101,15 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   mode, entry point) of the same bytes; each has its own instructions and CFG,
   navigation cycles without overwriting, and the disassembly menu can add
   interpretations at the selected instruction and mark overlapping instructions.
+- [x] **BIN-012** — `inst-analysis::diff` reports changed byte ranges as
+  insert/delete/replace hunks using prefix/suffix trimming and a bounded Myers
+  search; `src/compare.rs` matches sections by name, reports per-section
+  changes and status, and translates offsets between both sides. The bottom-dock
+  **Binary Compare** panel and console `compare <other-file>` expose the same
+  result; clicking either offset in the panel reveals that side's range in its
+  hex view (opening the other file when needed). Tests cover identical files,
+  insertions/deletions, modified executable sections, offset translation with
+  nonzero bases and substantially different file sizes.
 - [x] **BIN-015** — Instructions/analysis locations carry ARM/Thumb
   `ExecutionState`, Thumb `ItState` (condition/mask with architectural
   advance) and `ExecutionStateTransition` (`SwitchTo`/`Interworking`/`Return`)
@@ -439,6 +448,24 @@ merges and error handling.
 - Compare modified executable sections.
 - Verify corresponding locations remain navigable.
 - Test files of substantially different sizes.
+
+**Status: implemented.** `crates/analysis/src/diff.rs` diffs byte ranges with
+prefix/suffix trimming and a bounded Myers search (falling back to one
+replacement hunk beyond the edit-distance bound), and `translate_offset` maps
+locations across equal regions and changed hunks. `src/compare.rs` compares
+whole documents, matches sections by name, classifies them as
+identical/modified/added/removed and translates file offsets between both
+sides. The console `compare <other-file>` command (`diff` alias) emits the
+summary, section statuses, changed ranges and offset pairs as text or NDJSON.
+The bottom-dock **Binary Compare** panel (File menu / top-bar **Compare**)
+lists sections and changes; clicking an offset on either side reveals that
+range in the corresponding document's hex view, opening the comparison file in
+its own workspace when necessary. Function/instruction-sequence comparison
+remains available through `inst-analysis::compare::compare_sequences` for later
+workflow integration. Unit tests cover identical inputs, insert/delete/replace
+hunks, nonzero section bases, offset translation and bounded fallback;
+`tests/compare_cli.rs` covers identical files, inserted/deleted regions,
+modified executable sections, large size differences and error handling.
 
 ### BIN-013 — Instruction and value search
 

@@ -513,7 +513,7 @@ binox> quit
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
 `analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
 `isearch [arch] <imm|seq|reg|target ...>`,
-`deps [arch] <address> [register]`,
+`deps [arch] <address> [register]`, `compare <other-file>`,
 `struct add <file.json>|list|show <name> [base]|remove <name>|clear`,
 `info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
@@ -553,6 +553,25 @@ containing `section`, `section_offset`, `address`, `size`, `text` and
 `detail`. Search is bounded (8 MiB per section, 200,000 instructions and 512
 results by default); the panel decodes in the background and discards stale
 results when the document or architecture changes.
+
+### Binary comparison
+
+`compare <other-file>` (alias `diff`) compares the current document with
+another file. `inst-analysis::diff` reports changed byte ranges as `insert`,
+`delete` or `replace` hunks after trimming equal prefixes/suffixes and running
+a bounded Myers search (large differing middles fall back to a single
+replacement hunk). `src/compare.rs` adds matching sections by name, status
+(`identical`/`modified`/`added`/`removed`) and offset translation between both
+sides. `--json` reports `identical`, both file sizes, summary counts, changed
+ranges with both offsets/lengths, and per-section statuses/changes.
+
+The bottom-dock **Binary Compare** panel (File menu / top-bar **Compare**) uses
+the same model. Enter a path and click Compare; click an offset in either the
+first or second column to reveal that range in the document's hex view. The
+second side is opened as its own workspace if it is not already open, keeping
+corresponding locations navigable. Sequence-level semantic comparison over
+common-model instruction facts remains available in
+`inst-analysis::compare::compare_sequences`.
 
 ### Register dependency navigation
 

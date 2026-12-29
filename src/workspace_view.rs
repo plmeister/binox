@@ -27,15 +27,16 @@ use crate::document::Document;
 use crate::file_panel::{FilePanel, HexLayout};
 use crate::map_panel::{MapKind, MapPanel};
 use crate::panels::{
-    CursorDataPanel, DependencyPanel, InstructionSearchPanel, StructuresPanel, SymbolsPanel,
-    ToolsPanel,
+    ComparePanel, CursorDataPanel, DependencyPanel, InstructionSearchPanel, StructuresPanel,
+    SymbolsPanel, ToolsPanel,
 };
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
-    OpenByteMap, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch, OpenPath,
+    OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch,
+    OpenPath,
     OpenStructures, OpenStrings, PopOutWorkspace, PrevTab,
     RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock, ToggleNavigator,
     UndoEdit,
@@ -290,6 +291,7 @@ pub struct Workspace {
     structures_panel: Option<WeakEntity<StructuresPanel>>,
     instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
     dependency_panel: Option<WeakEntity<DependencyPanel>>,
+    compare_panel: Option<WeakEntity<ComparePanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -382,6 +384,7 @@ impl Workspace {
             structures_panel: None,
             instruction_search_panel: None,
             dependency_panel: None,
+            compare_panel: None,
             _subscriptions: Vec::new(),
         };
 
@@ -1673,6 +1676,47 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_compare_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .compare_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let host = self.host.clone();
+            let tab = cx.new(|cx| ComparePanel::new(doc, root, host, window, cx));
+            self.compare_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(240.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        self.set_status("Binary compare panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_compare_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_panel(window, cx);
+    }
+
     pub(crate) fn open_dependency_action(
         &mut self,
         window: &mut Window,
@@ -1829,6 +1873,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_instruction_search_panel(window, cx);
+    }
+
+    fn on_open_compare(&mut self, _: &OpenCompare, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_panel(window, cx);
     }
 
     fn on_open_dependencies(
@@ -2041,6 +2089,10 @@ impl Workspace {
                             .item(
                                 PopupMenuItem::new("Register Dependencies Panel")
                                     .action(Box::new(OpenDependencies)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Binary Compare Panel")
+                                    .action(Box::new(OpenCompare)),
                             )
                             .separator();
                         let host_pop = host.clone();
@@ -2313,6 +2365,16 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("btn-compare")
+                    .xsmall()
+                    .ghost()
+                    .label("Compare")
+                    .tooltip("Open/close the binary comparison panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_compare_panel(window, cx);
+                    })),
+            )
+            .child(
                 div()
                     .max_w(px(200.0))
                     .min_w_0()
@@ -2537,6 +2599,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_structures))
             .on_action(cx.listener(Self::on_open_instruction_search))
             .on_action(cx.listener(Self::on_open_dependencies))
+            .on_action(cx.listener(Self::on_open_compare))
             .on_action(cx.listener(Self::on_new_hex_view))
             .on_action(cx.listener(Self::on_new_disasm_view))
             .on_action(cx.listener(Self::on_pop_out_workspace))

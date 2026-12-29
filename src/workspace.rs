@@ -46,6 +46,7 @@ actions!(
         OpenCursorData,
         OpenInstructionSearch,
         OpenDependencies,
+        OpenCompare,
         OpenStructures,
         PopOutWorkspace,
         DockWorkspace,
@@ -268,6 +269,35 @@ impl Binox {
                 self.set_status(format!("Could not open {}: {err}", path.display()), cx);
                 None
             }
+        }
+    }
+
+    /// Reveal a byte range in the workspace for `path`, opening it first when
+    /// it is not already open. Used by the compare panel's second-side links.
+    pub(crate) fn reveal_path_range(
+        &mut self,
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.open_resolved_path(path.clone(), window, cx) else {
+            return;
+        };
+        if let Some(ws) = self.workspace_entity(id, cx) {
+            ws.update(cx, |ws, cx| {
+                ws.reveal_range(id, offset, length, window, cx);
+                ws.set_status(
+                    format!(
+                        "Revealed {} ({} bytes) in {}",
+                        crate::util::hex_offset(offset),
+                        length,
+                        path.display()
+                    ),
+                    cx,
+                );
+            });
         }
     }
 
@@ -695,6 +725,17 @@ impl Binox {
         }
     }
 
+    fn on_open_compare(
+        &mut self,
+        _: &OpenCompare,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.active_workspace_entity(cx) {
+            ws.update(cx, |ws, cx| ws.open_compare_action(window, cx));
+        }
+    }
+
     fn on_open_dependencies(
         &mut self,
         _: &OpenDependencies,
@@ -982,6 +1023,7 @@ impl Render for Binox {
             .on_action(cx.listener(Self::on_open_structures))
             .on_action(cx.listener(Self::on_open_instruction_search))
             .on_action(cx.listener(Self::on_open_dependencies))
+            .on_action(cx.listener(Self::on_open_compare))
             .on_action(cx.listener(Self::on_pop_out_workspace))
             .on_action(cx.listener(Self::on_dock_workspace))
             .child(self.render_sidebar(cx))

@@ -20,6 +20,7 @@
 pub mod classification;
 pub mod compare;
 pub mod constants;
+pub mod diff;
 pub mod discovery;
 pub mod functions;
 pub mod cfg;
@@ -37,6 +38,7 @@ pub use classification::{
 };
 pub use compare::{Comparison, Difference, InstructionShape, compare_sequences, instruction_shape};
 pub use constants::{ConstantSource, ResolvedConstant, resolve_constants, resolve_sequence};
+pub use diff::{ByteChange, ByteChangeKind, diff_bytes, translate_offset};
 pub use functions::{Function, FunctionOrigin, CallEdge, CallKind, CallGraph, FunctionCallEdge, FunctionHints, identify_functions, identify_functions_with_names, identify_functions_with_hints, call_edges, function_call_edges, function_containing};
 pub use cfg::{
     BasicBlock, BlockId, CallSite, Cfg, Edge, EdgeKind, FunctionCfg, build_cfg,
