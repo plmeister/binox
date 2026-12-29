@@ -142,6 +142,17 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   the Disassembly menu imports/clears traces and highlights executed and
   unexecuted listing rows and CFG blocks. Tests cover mapping relocated and
   incomplete traces plus CFG/block coverage.
+- [x] **BIN-018** — The persistent project sidecar (`<file>.binox.json`)
+  stores labels, notes, tags, user-defined function boundaries, structures and
+  alternative decode interpretations (architecture, state, entry, range and
+  options) independently of binary bytes. Each save records a streaming
+  SHA-256 fingerprint of the binary; loading verifies it and withholds stale
+  data with a clear mismatch warning instead of silently applying addresses to
+  a changed file (legacy sidecars without a fingerprint load as unverified).
+  Interpretations are re-decoded from verified bytes on reopen, and console
+  `project` reports status/fingerprint/stored counts; opening a file surfaces
+  the same project state. Tests cover reopen round-trips, fingerprint
+  detection, stale-data withholding and legacy/invalid sidecars.
 
 ### Suggested implementation order
 

@@ -136,6 +136,8 @@ impl Console {
             Ok(path) => match DocumentBuffer::open(&path) {
                 Ok(buffer) => {
                     let display_path = path.display().to_string();
+                    let project_status =
+                        crate::annotations::Annotations::load_checked(&path).1;
                     self.buffer = Some(buffer);
                     self.path = Some(path);
                     self.macho_slice = 0;
@@ -153,11 +155,15 @@ impl Console {
                             "path": display_path,
                             "detection": detection.message(),
                             "recognised": detection.is_recognized(),
+                            "project": project_status.json(),
                         }));
                     } else {
                         println!("Opened {display_path}");
                         if !detection.is_recognized() {
                             println!("warning: {}", detection.message());
+                        }
+                        if let Some(warning) = project_status.warning() {
+                            println!("warning: {warning}");
                         }
                     }
                 }
@@ -3023,6 +3029,59 @@ impl Console {
         }
     }
 
+    fn project_command(&self) {
+        let Some(path) = self.path.as_deref() else {
+            self.emit_fail("project", "No file open");
+            return;
+        };
+        let (annotations, status) = crate::annotations::Annotations::load_checked(path);
+        let counts = json!({
+            "labels": annotations.label_count(),
+            "notes": annotations.note_count(),
+            "tags": annotations.tag_count(),
+            "functions": annotations.function_count(),
+            "structures": annotations.structure_count(),
+            "interpretations": annotations.interpretation_count(),
+        });
+        if self.json_now {
+            let mut value = status.json();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("command".into(), json!("project"));
+                object.insert("ok".into(), json!(true));
+                object.insert(
+                    "path".into(),
+                    json!(path.display().to_string()),
+                );
+                object.insert(
+                    "sidecar".into(),
+                    json!(crate::annotations::Annotations::sidecar_path(path).display().to_string()),
+                );
+                object.insert("status".into(), json!(status.label()));
+                object.insert("counts".into(), counts);
+            }
+            emit_json(value);
+        } else {
+            println!(
+                "Project {}: {}",
+                crate::annotations::Annotations::sidecar_path(path).display(),
+                status.label()
+            );
+            if let Some(warning) = status.warning() {
+                println!("warning: {warning}");
+            }
+            println!(
+                "  {} label(s), {} note(s), {} tag(s), {} function(s), {} structure(s), {} interpretation(s){}",
+                annotations.label_count(),
+                annotations.note_count(),
+                annotations.tag_count(),
+                annotations.function_count(),
+                annotations.structure_count(),
+                annotations.interpretation_count(),
+                if status.applied() { "" } else { " (not applied)" }
+            );
+        }
+    }
+
     fn trace_command(&mut self, args: &[String]) {
         let action = args.first().map(String::as_str).unwrap_or("show");
         let json_mode = self.json_now;
@@ -3165,6 +3224,7 @@ impl Console {
             "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
             "  deps [arch] <address> [register]  show register definitions/uses and overwritten values for an instruction",
             "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
+            "  project          show persistent-project verification status, fingerprint and stored data counts",
             "  trace import <trace.json> | show | clear  import an execution trace and overlay coverage on disassembly/CFG",
             "  compare <other-file>  diff current bytes and named sections against another file",
             "  pdb              show PDB documents/sequence points or native symbols",
@@ -3189,7 +3249,7 @@ impl Console {
             "  quit",
         ];
         if self.json_now {
-            emit_json(json!({"command": "help", "commands": lines}));
+            emit_json(json!({"command": "help", "commands": lines.to_vec()}));
         } else {
             println!("Commands:");
             for line in lines {
@@ -4393,6 +4453,7 @@ impl Console {
             "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
             "deps" | "dependencies" | "dataflow" => self.dependency_command(&parts[1..]),
             "struct" | "structs" => self.structure_command(&parts[1..]),
+            "project" => self.project_command(),
             "trace" | "coverage" => self.trace_command(&parts[1..]),
             "compare" | "diff" => self.compare_command(&parts[1..]),
             "pdb" => self.show_pdb(),

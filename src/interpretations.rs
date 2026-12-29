@@ -7,6 +7,8 @@
 //! retained by id, can be navigated, and derives its own control-flow graph
 //! from its own instruction stream.
 
+use serde::{Deserialize, Serialize};
+
 use crate::disasm::{self, Arch, DisasmOptions, InstructionExt};
 use crate::disasm::listing::ListingRow;
 use inst_analysis::Cfg;
@@ -191,6 +193,64 @@ impl Interpretation {
     }
 }
 
+/// Serializable description of one interpretation, persisted in the project
+/// sidecar. Bytes are not stored: on restore the ranges are re-read from the
+/// binary after its fingerprint has been verified.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedInterpretation {
+    pub id: u64,
+    pub label: String,
+    /// Architecture CLI/display name (`ARM`, `x86-64`, ...).
+    pub arch: String,
+    /// `unknown`, `arm` or `thumb`.
+    #[serde(default = "default_execution_state")]
+    pub execution_state: String,
+    pub entry: u64,
+    pub range_start: u64,
+    pub range_len: u64,
+    #[serde(default = "default_true")]
+    pub arm_push_pop_aliases: bool,
+}
+
+fn default_execution_state() -> String {
+    "unknown".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Saved interpretation collection including the active selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedInterpretations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SavedInterpretation>,
+}
+
+impl SavedInterpretations {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+fn state_name(state: ExecutionState) -> &'static str {
+    match state {
+        ExecutionState::Unknown => "unknown",
+        ExecutionState::Arm => "arm",
+        ExecutionState::Thumb => "thumb",
+    }
+}
+
+fn parse_state(raw: &str) -> ExecutionState {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "arm" | "a32" => ExecutionState::Arm,
+        "thumb" | "t32" => ExecutionState::Thumb,
+        _ => ExecutionState::Unknown,
+    }
+}
+
 /// Ordered collection of competing interpretations for one document.
 #[derive(Clone, Debug, Default)]
 pub struct InterpretationSet {
@@ -351,6 +411,71 @@ impl InterpretationSet {
         })
     }
 
+    /// Serializable snapshot for the project sidecar.
+    pub fn snapshot(&self) -> SavedInterpretations {
+        SavedInterpretations {
+            active: self.active,
+            items: self
+                .interpretations
+                .iter()
+                .map(|interpretation| SavedInterpretation {
+                    id: interpretation.id,
+                    label: interpretation.label.clone(),
+                    arch: interpretation.arch.label().to_string(),
+                    execution_state: state_name(interpretation.execution_state).to_string(),
+                    entry: interpretation.entry,
+                    range_start: interpretation.range_start,
+                    range_len: interpretation.range_len,
+                    arm_push_pop_aliases: interpretation.options.arm_push_pop_aliases,
+                })
+                .collect(),
+        }
+    }
+
+    /// Restore saved interpretations from `saved`, using `source[i]` as the
+    /// bytes for item `i`. Missing/invalid entries are skipped; returns the
+    /// number restored.
+    pub fn restore(
+        &mut self,
+        saved: &SavedInterpretations,
+        source: &[Option<Vec<u8>>],
+    ) -> usize {
+        self.clear();
+        let mut max_id: Option<u64> = None;
+        for (item, bytes) in saved.items.iter().zip(source.iter()) {
+            let Some(arch) = Arch::parse(&item.arch) else {
+                continue;
+            };
+            let Some(bytes) = bytes.as_deref() else {
+                continue;
+            };
+            if self.get(item.id).is_some() {
+                continue;
+            }
+            let options = DisasmOptions {
+                arm_push_pop_aliases: item.arm_push_pop_aliases,
+            };
+            let interpretation = Interpretation::decode_with_state(
+                item.id,
+                Some(item.label.clone()),
+                arch,
+                item.range_start,
+                bytes,
+                item.entry,
+                options,
+                parse_state(&item.execution_state),
+            );
+            max_id = Some(max_id.map_or(item.id, |current| current.max(item.id)));
+            self.interpretations.push(interpretation);
+        }
+        self.next_id = max_id.map_or(0, |id| id + 1);
+        self.active = saved
+            .active
+            .filter(|id| self.get(*id).is_some())
+            .or_else(|| self.interpretations.last().map(|interpretation| interpretation.id));
+        self.interpretations.len()
+    }
+
     pub fn clear(&mut self) {
         self.interpretations.clear();
         self.active = None;
@@ -361,6 +486,61 @@ impl InterpretationSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_interpretations_round_trip_and_restore_decoded_instructions() {
+        let bytes = vec![0x01, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1];
+        let options = DisasmOptions {
+            arm_push_pop_aliases: false,
+        };
+        let mut set = InterpretationSet::new();
+        let arm = set.add_with_state(
+            Arch::Arm,
+            0x1000,
+            &bytes,
+            0x1000,
+            ExecutionState::Arm,
+            options,
+            Some("ARM view".into()),
+        );
+        let thumb = set.add_with_state(
+            Arch::Thumb,
+            0x1000,
+            &bytes,
+            0x1002,
+            ExecutionState::Thumb,
+            options,
+            Some("Thumb view".into()),
+        );
+        set.set_active(arm);
+        let saved = set.snapshot();
+        assert_eq!(saved.items.len(), 2);
+        assert_eq!(saved.active, Some(arm));
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedInterpretations = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+
+        let source = vec![Some(bytes.clone()), Some(bytes.clone())];
+        let mut restored = InterpretationSet::new();
+        assert_eq!(restored.restore(&parsed, &source), 2);
+        assert_eq!(restored.active_id(), Some(arm));
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.snapshot(), saved);
+        assert_eq!(restored.get(arm).unwrap().label, "ARM view");
+        assert_eq!(
+            restored.get(arm).unwrap().instructions.len(),
+            set.get(arm).unwrap().instructions.len()
+        );
+        assert_eq!(
+            restored.get(thumb).unwrap().entry,
+            set.get(thumb).unwrap().entry
+        );
+        assert!(!restored.get(arm).unwrap().options.arm_push_pop_aliases);
+
+        // A missing source range skips that entry without panicking.
+        let mut partial = InterpretationSet::new();
+        assert_eq!(partial.restore(&parsed, &[Some(bytes), None]), 1);
+    }
 
     #[test]
     fn same_bytes_decode_as_arm_and_thumb_without_overwriting() {

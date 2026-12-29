@@ -149,20 +149,32 @@ impl StructuresPanel {
     fn reload_from_sidecar(&mut self, cx: &mut Context<Self>) {
         let path = self.doc.read(cx).path.clone();
         match path {
-            Some(path) => match Annotations::load(&path).structure_defs() {
-                Ok(defs) => {
-                    self.definitions = defs;
-                    self.error = None;
-                    self.clamp_selection();
-                    self.set_status_from_definitions();
-                }
-                Err(err) => {
+            Some(path) => {
+                let (annotations, status) = Annotations::load_checked(&path);
+                if !status.applied() {
                     self.definitions.clear();
-                    self.error = Some(err);
+                    self.error = status.warning();
                     self.clamp_selection();
-                    self.status = "Structure sidecar error".into();
+                    self.status = "Project not applied".into();
+                    self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                    return;
                 }
-            },
+                match annotations.structure_defs() {
+                    Ok(defs) => {
+                        self.definitions = defs;
+                        self.error = None;
+                        self.clamp_selection();
+                        self.set_status_from_definitions();
+                    }
+                    Err(err) => {
+                        self.definitions.clear();
+                        self.error = Some(err);
+                        self.clamp_selection();
+                        self.status = "Structure sidecar error".into();
+                    }
+                }
+            }
             None => {
                 // Untitled documents keep definitions in memory only.
                 self.clamp_selection();

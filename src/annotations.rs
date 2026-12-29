@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::interpretations::SavedInterpretations;
+use crate::project::{BinaryFingerprint, ProjectStatus, fingerprint_file};
+
 /// A place in the document an annotation can attach to.
 ///
 /// Disassembly works in virtual addresses; strings and raw byte ranges are
@@ -105,6 +108,12 @@ pub struct Annotations {
     /// User-defined declarative structure definitions keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     structures: BTreeMap<String, Value>,
+    /// Saved alternative decode interpretations over this document.
+    #[serde(default, skip_serializing_if = "SavedInterpretations::is_empty")]
+    interpretations: SavedInterpretations,
+    /// Fingerprint of the binary this project data belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<BinaryFingerprint>,
 }
 
 impl Annotations {
@@ -119,17 +128,76 @@ impl Annotations {
     }
 
     /// Load annotations, returning empty annotations when the sidecar is
-    /// missing or unreadable (annotations are optional metadata).
+    /// missing, unreadable, or belongs to a different binary fingerprint.
     pub fn load(path: &Path) -> Self {
+        Self::load_checked(path).0
+    }
+
+    /// Load annotations together with the project verification status.
+    ///
+    /// If the sidecar carries a fingerprint that does not match the binary on
+    /// disk, the stale annotations are NOT returned; callers get an empty
+    /// store and a [`ProjectStatus::Mismatch`] describing both fingerprints.
+    pub fn load_checked(path: &Path) -> (Self, ProjectStatus) {
         let sidecar = Self::sidecar_path(path);
-        let Ok(text) = std::fs::read_to_string(&sidecar) else {
-            return Self::default();
+        let text = match std::fs::read_to_string(&sidecar) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return (Self::default(), ProjectStatus::Missing);
+            }
+            Err(err) => {
+                return (
+                    Self::default(),
+                    ProjectStatus::Unverified {
+                        reason: format!("could not read {}: {err}", sidecar.display()),
+                    },
+                );
+            }
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let parsed: Self = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    Self::default(),
+                    ProjectStatus::Invalid {
+                        reason: format!("{}: {err}", sidecar.display()),
+                    },
+                );
+            }
+        };
+        let Some(expected) = parsed.fingerprint.clone() else {
+            return (parsed, ProjectStatus::Legacy);
+        };
+        match fingerprint_file(path) {
+            Ok(actual) if actual == expected => {
+                (parsed, ProjectStatus::Matched { actual })
+            }
+            Ok(actual) => (
+                Self::default(),
+                ProjectStatus::Mismatch { expected, actual },
+            ),
+            Err(err) => (
+                Self::default(),
+                ProjectStatus::Unverified {
+                    reason: format!("could not fingerprint {}: {err}", path.display()),
+                },
+            ),
+        }
     }
 
     /// Write the sidecar atomically (temp file + rename in the same dir).
+    ///
+    /// When the binary exists on disk, its current content fingerprint is
+    /// stored alongside the project data.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut stored = self.clone();
+        if let Ok(fingerprint) = fingerprint_file(path) {
+            stored.fingerprint = Some(fingerprint);
+        }
+        stored.write_sidecar(path)
+    }
+
+    fn write_sidecar(&self, path: &Path) -> io::Result<()> {
         let sidecar = Self::sidecar_path(path);
         let parent = sidecar.parent().filter(|p| !p.as_os_str().is_empty());
         let text = serde_json::to_string_pretty(self)
@@ -143,6 +211,26 @@ impl Annotations {
             }
             None => std::fs::write(&sidecar, text),
         }
+    }
+
+    /// Fingerprint of the binary associated with this project, when known.
+    pub fn fingerprint(&self) -> Option<&BinaryFingerprint> {
+        self.fingerprint.as_ref()
+    }
+
+    /// Attach a binary fingerprint (normally done by [`Annotations::save`]).
+    pub fn set_fingerprint(&mut self, fingerprint: BinaryFingerprint) {
+        self.fingerprint = Some(fingerprint);
+    }
+
+    /// Saved alternative decode interpretations.
+    pub fn interpretations(&self) -> &SavedInterpretations {
+        &self.interpretations
+    }
+
+    /// Replace saved alternative decode interpretations.
+    pub fn set_interpretations(&mut self, interpretations: SavedInterpretations) {
+        self.interpretations = interpretations;
     }
 
     pub fn label(&self, location: Location) -> Option<&str> {
@@ -326,6 +414,30 @@ impl Annotations {
         }
     }
 
+    pub fn label_count(&self) -> usize {
+        self.labels.len()
+    }
+
+    pub fn note_count(&self) -> usize {
+        self.notes.len()
+    }
+
+    pub fn tag_count(&self) -> usize {
+        self.tags.values().map(Vec::len).sum()
+    }
+
+    pub fn function_count(&self) -> usize {
+        self.function_starts.len()
+    }
+
+    pub fn structure_count(&self) -> usize {
+        self.structures.len()
+    }
+
+    pub fn interpretation_count(&self) -> usize {
+        self.interpretations.items.len()
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty()
@@ -333,6 +445,7 @@ impl Annotations {
             && self.tags.is_empty()
             && self.function_starts.is_empty()
             && self.structures.is_empty()
+            && self.interpretations.is_empty()
     }
 }
 
@@ -461,6 +574,98 @@ mod tests {
         let loaded = Annotations::load(Path::new("/tmp/does-not-exist-xyz"));
         assert!(loaded.is_empty());
     }
+    #[test]
+    fn project_fingerprint_matches_and_detects_modified_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "binox-project-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("target.bin");
+        std::fs::write(&binary, b"original bytes").unwrap();
+
+        let mut annotations = Annotations::default();
+        annotations.set_label(Location::va(0x1000), "entry");
+        annotations.set_note(Location::va(0x1004), "important");
+        annotations.add_tag(Location::offset(4), "config");
+        annotations.set_function_start(0x1000, true);
+        annotations.set_interpretations(crate::interpretations::SavedInterpretations {
+            active: Some(3),
+            items: vec![crate::interpretations::SavedInterpretation {
+                id: 3,
+                label: "Thumb view".into(),
+                arch: "Thumb".into(),
+                execution_state: "thumb".into(),
+                entry: 0x1000,
+                range_start: 0x1000,
+                range_len: 8,
+                arm_push_pop_aliases: true,
+            }],
+        });
+        annotations.set_fingerprint(crate::project::fingerprint_bytes(b"stale"));
+        annotations.save(&binary).unwrap();
+
+        // save() refreshed the fingerprint from the actual binary.
+        let (loaded, status) = Annotations::load_checked(&binary);
+        assert!(matches!(status, ProjectStatus::Matched { .. }), "{status:?}");
+        assert_eq!(loaded.label(Location::va(0x1000)), Some("entry"));
+        assert_eq!(loaded.note(Location::va(0x1004)), Some("important"));
+        assert_eq!(loaded.tags(Location::offset(4)), ["config"]);
+        assert!(loaded.is_function_start(0x1000));
+        assert_eq!(
+            loaded.interpretations(),
+            annotations.interpretations()
+        );
+        assert_eq!(loaded.interpretation_count(), 1);
+        assert_eq!(
+            loaded.fingerprint(),
+            Some(&crate::project::fingerprint_bytes(b"original bytes"))
+        );
+        let sidecar_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(Annotations::sidecar_path(&binary)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar_json["fingerprint"]["algorithm"], "sha256");
+        assert_eq!(sidecar_json["fingerprint"]["size"], 14);
+
+        // Changing the binary invalidates the project; stale data is withheld.
+        std::fs::write(&binary, b"modified bytes").unwrap();
+        let (stale, status) = Annotations::load_checked(&binary);
+        assert!(status.is_mismatch(), "{status:?}");
+        assert!(!status.applied());
+        assert!(stale.is_empty());
+        assert_eq!(stale.label(Location::va(0x1000)), None);
+        assert_eq!(stale.function_starts().count(), 0);
+        assert!(Annotations::load(&binary).is_empty());
+        assert!(status.warning().unwrap().contains("different binary"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_sidecar_without_fingerprint_is_accepted_as_legacy() {
+        let dir = std::env::temp_dir().join(format!(
+            "binox-legacy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("legacy.bin");
+        std::fs::write(&binary, [1u8, 2, 3]).unwrap();
+        std::fs::write(
+            Annotations::sidecar_path(&binary),
+            r#"{"labels":{"4096":"legacy"}}"#,
+        )
+        .unwrap();
+        let (loaded, status) = Annotations::load_checked(&binary);
+        assert_eq!(status, ProjectStatus::Legacy);
+        assert!(status.applied());
+        assert_eq!(loaded.label(Location::va(4096)), Some("legacy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn structure_definitions_round_trip_in_sidecar() {
         let mut annotations = Annotations::default();

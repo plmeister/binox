@@ -155,6 +155,8 @@ impl DisasmPanel {
             cx.notify();
             return;
         }
+        self.annotations
+            .set_interpretations(self.interpretations.snapshot());
         self.status = match &self.doc_path {
             Some(path) => match self.annotations.save(path) {
                 Ok(()) => format!(

@@ -20,6 +20,7 @@ mod instruction_search;
 mod map_panel;
 mod panels;
 mod patch;
+mod project;
 mod interpretations;
 mod search;
 mod selection;

@@ -136,6 +136,8 @@ pub struct DisasmPanel {
     external_refs: Vec<ExternalRef>,
     external_refs_target: Option<u64>,
     annotations: Annotations,
+    /// Verification state of the project sidecar loaded for this document.
+    project_status: crate::project::ProjectStatus,
     selected_row: usize,
     /// Identity used when publishing shared selections.
     selection_source: u64,
@@ -301,10 +303,10 @@ impl DisasmPanel {
         let label_sub = cx.subscribe(&label_input, |_, _, _: &InputEvent, cx| cx.notify());
         let note_sub = cx.subscribe(&note_input, |_, _, _: &InputEvent, cx| cx.notify());
         let tags_sub = cx.subscribe(&tags_input, |_, _, _: &InputEvent, cx| cx.notify());
-        let annotations = doc_path
+        let (annotations, project_status) = doc_path
             .as_deref()
-            .map(Annotations::load)
-            .unwrap_or_default();
+            .map(Annotations::load_checked)
+            .unwrap_or((Annotations::default(), crate::project::ProjectStatus::Missing));
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -353,6 +355,7 @@ impl DisasmPanel {
             external_refs: Vec::new(),
             external_refs_target: None,
             annotations,
+            project_status,
             selected_row: 0,
             selection_source,
             selection_revision: 0,
@@ -368,13 +371,22 @@ impl DisasmPanel {
             status: "Loaded annotations".into(),
             _subscriptions: vec![label_sub, note_sub, tags_sub, doc_sub],
         };
-        this.parse_document(cx);
+        this.parse_document(true, cx);
+        this.status = match this.project_status.warning() {
+            Some(warning) => warning.into(),
+            None if !this.interpretations.is_empty() => format!(
+                "Loaded annotations · {} interpretation(s)",
+                this.interpretations.len()
+            )
+            .into(),
+            None => "Loaded annotations".into(),
+        };
         this
     }
 
     /// Inspect the document for ELF/PE sections; plain files become one raw
     /// pseudo-section spanning the whole document.
-    fn parse_document(&mut self, cx: &mut Context<Self>) {
+    fn parse_document(&mut self, restore_project: bool, cx: &mut Context<Self>) {
         let (info, doc_len, generation, metadata_revision) = {
             let doc = self.doc.read(cx);
             (
@@ -428,7 +440,56 @@ impl DisasmPanel {
         }
         self.selected_section = 0;
         self.string_index = self.scan_strings(cx);
+        if restore_project {
+            self.restore_interpretations(cx);
+        }
         self.load_section(cx);
+    }
+
+    /// Re-decode saved interpretations from the verified project sidecar.
+    fn restore_interpretations(&mut self, cx: &App) {
+        let saved = self.annotations.interpretations().clone();
+        if saved.is_empty() {
+            self.interpretations.clear();
+            return;
+        }
+        let sections = self.sections.clone();
+        let buffer = &self.doc.read(cx).buffer;
+        let base_of = |section: &Section| {
+            if section.address != 0 {
+                section.address
+            } else {
+                section.offset
+            }
+        };
+        let source: Vec<Option<Vec<u8>>> = saved
+            .items
+            .iter()
+            .map(|item| {
+                let section = sections.iter().find(|section| {
+                    let base = base_of(section);
+                    item.range_start >= base
+                        && item.range_start < base.saturating_add(section.size)
+                })?;
+                let base = base_of(section);
+                let offset_in_section = item.range_start - base;
+                let take = item
+                    .range_len
+                    .min(section.size.saturating_sub(offset_in_section))
+                    .min(MAX_SECTION_BYTES) as usize;
+                let file_offset = section.offset.saturating_add(offset_in_section);
+                Some(buffer.slice(file_offset, take))
+            })
+            .collect();
+        self.interpretations.restore(&saved, &source);
+    }
+
+    /// Update the sidecar's saved interpretations from the live set.
+    fn persist_interpretations(&mut self) -> Option<String> {
+        self.annotations
+            .set_interpretations(self.interpretations.snapshot());
+        let path = self.doc_path.as_deref()?;
+        self.annotations.save(path).err().map(|err| err.to_string())
     }
 
     /// Index strings in the first `MAX_STRING_SCAN_BYTES` of the document so
@@ -572,8 +633,16 @@ impl DisasmPanel {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.displayed_interpretation = None;
-        self.parse_document(cx);
-        self.status = "Reloaded sections from the document".into();
+        if let Some(path) = self.doc_path.clone() {
+            let (annotations, status) = Annotations::load_checked(&path);
+            self.annotations = annotations;
+            self.project_status = status;
+        }
+        self.parse_document(true, cx);
+        self.status = match self.project_status.warning() {
+            Some(warning) => format!("Reloaded sections · {warning}").into(),
+            None => "Reloaded sections from the document".into(),
+        };
         cx.notify();
     }
 
@@ -591,7 +660,7 @@ impl DisasmPanel {
             .map(|row| row.instruction.address_u64());
         self.interpretations.clear();
         self.displayed_interpretation = None;
-        self.parse_document(cx);
+        self.parse_document(false, cx);
         if let Some((offset, name)) = previous_section
             && let Some(index) = self
                 .sections
@@ -737,6 +806,9 @@ impl DisasmPanel {
             interpretation.arch.label()
         )
         .into();
+        if let Some(err) = self.persist_interpretations() {
+            self.status = format!("{} · project save failed: {err}", self.status).into();
+        }
         cx.notify();
         true
     }

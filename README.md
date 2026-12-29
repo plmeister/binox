@@ -587,6 +587,24 @@ from raw-immediate guesses. Results are included in `ProgramSummary` and in
 console `analyze` text/JSON output under `memory` (`references`, `pointers`,
 `arithmetic`, `structures`).
 
+### Persistent analysis projects
+
+User annotations live in a sidecar next to the binary (`<file>.binox.json`),
+independent of the binary bytes. The sidecar stores labels, notes, tags,
+user-defined function boundaries, declarative structures and alternative
+decode interpretations (architecture, execution state, entry address, byte
+range and syntax options). Each save records a SHA-256 fingerprint and size of
+the binary; when the project is reopened the fingerprint is verified and the
+saved interpretations are re-decoded from the verified bytes.
+
+If the underlying binary has changed, loading reports a **mismatch** with both
+fingerprints and withholds the stale annotations instead of applying old
+addresses to different bytes. Legacy sidecars created before fingerprints
+still load but are marked **legacy/unverified**. The console `project` command
+prints the sidecar status, fingerprint and stored item counts; `open` also
+reports the project state, and the disassembly, strings and structures panels
+surface mismatch warnings in their status areas.
+
 ### Dynamic execution traces
 
 Execution traces are imported as versioned JSON: optional `modules`

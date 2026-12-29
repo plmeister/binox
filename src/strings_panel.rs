@@ -57,6 +57,7 @@ pub struct StringsPanel {
     filter_input: Entity<InputState>,
     tag_input: Entity<InputState>,
     annotations: Annotations,
+    project_status: crate::project::ProjectStatus,
     min_len: usize,
     hits: Rc<Vec<StringHit>>,
     filtered: Rc<Vec<usize>>,
@@ -140,10 +141,10 @@ impl StringsPanel {
             cx.notify();
         });
         let selection_source = next_selection_source();
-        let annotations = doc_path
+        let (annotations, project_status) = doc_path
             .as_deref()
-            .map(Annotations::load)
-            .unwrap_or_default();
+            .map(Annotations::load_checked)
+            .unwrap_or((Annotations::default(), crate::project::ProjectStatus::Missing));
         let min_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Min length")
@@ -202,6 +203,7 @@ impl StringsPanel {
             filter_input,
             tag_input,
             annotations,
+            project_status,
             min_len: 4,
             hits: Rc::new(Vec::new()),
             filtered: Rc::new(Vec::new()),
@@ -279,18 +281,23 @@ impl StringsPanel {
                 self.code_refs.clear();
                 self.code_refs_scanned = false;
                 if let Some(path) = &self.doc_path {
-                    self.annotations = Annotations::load(path);
+                    let (annotations, status) = Annotations::load_checked(path);
+                    self.annotations = annotations;
+                    self.project_status = status;
                 }
                 self.error = None;
                 self.apply_filter(cx);
                 self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                self.status = format!(
-                    "{} strings (min length {}) in {}",
-                    self.hits.len(),
-                    self.min_len,
-                    human_size(len)
-                )
-                .into();
+                self.status = match self.project_status.warning() {
+                    Some(warning) => warning.into(),
+                    None => format!(
+                        "{} strings (min length {}) in {}",
+                        self.hits.len(),
+                        self.min_len,
+                        human_size(len)
+                    )
+                    .into(),
+                };
             }
             Err(err) => {
                 self.hits = Rc::new(Vec::new());
