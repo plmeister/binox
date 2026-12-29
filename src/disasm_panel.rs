@@ -1168,8 +1168,8 @@ fn analyze_rows(
                 .filter(|name| !name.starts_with("sub_"))
                 .or_else(|| {
                     source_map
-                        .function_for(address)
-                        .map(|function| function.name.clone())
+                        .function_name(address)
+                        .map(str::to_string)
                 })
                 .or_else(|| {
                     summary

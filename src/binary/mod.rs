@@ -11,6 +11,7 @@ pub mod clr;
 pub mod demangle;
 pub mod dwarf;
 pub mod elf;
+pub mod gopclntab;
 pub mod java;
 pub mod macho;
 pub mod pdb;
@@ -193,6 +194,8 @@ pub struct BinaryInfo {
     pub wasm: Option<wasm::WasmInfo>,
     /// Parsed DWARF line tables, functions and inlines (ELF/Mach-O).
     pub dwarf: Option<dwarf::DwarfInfo>,
+    /// Parsed Go pclntab functions and source lines (stripped Go binaries).
+    pub go_pclntab: Option<gopclntab::GoPclntabInfo>,
 }
 
 /// Address-space interpretation of a numeric value: file offset, RVA and VA.
@@ -636,6 +639,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
             sections: vec![
                 Section {
                     name: ".data".into(),
@@ -673,6 +677,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
             sections: vec![Section {
                 name: ".text".into(),
                 offset: 0x400,
@@ -703,6 +708,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
             sections: vec![Section {
                 name: ".text".into(),
                 offset: 0x10,

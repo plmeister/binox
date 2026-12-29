@@ -366,6 +366,7 @@ pub fn parse_file(
             imported_function_count: imported_count,
         }),
         dwarf: None,
+            go_pclntab: None,
     }))
 }
 

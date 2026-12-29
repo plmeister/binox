@@ -1894,6 +1894,7 @@ mod tests {
                 }],
                 inlines: Vec::new(),
             }),
+            go_pclntab: None,
         };
         assert_eq!(resolve_code_name(&info, "main", false).unwrap(), Some(0x100));
         assert_eq!(

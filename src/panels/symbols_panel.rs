@@ -484,6 +484,7 @@ mod tests {
                 }],
                 inlines: Vec::new(),
             }),
+            go_pclntab: None,
         }
     }
 

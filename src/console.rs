@@ -872,6 +872,9 @@ impl Console {
             if let Some(dwarf) = dwarf {
                 print_dwarf_summary(dwarf);
             }
+            if let Some(go) = info.as_ref().and_then(|info| info.go_pclntab.as_ref()) {
+                print_gopclntab_summary(go);
+            }
             if let Some(result) = discovered.as_ref().filter(|_| use_discovery) {
                 println!(
                     "recursive discovery: {} instructions, {} functions, {} jump tables, {} roots",
@@ -1045,6 +1048,10 @@ impl Console {
                 "imports": imports.len(),
                 "focus": focus,
                 "dwarf": dwarf.map(dwarf_summary_json),
+                "go_pclntab": info
+                    .as_ref()
+                    .and_then(|info| info.go_pclntab.as_ref())
+                    .map(gopclntab_summary_json),
                 "discovery": discovery_json,
                 "sections": sections_json,
             }));
@@ -1387,6 +1394,7 @@ impl Console {
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
                 "wasm": info.wasm.as_ref().map(wasm_summary_json),
                 "dwarf": info.dwarf.as_ref().map(dwarf_summary_json),
+                "go_pclntab": info.go_pclntab.as_ref().map(gopclntab_summary_json),
                 "macho_slices": slice_json,
                 "selected_macho_slice": self.macho_slice,
             }));
@@ -1446,6 +1454,9 @@ impl Console {
         }
         if let Some(dwarf) = &info.dwarf {
             print_dwarf_summary(dwarf);
+        }
+        if let Some(go) = &info.go_pclntab {
+            print_gopclntab_summary(go);
         }
         for section in sections.iter().take(64) {
             println!(
@@ -1858,12 +1869,15 @@ impl Console {
         let stored_address = description
             .offset
             .and_then(|offset| info.offset_to_address(offset));
-        let (source, function) = match (info.dwarf.as_ref(), stored_address) {
-            (Some(dwarf), Some(address)) => (
-                dwarf.line_for(address).map(binary::dwarf::LineEntry::location),
-                dwarf.function_for(address).map(|function| function.name.clone()),
-            ),
-            _ => (None, None),
+        let (source, function) = match stored_address {
+            Some(address) => {
+                let map = crate::source_map::SourceMap::from_binary(&info);
+                (
+                    map.line_for(address),
+                    map.function_name(address).map(str::to_string),
+                )
+            }
+            None => (None, None),
         };
         if self.json_now {
             emit_json(json!({
@@ -3394,6 +3408,26 @@ fn print_dwarf_summary(dwarf: &binary::dwarf::DwarfInfo) {
         dwarf.lines.len(),
         dwarf.functions.len(),
         dwarf.inlines.len()
+    );
+}
+
+fn gopclntab_summary_json(go: &binary::gopclntab::GoPclntabInfo) -> Value {
+    json!({
+        "version": go.version.label(),
+        "text_start": go.text_start,
+        "files": go.files.len(),
+        "lines": go.lines.len(),
+        "functions": go.functions.len(),
+    })
+}
+
+fn print_gopclntab_summary(go: &binary::gopclntab::GoPclntabInfo) {
+    println!(
+        "go pclntab: {} · {} files, {} lines, {} functions",
+        go.version.label(),
+        go.files.len(),
+        go.lines.len(),
+        go.functions.len(),
     );
 }
 

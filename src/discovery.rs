@@ -150,6 +150,11 @@ pub fn discover_with_options_and_user_functions(
                 add_seed(function.low_pc, FunctionOrigin::DebugInfo);
             }
         }
+        if let Some(go) = info.go_pclntab.as_ref() {
+            for function in &go.functions {
+                add_seed(function.entry, FunctionOrigin::DebugInfo);
+            }
+        }
     }
     for &address in user_functions {
         add_seed(address, FunctionOrigin::UserDefined);
@@ -390,6 +395,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
         }
     }
 

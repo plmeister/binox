@@ -138,9 +138,10 @@ you actually view or change, not to file size.
   block (`block #N`) or function (`fn name`), and hovering a block highlights
   the incoming edges that lead to it.
 - **Symbols, DWARF and PDBs** — symbol tables, imports, DWARF `.debug_*`/
-  Mach-O `__DWARF` and portable PDB data (including sibling `.pdb` files)
-  enrich function names and source file:line mappings; demangling covers
-  Itanium C++, MSVC and Rust names. The optional Navigator lists
+  Mach-O `__DWARF`, portable PDB data (including sibling `.pdb` files) and
+  Go `pclntab` data (including the stripped-binary `.gopclntab` or embedded
+  table) enrich function names and source file:line mappings; demangling
+  covers Itanium C++, MSVC and Rust names. The optional Navigator lists
   Functions/Symbols/Imports; source lines and clickable branch/call targets
   navigate within the workspace.
 - **Strings explorer** — scan the active document for printable ASCII,
