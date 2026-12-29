@@ -254,6 +254,23 @@ fn build_disassembly_menu(
             )
         });
     menu = menu.separator();
+    if let Some(status) = state.trace_status.clone() {
+        menu = menu.item(PopupMenuItem::new(status).disabled(true));
+    }
+    menu = menu.item(disasm_menu_item(
+        root.clone(),
+        "Import execution trace…",
+        DisasmMenuAction::ImportTrace,
+    ));
+    menu = menu.item(
+        disasm_menu_item(
+            root.clone(),
+            "Clear execution trace",
+            DisasmMenuAction::ClearTrace,
+        )
+        .disabled(!state.trace_loaded),
+    );
+    menu = menu.separator();
     menu.item(disasm_menu_item(
         root,
         "Reload sections",
@@ -1952,6 +1969,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match &action {
+            DisasmMenuAction::ImportTrace => {
+                self.import_trace_dialog(window, cx);
+                return;
+            }
             DisasmMenuAction::ShowListing => {
                 self.open_disasm_tab(window, cx);
                 return;
@@ -2003,6 +2024,83 @@ impl Workspace {
         panel.update(cx, |panel, cx| panel.apply_menu_action(action, cx));
         window.focus(&panel.read(cx).focus_handle(cx), cx);
         cx.notify();
+    }
+
+    /// Prompt for a trace JSON file and apply it to every disassembly tab in
+    /// this workspace. Tabs share the same document, so one mapping applies to
+    /// all listings and CFG graphs.
+    pub(crate) fn import_trace_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import trace".into()),
+        });
+        cx.spawn_in(window, async move |this, window| {
+            let result = receiver.await;
+            let _ = window.update(|_window, cx| {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                this.update(cx, |workspace, cx| match result {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                        let path = paths[0].clone();
+                        let tabs: Vec<_> = workspace
+                            .disasm_tabs
+                            .iter()
+                            .filter_map(|weak| workspace.weak_in_dock(weak, cx))
+                            .collect();
+                        if tabs.is_empty() {
+                            workspace.set_status(
+                                "Open a Disassembly tab before importing a trace",
+                                cx,
+                            );
+                            return;
+                        }
+                        let mut first_error = None;
+                        let mut applied = 0usize;
+                        let mut status = None;
+                        for tab in tabs {
+                            match tab.update(cx, |panel, cx| {
+                                let result = panel.import_trace_file(&path, cx);
+                                if result.is_ok() {
+                                    status = panel.trace_status();
+                                }
+                                result
+                            }) {
+                                Ok(()) => applied += 1,
+                                Err(err) => {
+                                    first_error.get_or_insert(err);
+                                }
+                            }
+                        }
+                        if applied > 0 {
+                            workspace.set_status(
+                                status.unwrap_or_else(|| {
+                                    format!(
+                                        "Imported trace {} into {applied} disassembly tab(s)",
+                                        path.display()
+                                    )
+                                }),
+                                cx,
+                            );
+                        } else if let Some(err) = first_error {
+                            workspace.set_status(format!("Trace import failed: {err}"), cx);
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        workspace.set_status(format!("File picker error: {err}"), cx);
+                    }
+                    Err(_) => {}
+                });
+            });
+        })
+        .detach();
     }
 
     /// Compact application menu strip in the workspace toolbar: File and

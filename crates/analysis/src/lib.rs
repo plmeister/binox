@@ -16,6 +16,7 @@
 //! - [`memory`]: pointer values, stack/global references and structure hints.
 //! - [`compare`]: architecture-independent sequence comparison.
 //! - [`execution`]: ARM/Thumb execution-state and IT-state helpers.
+//! - [`trace`]: execution-trace coverage over instruction and basic-block counts.
 //! - [`summary`]: combined sequence-level analysis results.
 
 pub mod classification;
@@ -32,6 +33,7 @@ pub mod memory;
 pub mod references;
 pub mod stack;
 pub mod summary;
+pub mod trace;
 
 pub use classification::{
     Category, CodeDataSummary, DensityBin, InstructionClassification, RegionKind,
@@ -75,3 +77,6 @@ pub use discovery::{
     discover_functions_with_state,
 };
 pub use summary::{ProgramSummary, analyze_program, analyze_program_with_hints, analyze_program_with_names};
+pub use trace::{
+    TraceBlockCoverage, TraceBlockRange, TraceCoverage, TraceData, build_trace_coverage,
+};

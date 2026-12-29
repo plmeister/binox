@@ -34,3 +34,7 @@ pub const SUCCESS: u32 = 0x73DACA;
 
 pub const PANEL_BG: u32 = 0x10141D;
 pub const CARD_BG: u32 = 0x151B27;
+/// Listing/CFG background for code covered by an execution trace.
+pub const TRACE_EXECUTED_BG: u32 = 0x122A26;
+/// Listing/CFG background for decoded code not covered by a trace.
+pub const TRACE_UNEXECUTED_BG: u32 = 0x10141D;

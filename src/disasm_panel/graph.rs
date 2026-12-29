@@ -143,6 +143,8 @@ pub(crate) struct GraphBlock {
     /// Section row indices covered by the block.
     pub rows: Range<usize>,
     pub lines: Vec<String>,
+    /// Trace execution count when a trace is loaded (None without a trace).
+    pub execution_count: Option<u64>,
 }
 
 impl GraphBlock {
@@ -179,6 +181,12 @@ pub(crate) struct GraphFunction {
     pub callee_count: usize,
     pub origin: inst_analysis::FunctionOrigin,
     pub confidence: u8,
+    /// Executed blocks in this function when a trace is loaded.
+    pub trace_executed_blocks: Option<usize>,
+    /// Total blocks in this function when a trace is loaded.
+    pub trace_total_blocks: Option<usize>,
+    /// Dynamic block hits in this function when a trace is loaded.
+    pub trace_execution_count: Option<u64>,
 }
 
 impl GraphFunction {
@@ -251,6 +259,7 @@ struct DraftFunction {
     y: f32,
     caller_count: usize,
     callee_count: usize,
+    trace_stats: Option<(usize, usize, u64)>,
 }
 
 fn find_back_edges(adjacency: &[Vec<BlockId>]) -> BTreeSet<(BlockId, BlockId)> {
@@ -346,6 +355,7 @@ fn layout_function_blocks(
     meta: &FunctionMeta,
     rows: &[ListingRow],
     model: &SectionGraph,
+    coverage: Option<&inst_analysis::TraceCoverage>,
 ) -> LocalLayout {
     let slice = &rows[meta.rows.clone()];
     if slice.is_empty() {
@@ -442,6 +452,11 @@ fn layout_function_blocks(
             lines.push(format!("… +{extra} more instructions"));
         }
         let height = BLOCK_HEADER_HEIGHT + lines.len() as f32 * LINE_HEIGHT + BLOCK_PAD * 2.0;
+        let execution_count = coverage.map(|coverage| {
+            coverage
+                .block_count_for_range(start_address, end_address)
+                .unwrap_or(0)
+        });
         blocks.push(GraphBlock {
             id: block.id,
             block: block.id,
@@ -453,6 +468,7 @@ fn layout_function_blocks(
             end_address,
             rows: row_range,
             lines,
+            execution_count,
         });
     }
 
@@ -564,6 +580,7 @@ pub(crate) fn build_view(
     depth: usize,
     expanded: &BTreeSet<u64>,
     include_callers: bool,
+    coverage: Option<&inst_analysis::TraceCoverage>,
 ) -> Option<CfgGraph> {
     if rows.is_empty() || model.functions.is_empty() {
         return None;
@@ -626,7 +643,7 @@ pub(crate) fn build_view(
             let is_focus = id == focus_id;
             let is_expanded = expanded.contains(&id);
             let local = if is_expanded {
-                layout_function_blocks(&meta, rows, model)
+                layout_function_blocks(&meta, rows, model, coverage)
             } else {
                 LocalLayout::default()
             };
@@ -643,6 +660,10 @@ pub(crate) fn build_view(
                     FUNCTION_HEADER_HEIGHT + FUNCTION_COLLAPSED_BODY,
                 )
             };
+            let trace_stats = coverage.map(|coverage| {
+                let (executed, total, hits) = coverage.block_summary(meta.start, meta.end);
+                (executed, if total > 0 { total } else { meta.block_count }, hits)
+            });
             drafts.insert(
                 id,
                 DraftFunction {
@@ -658,6 +679,7 @@ pub(crate) fn build_view(
                     y: 0.0,
                     caller_count: model.callers_of(id).len(),
                     callee_count: model.callees_of(id).len(),
+                    trace_stats,
                 },
             );
         }
@@ -737,6 +759,9 @@ pub(crate) fn build_view(
             callee_count: draft.callee_count,
             origin: draft.meta.origin,
             confidence: draft.meta.confidence,
+            trace_executed_blocks: draft.trace_stats.map(|stats| stats.0),
+            trace_total_blocks: draft.trace_stats.map(|stats| stats.1),
+            trace_execution_count: draft.trace_stats.map(|stats| stats.2),
         });
     }
 
@@ -889,6 +914,7 @@ impl DisasmPanel {
                 self.graph_depth,
                 &self.graph_expanded,
                 self.graph_include_callers,
+                self.trace_coverage.as_ref().as_ref(),
             ),
             None => None,
         };
@@ -1031,6 +1057,13 @@ impl DisasmPanel {
                         .text_color(rgb(theme::DIRTY))
                         .child("· truncated to first 96 functions"),
                 )
+            })
+            .when(self.trace.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_color(rgb(theme::SUCCESS))
+                        .child("· trace overlay active"),
+                )
             });
 
         // Call edges sit behind function cards so they only show in the gaps
@@ -1102,7 +1135,11 @@ impl DisasmPanel {
             let border = if function.is_focus {
                 theme::ACCENT
             } else {
-                theme::BORDER
+                match function.trace_execution_count {
+                    Some(0) => theme::FAINT,
+                    Some(_) => theme::SUCCESS,
+                    None => theme::BORDER,
+                }
             };
             backgrounds.push(
                 div()
@@ -1214,6 +1251,27 @@ impl DisasmPanel {
                             )),
                     )
                 })
+                .when_some(
+                    function
+                        .trace_executed_blocks
+                        .zip(function.trace_total_blocks),
+                    |el, (executed, total)| {
+                        let hits = function.trace_execution_count.unwrap_or(0);
+                        el.child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(if hits > 0 {
+                                    theme::SUCCESS
+                                } else {
+                                    theme::MUTED
+                                }))
+                                .child(format!(
+                                    "{} {executed}/{total} blocks · {hits} hits",
+                                    if hits > 0 { "trace" } else { "not executed" }
+                                )),
+                        )
+                    },
+                )
                 .child(div().flex_1())
                 .child(
                     div()
@@ -1242,10 +1300,26 @@ impl DisasmPanel {
                     let target_address = block.start_address;
                     let reveal_root = reveal_root.clone();
                     let section_action = section_action.clone();
+                    let trace_count = block.execution_count;
+                    let executed = trace_count.map(|count| count > 0);
                     let block_border = if highlighted {
                         theme::ACCENT
                     } else {
-                        theme::BORDER
+                        match executed {
+                            Some(true) => theme::SUCCESS,
+                            Some(false) => theme::FAINT,
+                            None => theme::BORDER,
+                        }
+                    };
+                    let block_bg = match executed {
+                        Some(true) => theme::TRACE_EXECUTED_BG,
+                        Some(false) => theme::TRACE_UNEXECUTED_BG,
+                        None => theme::CARD_BG,
+                    };
+                    let line_color = if executed == Some(false) {
+                        theme::MUTED
+                    } else {
+                        theme::HEX_TEXT
                     };
                     let body = block.lines.iter().map(|line| {
                         div()
@@ -1253,7 +1327,7 @@ impl DisasmPanel {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(9.0))
-                            .text_color(rgb(theme::HEX_TEXT))
+                            .text_color(rgb(line_color))
                             .child(line.clone())
                     });
                     let block_element = v_flex()
@@ -1266,7 +1340,7 @@ impl DisasmPanel {
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(block_border))
-                        .bg(rgb(theme::CARD_BG))
+                        .bg(rgb(block_bg))
                         .overflow_hidden()
                         .cursor_pointer()
                         .child(
@@ -1287,7 +1361,23 @@ impl DisasmPanel {
                                             "block #{} · {:#X}..{:#X}",
                                             block.block, block.start_address, block.end_address
                                         )),
-                                ),
+                                )
+                                .when_some(trace_count, |el, count| {
+                                    el.child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(rgb(if count > 0 {
+                                                theme::SUCCESS
+                                            } else {
+                                                theme::MUTED
+                                            }))
+                                            .child(if count > 0 {
+                                                format!("executed {count}x")
+                                            } else {
+                                                "not executed".to_string()
+                                            }),
+                                    )
+                                }),
                         )
                         .child(
                             v_flex()
@@ -1360,6 +1450,28 @@ impl DisasmPanel {
                                 "depth {} · callers {} · callees {}",
                                 function.depth, function.caller_count, function.callee_count
                             )),
+                    )
+                    .when_some(
+                        function
+                            .trace_executed_blocks
+                            .zip(function.trace_total_blocks),
+                        |el, (executed, total)| {
+                            let hits = function.trace_execution_count.unwrap_or(0);
+                            el.child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(8.5))
+                                    .text_color(rgb(if hits > 0 {
+                                        theme::SUCCESS
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .child(format!(
+                                        "trace: {executed}/{total} blocks · {hits} hits"
+                                    )),
+                            )
+                        },
                     );
                 overlays.push(detail.into_any_element());
             }
@@ -1386,7 +1498,19 @@ impl DisasmPanel {
             .child("Disassembly menu: graph depth, callers and listing collapse · click a header to show/hide its listing · click a block to jump to its listing · hover a block to highlight its incoming edges")
             .child(div().text_color(rgb(theme::DIRTY)).child("—— branch"))
             .child(div().text_color(rgb(theme::MUTED)).child("-- fallthrough"))
-            .child(div().text_color(rgb(theme::ACCENT)).child("—— call"));
+            .child(div().text_color(rgb(theme::ACCENT)).child("—— call"))
+            .when(self.trace.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_color(rgb(theme::SUCCESS))
+                        .child("green block = executed"),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(theme::FAINT))
+                        .child("dim block = unexecuted"),
+                )
+            });
 
         v_flex()
             .size_full()
@@ -1429,7 +1553,7 @@ mod tests {
         let focus = model.function_at(0x1000).expect("focus");
         let mut expanded = BTreeSet::new();
         expanded.insert(focus);
-        let graph = build_view(&model, &rows, Some(focus), 2, &expanded, false)
+        let graph = build_view(&model, &rows, Some(focus), 2, &expanded, false, None)
             .expect("graph");
         assert!(!graph.functions.is_empty());
         let function = graph.function(focus).expect("focus function");
@@ -1440,11 +1564,48 @@ mod tests {
             assert!(edge.points.len() >= 2);
         }
         // Collapsing hides the block listing but keeps the function card.
-        let graph = build_view(&model, &rows, Some(focus), 2, &BTreeSet::new(), false)
+        let graph = build_view(&model, &rows, Some(focus), 2, &BTreeSet::new(), false, None)
             .expect("collapsed graph");
         let function = graph.function(focus).expect("focus function");
         assert!(!function.expanded);
         assert!(function.blocks.is_empty());
+    }
+
+    #[test]
+    fn trace_coverage_marks_executed_and_unexecuted_blocks() {
+        let (model, rows) = sample_graph();
+        let focus = model.function_at(0x1000).expect("focus");
+        let instructions: Vec<_> = rows
+            .iter()
+            .map(|row| row.instruction.clone())
+            .collect();
+        let mut trace = inst_analysis::TraceData::default();
+        trace.add_instruction(0x1000, 3);
+        let coverage =
+            inst_analysis::build_trace_coverage(&instructions, &trace);
+        let mut expanded = BTreeSet::new();
+        expanded.insert(focus);
+        let graph = build_view(
+            &model,
+            &rows,
+            Some(focus),
+            2,
+            &expanded,
+            false,
+            Some(&coverage),
+        )
+        .expect("graph");
+        let function = graph.function(focus).expect("focus function");
+        assert!(function.trace_total_blocks.unwrap_or(0) > 0);
+        assert!(function.trace_executed_blocks.unwrap_or(0) > 0);
+        assert!(function.trace_execution_count.unwrap_or(0) > 0);
+        let counts: Vec<_> = function
+            .blocks
+            .iter()
+            .map(|block| block.execution_count.expect("trace count"))
+            .collect();
+        assert!(counts.contains(&3), "{counts:?}");
+        assert!(counts.contains(&0), "{counts:?}");
     }
 
     fn call_row(address: u64, target: u64) -> listing::ListingRow {
@@ -1501,7 +1662,7 @@ mod tests {
         let mut expanded = BTreeSet::new();
         expanded.insert(focus);
 
-        let depth1 = build_view(&model, &rows, Some(focus), 1, &expanded, false)
+        let depth1 = build_view(&model, &rows, Some(focus), 1, &expanded, false, None)
             .expect("depth 1 graph");
         assert_eq!(depth1.functions.len(), 2);
         assert_eq!(depth1.call_edges.len(), 1);
@@ -1514,12 +1675,12 @@ mod tests {
             1
         );
 
-        let depth2 = build_view(&model, &rows, Some(focus), 2, &expanded, false)
+        let depth2 = build_view(&model, &rows, Some(focus), 2, &expanded, false, None)
             .expect("depth 2 graph");
         assert_eq!(depth2.functions.len(), 3);
         assert_eq!(depth2.call_edges.len(), 2);
 
-        let with_callers = build_view(&model, &rows, Some(focus), 1, &expanded, true)
+        let with_callers = build_view(&model, &rows, Some(focus), 1, &expanded, true, None)
             .expect("caller graph");
         let focus_function = with_callers.function(focus).expect("focus");
         assert_eq!(focus_function.caller_count, 0);
@@ -1533,7 +1694,7 @@ mod tests {
         let mut expanded_edges = expanded.clone();
         let callee = model.function_at(0x1010).expect("callee");
         expanded_edges.insert(callee);
-        let expanded_graph = build_view(&model, &rows, Some(focus), 2, &expanded_edges, false)
+        let expanded_graph = build_view(&model, &rows, Some(focus), 2, &expanded_edges, false, None)
             .expect("expanded graph");
         assert_eq!(
             expanded_graph
@@ -1568,7 +1729,7 @@ mod tests {
         let focus = model.function_at(0x1000).expect("focus");
         let mut expanded = BTreeSet::new();
         expanded.insert(focus);
-        let graph = build_view(&model, &rows, Some(focus), 2, &expanded, false)
+        let graph = build_view(&model, &rows, Some(focus), 2, &expanded, false, None)
             .expect("graph");
         let function = graph.function(focus).expect("focus function");
         let lines: Vec<&str> = function

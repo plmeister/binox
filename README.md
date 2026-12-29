@@ -587,6 +587,27 @@ from raw-immediate guesses. Results are included in `ProgramSummary` and in
 console `analyze` text/JSON output under `memory` (`references`, `pointers`,
 `arithmetic`, `structures`).
 
+### Dynamic execution traces
+
+Execution traces are imported as versioned JSON: optional `modules`
+(`name`, runtime `base`, optional `size`), `instructions` entries with
+`address` or `module`+`offset` and optional `count`, and `blocks` entries with
+`start`/`end` or module-relative `start_offset`/`end_offset` plus optional
+`count`. Numeric values accept JSON integers or decimal/`0x` strings.
+`src/trace.rs` maps runtime addresses to binary section/file offsets (including
+relocated PE/ELF module bases), and `inst-analysis::trace` overlays explicit
+instruction and basic-block counts on CFGs. Block counts propagate to
+instructions, and unmatched or clamped events are reported as incomplete
+rather than failing the import.
+
+Console: `trace import <trace.json>`, `trace show`, `trace clear`. After
+import, `disasm` rows include execution counts (`--json` adds
+`execution_count`/`executed`), and `analyze` adds per-block counts plus a
+`trace` coverage summary. In the GUI, use **Disassembly → Import execution
+trace…**; listing rows show execution counts and executed/unexecuted shading,
+and CFG blocks/functions show counts and distinct executed/unexecuted colors.
+Opening another file or clearing the trace removes the overlay.
+
 ### Register dependency navigation
 
 `deps [arch] <address> [register]` (and the **Register Dependencies** panel)

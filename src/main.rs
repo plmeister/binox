@@ -28,6 +28,7 @@ mod strings;
 mod strings_panel;
 mod structures;
 mod theme;
+mod trace;
 mod util;
 mod workspace;
 mod workspace_view;

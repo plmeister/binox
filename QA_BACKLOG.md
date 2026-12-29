@@ -132,6 +132,16 @@ logic belongs in shared analysis code, with explicit confidence and provenance.
   results. Tests cover synthetic and decoder-backed x86, AArch64, RISC-V, CLR,
   JVM and WASM operation facts, global/stack resolution, arithmetic, structure
   grouping, branch merges and provenance.
+- [x] **BIN-017** — Versioned JSON trace format (`modules`, `instructions`,
+  `blocks`) with runtime-to-file mapping through binary sections (including
+  relocated PE/ELF module bases, raw files and PE preferred addresses).
+  `inst-analysis::trace` overlays explicit instruction and block counts on
+  common-model CFGs, propagates block counts to instructions, and reports
+  unmatched/incomplete events without rejecting the trace. Console `trace
+  import|show|clear` and `disasm`/`analyze` JSON/text expose execution counts;
+  the Disassembly menu imports/clears traces and highlights executed and
+  unexecuted listing rows and CFG blocks. Tests cover mapping relocated and
+  incomplete traces plus CFG/block coverage.
 
 ### Suggested implementation order
 

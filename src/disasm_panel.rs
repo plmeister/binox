@@ -105,6 +105,10 @@ pub struct DisasmPanel {
     instructions: Rc<Vec<inst_model::Instruction>>,
     /// CFG-aware register def-use / reaching-definition analysis.
     dataflow: Rc<inst_analysis::DataFlow>,
+    /// Imported execution trace mapped to this binary, if any.
+    trace: Option<crate::trace::TraceImport>,
+    /// Coverage computed from the trace for the current decoded section.
+    trace_coverage: Rc<Option<inst_analysis::TraceCoverage>>,
     /// Instruction-density bins for the current section.
     density_bins: Rc<Vec<DensityBin>>,
     /// Function-level call/CFG model for the current section.
@@ -174,6 +178,8 @@ pub(crate) struct DisasmMenuState {
     pub graph_has_expanded: bool,
     pub interpretation_count: usize,
     pub active_interpretation: Option<String>,
+    pub trace_loaded: bool,
+    pub trace_status: Option<String>,
 }
 
 /// Menu command applied to the active disassembly tab.
@@ -197,6 +203,8 @@ pub(crate) enum DisasmMenuAction {
     AddInterpretation,
     NextInterpretation,
     PreviousInterpretation,
+    ImportTrace,
+    ClearTrace,
 }
 
 impl DisasmPanel {
@@ -326,6 +334,8 @@ impl DisasmPanel {
             overlays: Rc::new(Vec::new()),
             instructions: Rc::new(Vec::new()),
             dataflow: Rc::new(inst_analysis::DataFlow::default()),
+            trace: None,
+            trace_coverage: Rc::new(None),
             density_bins: Rc::new(Vec::new()),
             graph_model: Rc::new(None),
             graph: Rc::new(None),
@@ -486,6 +496,11 @@ impl DisasmPanel {
                 let instructions: Vec<inst_model::Instruction> =
                     rows.iter().map(|row| row.instruction.clone()).collect();
                 self.dataflow = Rc::new(inst_analysis::analyze_dataflow(&instructions));
+                self.trace_coverage = Rc::new(
+                    self.trace
+                        .as_ref()
+                        .map(|trace| trace.coverage(&instructions)),
+                );
                 self.instructions = Rc::new(instructions);
                 self.rows = Rc::new(rows);
                 let active = self.displayed_interpretation;
@@ -545,6 +560,7 @@ impl DisasmPanel {
                 self.rows = Rc::new(Vec::new());
                 self.instructions = Rc::new(Vec::new());
                 self.dataflow = Rc::new(inst_analysis::DataFlow::default());
+                self.trace_coverage = Rc::new(None);
                 self.graph_model = Rc::new(None);
                 self.graph = Rc::new(None);
                 self.graph_focus = None;
@@ -835,6 +851,8 @@ impl DisasmPanel {
                 .displayed_interpretation
                 .and_then(|id| self.interpretations.get(id))
                 .map(|interpretation| interpretation.label.clone()),
+            trace_loaded: self.trace.is_some(),
+            trace_status: self.trace.as_ref().map(|trace| trace.status_line()),
         }
     }
 
@@ -902,7 +920,52 @@ impl DisasmPanel {
                 self.cycle_interpretation(false, cx);
                 cx.notify();
             }
+            DisasmMenuAction::ImportTrace => {}
+            DisasmMenuAction::ClearTrace => self.clear_trace(cx),
         }
+    }
+
+    /// Parse a trace JSON file and map it through this panel's binary
+    /// sections and image base.
+    pub(crate) fn import_trace_file(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|err| format!("Could not read trace {}: {err}", path.display()))?;
+        let parsed = crate::trace::ParsedTrace::parse(&contents)?;
+        let import = crate::trace::map_trace(&parsed, &self.sections, self.image_base);
+        self.apply_trace_import(import, cx);
+        Ok(())
+    }
+
+    pub(crate) fn trace_status(&self) -> Option<String> {
+        self.trace.as_ref().map(|trace| trace.status_line())
+    }
+
+    /// Apply a trace already mapped to this binary's section addresses.
+    pub(crate) fn apply_trace_import(
+        &mut self,
+        trace: crate::trace::TraceImport,
+        cx: &mut Context<Self>,
+    ) {
+        let status = trace.status_line();
+        self.trace = Some(trace);
+        self.rebuild();
+        self.status = status.into();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_trace(&mut self, cx: &mut Context<Self>) {
+        if self.trace.take().is_none() {
+            self.status = "No execution trace loaded".into();
+            cx.notify();
+            return;
+        }
+        self.rebuild();
+        self.status = "Cleared execution trace".into();
+        cx.notify();
     }
 
     pub fn doc_id(&self) -> u64 {

@@ -107,6 +107,10 @@ impl Render for DisasmPanel {
             .child(swatch(theme::DEPENDENCY_BG, "register dependency"))
             .child(swatch(theme::OVERWRITTEN_BG, "overwritten"))
             .child(swatch(theme::DIRTY, "branch"))
+            .when(self.trace.is_some(), |el| {
+                el.child(swatch(theme::TRACE_EXECUTED_BG, "executed"))
+                    .child(swatch(theme::TRACE_UNEXECUTED_BG, "unexecuted"))
+            })
             .child(
                 div()
                     .text_size(px(9.0))
@@ -128,6 +132,7 @@ impl Render for DisasmPanel {
         let row_strings = self.row_strings.clone();
         let source_bytes = self.bytes.clone();
         let overlays = self.overlays.clone();
+        let trace_coverage = self.trace_coverage.clone();
         let shared_highlights = self.shared_highlights.clone();
         let overlap_rows = self.overlap_rows.clone();
         let show_categories = self.show_categories;
@@ -199,6 +204,27 @@ impl Render for DisasmPanel {
                         .and_then(|entry| entry.as_ref())
                         .map(|string_ref| string_ref.value.clone());
                     let overlay = overlays.get(ix).cloned().unwrap_or_default();
+                    let trace_count = trace_coverage
+                        .as_ref()
+                        .as_ref()
+                        .map(|coverage| coverage.instruction_count(address).unwrap_or(0));
+                    let trace_badge = trace_count.map(|count| {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(42.0))
+                            .text_size(px(9.0))
+                            .text_color(rgb(if count > 0 {
+                                theme::SUCCESS
+                            } else {
+                                theme::MUTED
+                            }))
+                            .child(if count > 0 {
+                                format!("{count}x")
+                            } else {
+                                "0".to_string()
+                            })
+                            .into_any_element()
+                    });
                     let category_badge = if show_categories && !overlay.categories.is_empty() {
                         Some(
                             div()
@@ -295,6 +321,13 @@ impl Render for DisasmPanel {
                         .text_size(px(10.5))
                         .when(label.is_empty(), |el| el.bg(rgb(theme::HEX_BG)))
                         .when(!label.is_empty(), |el| el.bg(rgb(theme::CARD_BG)))
+                        .when_some(trace_count, |el, count| {
+                            el.bg(rgb(if count > 0 {
+                                theme::TRACE_EXECUTED_BG
+                            } else {
+                                theme::TRACE_UNEXECUTED_BG
+                            }))
+                        })
                         .when(is_reference, |el| el.bg(rgb(theme::REFERENCE_BG)))
                         .when(shared_selected && !selected, |el| el.bg(rgb(theme::REFERENCE_BG)))
                         .when(in_dependency && !selected && !is_overwritten, |el| {
@@ -362,6 +395,7 @@ impl Render for DisasmPanel {
                                     .child(depth),
                             )
                         })
+                        .when_some(trace_badge, |el, badge| el.child(badge))
                         .when_some(category_badge, |el, badge| el.child(badge))
                         .child(
                             h_flex()

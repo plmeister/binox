@@ -64,6 +64,10 @@ struct Console {
     options: DisasmOptions,
     /// Selected slice of a Mach-O universal binary.
     macho_slice: usize,
+    /// Imported execution trace mapped to the open binary, if any.
+    trace: Option<crate::trace::TraceImport>,
+    /// Display path of the imported trace file, for status output.
+    trace_path: Option<String>,
 }
 
 impl Console {
@@ -76,6 +80,8 @@ impl Console {
             rebase: None,
             options,
             macho_slice: 0,
+            trace: None,
+            trace_path: None,
         }
     }
 
@@ -133,6 +139,8 @@ impl Console {
                     self.buffer = Some(buffer);
                     self.path = Some(path);
                     self.macho_slice = 0;
+                    self.trace = None;
+                    self.trace_path = None;
                     let detection = match self.parse_info() {
                         Ok(Some(info)) => binary::DetectionStatus::Recognized(info.format),
                         Ok(None) => binary::DetectionStatus::Unsupported,
@@ -328,29 +336,67 @@ impl Console {
             self.options,
         ) {
             Ok(insns) => {
+                let coverage = self.trace.as_ref().map(|trace| trace.coverage(&insns));
                 if self.json_now {
                     let instructions: Vec<Value> = insns
                         .iter()
                         .map(|insn| {
-                            json!({
+                            let mut value = json!({
                                 "address": insn.address_u64(),
                                 "size": insn.size,
                                 "text": insn.text(),
                                 "execution_state": execution_state_json(insn.execution_state),
                                 "it_state": it_state_json(insn.it_state),
-                            })
+                            });
+                            if let Some(coverage) = coverage.as_ref()
+                                && let Some(object) = value.as_object_mut()
+                            {
+                                let count = coverage
+                                    .instruction_counts
+                                    .get(&insn.address_u64())
+                                    .copied()
+                                    .unwrap_or(0);
+                                object.insert("execution_count".into(), json!(count));
+                                object.insert("executed".into(), json!(count > 0));
+                            }
+                            value
                         })
                         .collect();
-                    emit_json(json!({
+                    let mut value = json!({
                         "command": "disasm",
                         "arch": arch.label(),
                         "offset": offset,
                         "count": count,
                         "instructions": instructions,
-                    }));
+                    });
+                    if let Some(coverage) = coverage.as_ref()
+                        && let Some(object) = value.as_object_mut()
+                    {
+                        object.insert("trace".into(), trace_coverage_json(coverage));
+                    }
+                    emit_json(value);
                 } else {
                     for insn in insns {
-                        println!("{}: {}", format!("{:08X}", insn.address_u64()), insn.text());
+                        let trace = coverage
+                            .as_ref()
+                            .map(|coverage| {
+                                let count = coverage
+                                    .instruction_counts
+                                    .get(&insn.address_u64())
+                                    .copied()
+                                    .unwrap_or(0);
+                                if count > 0 {
+                                    format!("  ; executed {count}x")
+                                } else {
+                                    "  ; not executed".to_string()
+                                }
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "{}: {}{trace}",
+                            format!("{:08X}", insn.address_u64()),
+                            insn.text()
+                        );
                     }
                 }
             }
@@ -482,7 +528,7 @@ impl Console {
                 names.insert(0u64, method.name.clone());
                 let title = format!("{} [RVA {:#x}]", method.name, method.rva);
                 let mut method_json = json_mode.then(|| {
-                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None)
+                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None, None)
                 });
                 if let Some(pdb) = embedded_pdb.or_else(|| {
                     sibling_pdb
@@ -523,6 +569,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                         None,
                     );
@@ -595,6 +642,7 @@ impl Console {
                         &names,
                         None,
                         None,
+                        None,
                     ));
                 } else {
                     print_analysis(
@@ -604,6 +652,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                         None,
                     );
@@ -711,6 +760,7 @@ impl Console {
                         &names,
                         None,
                         Some(&hints),
+                        None,
                     );
                     if let Some(object) = value.as_object_mut() {
                         object.insert("function_index".into(), json!(function.index));
@@ -745,6 +795,7 @@ impl Console {
                         &names,
                         None,
                         Some(&hints),
+                        None,
                     );
                 }
             }
@@ -942,6 +993,7 @@ impl Console {
                     &symbol_names,
                     dwarf,
                     hints_ref,
+                    self.trace.as_ref(),
                 ));
             } else {
                 print_analysis(
@@ -953,6 +1005,7 @@ impl Console {
                     &symbol_names,
                     dwarf,
                     hints_ref,
+                    self.trace.as_ref(),
                 );
             }
         }
@@ -2970,6 +3023,136 @@ impl Console {
         }
     }
 
+    fn trace_command(&mut self, args: &[String]) {
+        let action = args.first().map(String::as_str).unwrap_or("show");
+        let json_mode = self.json_now;
+        match action {
+            "import" | "load" => {
+                let raw_path = args.get(1..).unwrap_or(&[]).join(" ");
+                if raw_path.trim().is_empty() {
+                    self.emit_fail("trace", "Usage: trace import <trace.json>");
+                    return;
+                }
+                let path = match crate::util::resolve_path(&raw_path) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Bad trace path: {err}"));
+                        return;
+                    }
+                };
+                let contents = match std::fs::read_to_string(&path) {
+                    Ok(contents) => contents,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Could not read trace {}: {err}", path.display()));
+                        return;
+                    }
+                };
+                let parsed = match crate::trace::ParsedTrace::parse(&contents) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Invalid trace: {err}"));
+                        return;
+                    }
+                };
+                let (sections, image_base) = match self.buffer.as_ref() {
+                    Some(buffer) => {
+                        let len = buffer.len();
+                        match self.parse_info() {
+                            Ok(Some(info)) => {
+                                let sections = if info.sections.is_empty() {
+                                    vec![binary::raw_section(len)]
+                                } else {
+                                    info.sections
+                                };
+                                (sections, info.image_base)
+                            }
+                            Ok(None) => (vec![binary::raw_section(len)], 0),
+                            Err(err) => {
+                                self.emit_fail("trace", &format!("Could not parse binary: {err}"));
+                                return;
+                            }
+                        }
+                    }
+                    None => {
+                        self.emit_fail("trace", "No file open");
+                        return;
+                    }
+                };
+                let import = crate::trace::map_trace(&parsed, &sections, image_base);
+                let summary = crate::trace::summary_json(&import);
+                let status = import.status_line();
+                let incomplete = import.summary.is_incomplete();
+                self.trace = Some(import);
+                self.trace_path = Some(path.display().to_string());
+                if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "action": "import",
+                        "path": path.display().to_string(),
+                        "status": status,
+                        "incomplete": incomplete,
+                        "summary": summary,
+                    }));
+                } else {
+                    println!("{status}");
+                    if incomplete {
+                        println!("warning: incomplete trace — unmapped events were skipped");
+                    }
+                }
+            }
+            "clear" => {
+                let had_trace = self.trace.take().is_some();
+                self.trace_path = None;
+                if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "action": "clear",
+                        "cleared": had_trace,
+                    }));
+                } else if had_trace {
+                    println!("Cleared execution trace");
+                } else {
+                    println!("No execution trace loaded");
+                }
+            }
+            "show" | "status" => {
+                if let Some(trace) = self.trace.as_ref() {
+                    let status = trace.status_line();
+                    if json_mode {
+                        emit_json(json!({
+                            "command": "trace",
+                            "ok": true,
+                            "loaded": true,
+                            "path": self.trace_path,
+                            "status": status,
+                            "incomplete": trace.summary.is_incomplete(),
+                            "summary": crate::trace::summary_json(trace),
+                        }));
+                    } else {
+                        if let Some(path) = &self.trace_path {
+                            println!("trace: {path}");
+                        }
+                        println!("{status}");
+                    }
+                } else if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "loaded": false,
+                    }));
+                } else {
+                    println!("No execution trace loaded");
+                }
+            }
+            other => self.emit_fail(
+                "trace",
+                &format!("Unknown trace subcommand '{other}'. Usage: trace import <trace.json> | show | clear"),
+            ),
+        }
+    }
+
     fn help(&self) {
         let lines = [
             "  open <path>      open a file",
@@ -2982,6 +3165,7 @@ impl Console {
             "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
             "  deps [arch] <address> [register]  show register definitions/uses and overwritten values for an instruction",
             "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
+            "  trace import <trace.json> | show | clear  import an execution trace and overlay coverage on disassembly/CFG",
             "  compare <other-file>  diff current bytes and named sections against another file",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
@@ -3330,8 +3514,10 @@ fn analysis_json(
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
     hints: Option<&FunctionHints>,
+    trace: Option<&crate::trace::TraceImport>,
 ) -> Value {
     let default_hints = FunctionHints::default();
+    let coverage = trace.map(|trace| trace.coverage(instructions));
     let summary = analyze_program_with_hints(
         instructions,
         symbol_names,
@@ -3413,7 +3599,13 @@ fn analysis_json(
         .blocks
         .iter()
         .map(|block| {
-            json!({
+            let execution_count = coverage
+                .as_ref()
+                .map(|coverage| coverage.block_count_for_range(
+                    addr_value(block.start),
+                    addr_value(block.end),
+                ).unwrap_or(0));
+            let mut value = json!({
                 "id": block.id,
                 "start": addr_value(block.start),
                 "end": addr_value(block.end),
@@ -3423,7 +3615,14 @@ fn analysis_json(
                 "indirect": block.has_indirect_successor,
                 "execution_state": execution_state_json(block.execution_state),
                 "it_state": it_state_json(block.it_state),
-            })
+            });
+            if let Some(count) = execution_count
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("execution_count".into(), json!(count));
+                object.insert("executed".into(), json!(count > 0));
+            }
+            value
         })
         .collect();
     let edges: Vec<Value> = cfg
@@ -3560,6 +3759,7 @@ fn analysis_json(
             "arithmetic": pointer_arithmetic,
             "structures": structures,
         },
+        "trace": coverage.as_ref().map(trace_coverage_json),
     })
 }
 
@@ -3603,6 +3803,27 @@ fn memory_region_json(region: inst_analysis::MemoryRegion) -> Value {
         }),
         inst_analysis::MemoryRegion::Unknown => json!({"kind": "unknown"}),
     }
+}
+
+fn trace_coverage_json(coverage: &inst_analysis::TraceCoverage) -> Value {
+    json!({
+        "total_instructions": coverage.total_instructions,
+        "executed_instructions": coverage.executed_instructions,
+        "total_blocks": coverage.total_blocks,
+        "executed_blocks": coverage.executed_blocks,
+        "dynamic_instruction_count": coverage.dynamic_instruction_count,
+        "matched_instruction_events": coverage.matched_instruction_events,
+        "unmatched_instruction_events": coverage.unmatched_instruction_events,
+        "matched_block_events": coverage.matched_block_events,
+        "unmatched_block_events": coverage.unmatched_block_events,
+        "blocks": coverage.blocks.iter().map(|block| json!({
+            "id": block.block,
+            "start": block.start,
+            "end": block.end,
+            "execution_count": block.count,
+            "executed": block.count > 0,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn execution_state_json(state: inst_model::ExecutionState) -> Value {
@@ -3809,6 +4030,7 @@ fn print_analysis(
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
     hints: Option<&FunctionHints>,
+    trace: Option<&crate::trace::TraceImport>,
 ) {
     println!(
         "== {name} @ {:#x} ({size} bytes, {} instructions) ==",
@@ -3816,6 +4038,7 @@ fn print_analysis(
         instructions.len()
     );
     let default_hints = FunctionHints::default();
+    let coverage = trace.map(|trace| trace.coverage(instructions));
     let summary = analyze_program_with_hints(
         instructions,
         symbol_names,
@@ -3827,6 +4050,24 @@ fn print_analysis(
         .map(|(category, count)| format!("{category:?}={count}"))
         .collect();
     println!("categories: {}", categories.join(" "));
+    if let Some(coverage) = coverage.as_ref() {
+        println!(
+            "trace: {}/{} instructions executed, {}/{} blocks executed, {} dynamic instruction hits",
+            coverage.executed_instructions,
+            coverage.total_instructions,
+            coverage.executed_blocks,
+            coverage.total_blocks,
+            coverage.dynamic_instruction_count,
+        );
+        if coverage.matched_instruction_events < trace.map_or(0, |t| t.summary.instruction_events) {
+            println!(
+                "  mapped instruction events not in this slice: {} (unmatched in slice: {})",
+                trace.map_or(0, |t| t.summary.instruction_events)
+                    .saturating_sub(coverage.matched_instruction_events),
+                coverage.unmatched_instruction_events,
+            );
+        }
+    }
 
     let functions = summary.functions();
     let names: BTreeMap<u64, &str> = functions
@@ -3984,8 +4225,21 @@ fn print_analysis(
                     .join(",")
             }
         };
+        let trace_label = coverage
+            .as_ref()
+            .map(|coverage| {
+                let count = coverage
+                    .block_count_for_range(addr_value(block.start), addr_value(block.end))
+                    .unwrap_or(0);
+                if count > 0 {
+                    format!(" · executed {count}x")
+                } else {
+                    " · not executed".to_string()
+                }
+            })
+            .unwrap_or_default();
         println!(
-            "  #{} {:#x}..{:#x} ({} insns) succ=[{}] pred=[{}]{}",
+            "  #{} {:#x}..{:#x} ({} insns) succ=[{}] pred=[{}]{}{trace_label}",
             block.id,
             addr_value(block.start),
             addr_value(block.end),
@@ -4139,6 +4393,7 @@ impl Console {
             "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
             "deps" | "dependencies" | "dataflow" => self.dependency_command(&parts[1..]),
             "struct" | "structs" => self.structure_command(&parts[1..]),
+            "trace" | "coverage" => self.trace_command(&parts[1..]),
             "compare" | "diff" => self.compare_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
