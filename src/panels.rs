@@ -77,10 +77,18 @@ fn panel_heading(title: &'static str, hint: &'static str) -> gpui::Div {
     })
 }
 
+mod compare_panel;
 mod cursor_data_panel;
+mod dependency_panel;
+mod instruction_search_panel;
+mod structures_panel;
 mod symbols_panel;
 mod tools_panel;
 
+pub use compare_panel::ComparePanel;
 pub use cursor_data_panel::CursorDataPanel;
+pub use dependency_panel::DependencyPanel;
+pub use instruction_search_panel::InstructionSearchPanel;
+pub use structures_panel::StructuresPanel;
 pub use symbols_panel::SymbolsPanel;
 pub use tools_panel::ToolsPanel;

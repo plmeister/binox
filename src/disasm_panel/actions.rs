@@ -36,6 +36,7 @@ impl DisasmPanel {
             .update(cx, |input, cx| input.set_value(note, window, cx));
         self.tags_input
             .update(cx, |input, cx| input.set_value(tags, window, cx));
+        self.publish_selected_instruction(cx);
         cx.notify();
     }
 
@@ -154,6 +155,8 @@ impl DisasmPanel {
             cx.notify();
             return;
         }
+        self.annotations
+            .set_interpretations(self.interpretations.snapshot());
         self.status = match &self.doc_path {
             Some(path) => match self.annotations.save(path) {
                 Ok(()) => format!(
@@ -256,8 +259,7 @@ impl DisasmPanel {
         };
         let result = self.doc.update(cx, |doc, cx| {
             let result = doc
-                .buffer
-                .overwrite(file_offset, &bytes)
+                .edit(|buffer| buffer.overwrite(file_offset, &bytes))
                 .map_err(|err| err.to_string());
             if result.is_ok() {
                 cx.notify();

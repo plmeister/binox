@@ -436,6 +436,7 @@ fn convert(
     }
     model.flags = model.flags.union(flags);
 
+    model.operation = classify_operation(&mnemonic);
     model.extensions.push(ArchExtension::Jvm(JvmExtension {
         opcode: raw_byte,
         wide,
@@ -446,6 +447,92 @@ fn convert(
     let text = render_instruction(ins, &mnemonic);
     set_syntax(&mut model, text);
     model
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    if mnemonic == "iadd" || mnemonic == "ladd" || mnemonic == "fadd" || mnemonic == "dadd" {
+        return DataOperation::Add;
+    }
+    if mnemonic == "isub"
+        || mnemonic == "lsub"
+        || mnemonic == "fsub"
+        || mnemonic == "dsub"
+        || mnemonic == "ineg"
+        || mnemonic == "lneg"
+        || mnemonic == "fneg"
+        || mnemonic == "dneg"
+    {
+        return DataOperation::Subtract;
+    }
+    if mnemonic == "imul" || mnemonic == "lmul" || mnemonic == "fmul" || mnemonic == "dmul" {
+        return DataOperation::Multiply;
+    }
+    if mnemonic == "iand"
+        || mnemonic == "land"
+        || mnemonic == "ior"
+        || mnemonic == "lor"
+        || mnemonic == "ixor"
+        || mnemonic == "lxor"
+    {
+        return DataOperation::Bitwise;
+    }
+    if matches!(
+        mnemonic,
+        "ishl" | "lshl" | "ishr" | "lshr" | "iushr" | "lushr"
+    ) {
+        return DataOperation::Shift;
+    }
+    let is_load_store = mnemonic.starts_with("ldc")
+        || mnemonic.starts_with("iconst")
+        || mnemonic.starts_with("lconst")
+        || mnemonic.starts_with("fconst")
+        || mnemonic.starts_with("dconst")
+        || mnemonic.starts_with("aconst")
+        || mnemonic.starts_with("iload")
+        || mnemonic.starts_with("lload")
+        || mnemonic.starts_with("fload")
+        || mnemonic.starts_with("dload")
+        || mnemonic.starts_with("aload")
+        || mnemonic.starts_with("istore")
+        || mnemonic.starts_with("lstore")
+        || mnemonic.starts_with("fstore")
+        || mnemonic.starts_with("dstore")
+        || mnemonic.starts_with("astore")
+        || mnemonic.starts_with("getstatic")
+        || mnemonic.starts_with("putstatic")
+        || mnemonic.starts_with("getfield")
+        || mnemonic.starts_with("putfield")
+        || mnemonic.starts_with("iaload")
+        || mnemonic.starts_with("laload")
+        || mnemonic.starts_with("faload")
+        || mnemonic.starts_with("daload")
+        || mnemonic.starts_with("aaload")
+        || mnemonic.starts_with("baload")
+        || mnemonic.starts_with("caload")
+        || mnemonic.starts_with("saload")
+        || mnemonic.starts_with("iastore")
+        || mnemonic.starts_with("lastore")
+        || mnemonic.starts_with("fastore")
+        || mnemonic.starts_with("dastore")
+        || mnemonic.starts_with("aastore")
+        || mnemonic.starts_with("bastore")
+        || mnemonic.starts_with("castore")
+        || mnemonic.starts_with("sastore")
+        || matches!(
+            mnemonic,
+            "nop" | "pop" | "pop2" | "dup" | "dup_x1" | "dup_x2" | "dup2" | "dup2_x1"
+                | "dup2_x2" | "swap" | "new" | "checkcast" | "instanceof" | "arraylength"
+        )
+        || (mnemonic.len() == 3
+            && matches!(
+                mnemonic.as_bytes()[0],
+                b'i' | b'l' | b'f' | b'd'
+            )
+            && mnemonic.as_bytes()[1] == b'2');
+    if is_load_store {
+        return DataOperation::Move;
+    }
+    DataOperation::Unknown
 }
 
 fn push_switch_targets(

@@ -31,6 +31,129 @@ of these systems. Avoid allowing individual UI panels to independently infer
 control flow, resolve addresses or reconstruct instruction semantics. That
 logic belongs in shared analysis code, with explicit confidence and provenance.
 
+### Milestone 1 status (tracked on `feat/qa-foundation`)
+
+- [x] **BIN-001** — The buffer records the backing file's path, identity
+  (device/inode/ctime on Unix), length and modification time, and re-checks it
+  on a workspace poll. In-place modification/truncation remaps safely and
+  zero-fills any bytes beyond the new EOF (never touching invalid mapped
+  pages); replacement/removal keep the original mapping readable. Stale state
+  is shown in the status bar and metadata/panels refresh on content changes.
+- [x] **BIN-004** — `DetectionStatus` distinguishes recognised containers from
+  unsupported data and malformed binaries with the parser failure reason.
+  ELF/PE/Mach-O/WASM/Java parsers report truncated headers and out-of-range
+  tables as errors, Document preserves the reason while keeping raw bytes
+  available, the status bar shows it persistently, and console `open`/`info`
+  report the distinction. Tests cover malformed/unsupported inputs and
+  truncated magic prefixes without panics.
+- [x] **BIN-006** — ELF program headers are parsed and executable `PT_LOAD`
+  segments provide synthetic sections when the section table is absent or has
+  no executable sections. Segment file offsets map to virtual addresses,
+  executable segments that begin at offset 0 skip the ELF/program headers so
+  header bytes are never decoded as code, and section metadata is retained
+  when available. Tests cover sectionless ELF64, header-starting segments,
+  address mapping and section-table truncation.
+- [x] **BIN-007** — Mach-O universal binaries enumerate architecture slices
+  (`FatSlice` with CPU type, outer-file offset and size) and parse the selected
+  slice while keeping section offsets in original container coordinates.
+  Selection is exposed via the **File → Mach-O Slice** menu, the Document API
+  (`select_macho_slice`), and console `slice [list|<index>]`; `info` reports
+  slices and the selected one. Switching slices refreshes entry point,
+  symbols, sections and dependent views, and updates compatible disassembly
+  architectures. Tests cover x86-64/ARM64 slices, entry points, address-to-
+  offset remapping and out-of-range selection.
+- [x] **BIN-008** — `crates/analysis/tests/fixtures/analysis_cases.json` holds
+  small hex fixtures for every supported architecture plus malformed/truncated
+  inputs; `analysis_snapshots.json` records expected instructions, resolved
+  targets, CFGs, function boundaries, constants, stack depth and categories.
+  `crates/analysis/tests/regression.rs` decodes through `inst-decoders` and
+  analyses purely through the public `inst-analysis` API (no UI code), checks
+  determinism and coverage of all 11 architectures, and runs under
+  `cargo test --workspace`. The RISC-V decoder now marks `jal ra` as a call
+  rather than a branch, covered by the regression fixture.
+- [x] **BIN-002** — `Document` owns a buffer-derived generation (undo restores
+  earlier ids); metadata re-parses on edit, and disassembly/strings refresh on
+  generation change while selection-only updates avoid byte-derived work.
+  Tests cover header/code edits, metadata refresh, undo/redo and save/reopen.
+- [x] **BIN-003** — `Target::Relative` resolves once from the end of the
+  instruction via `Target::resolve`/`Instruction::resolved_target`; CFG,
+  discovery, xrefs, constants and listings consume it. Tests cover forward and
+  backward targets, variable instruction lengths and x86/ARM/Thumb/AArch64
+  agreement across listing, CFG, xrefs and constants.
+- [x] **BIN-005** — Functions report origin, confidence and all competing
+  candidate origins (symbol/import/debug/entry/call-target/user/heuristic).
+  Seed evidence is preserved, tail calls/shared code do not create spurious
+  boundaries, and user-defined boundaries live in the sidecar (`function` console
+  command) and seed discovery as `FunctionOrigin::UserDefined`.
+- [x] **BIN-011** — CFG-aware reaching definitions now record overwritten
+  definitions, and the dependency layer exposes backward definitions,
+  forward uses and overwritten values for the selected instruction, with
+  canonical register-family aliases and branch-merge markers. The bottom-dock
+  **Register Dependencies** panel and console `deps` command share the same
+  snapshot; the listing highlights related and overwritten rows and panel rows
+  navigate to the instruction.
+- [x] **BIN-009** — Shared selection model (`src/selection.rs`, `Document`)
+  uses explicit address spaces (VA/RVA/file offset/method offset), primary
+  locations, ranges and multiple highlights with conversion through existing
+  binary address helpers. Hex, disassembly and strings views publish and
+  observe document selections, highlight overlaps and navigate cross-view.
+- [x] **BIN-014** — `InterpretationSet` retains multiple decodes (architecture,
+  mode, entry point) of the same bytes; each has its own instructions and CFG,
+  navigation cycles without overwriting, and the disassembly menu can add
+  interpretations at the selected instruction and mark overlapping instructions.
+- [x] **BIN-012** — `inst-analysis::diff` reports changed byte ranges as
+  insert/delete/replace hunks using prefix/suffix trimming and a bounded Myers
+  search; `src/compare.rs` matches sections by name, reports per-section
+  changes and status, and translates offsets between both sides. The bottom-dock
+  **Binary Compare** panel and console `compare <other-file>` expose the same
+  result; clicking either offset in the panel reveals that side's range in its
+  hex view (opening the other file when needed). Tests cover identical files,
+  insertions/deletions, modified executable sections, offset translation with
+  nonzero bases and substantially different file sizes.
+- [x] **BIN-015** — Instructions/analysis locations carry ARM/Thumb
+  `ExecutionState`, Thumb `ItState` (condition/mask with architectural
+  advance) and `ExecutionStateTransition` (`SwitchTo`/`Interworking`/`Return`)
+  derived from common-model facts. `BX`/`BLX` transitions drive mixed-mode
+  discovery (including known register-indirect targets and ELF `$a`/`$t`
+  mapping-symbol seeds), CFG blocks split on state/IT boundaries with
+  `target_state` on edges, and `InterpretationSet::add_with_state` preserves
+  competing ARM/Thumb views of the same bytes. Tests cover mixed ARM/Thumb
+  discovery, interworking bit-0 target selection for immediate and copied
+  registers, IT-block flow, CFG state splitting, alternative views and console
+  JSON state output.
+- [x] **BIN-016** — Decoders expose architecture-independent `DataOperation`
+  facts (move, address formation, add/subtract/multiply, bitwise, shift) that
+  `inst-analysis::memory` consumes without inspecting mnemonics. CFG-aware
+  register tracking resolves stack-frame slots, global/static addresses,
+  pointer arithmetic (including scaled/indexed formation) and repeated
+  base-relative accesses grouped into probable structure field layouts. Every
+  pointer, arithmetic and memory fact carries `proven`/`heuristic`/`unresolved`
+  confidence, and `ProgramSummary` plus console `analyze` text/JSON expose the
+  results. Tests cover synthetic and decoder-backed x86, AArch64, RISC-V, CLR,
+  JVM and WASM operation facts, global/stack resolution, arithmetic, structure
+  grouping, branch merges and provenance.
+- [x] **BIN-017** — Versioned JSON trace format (`modules`, `instructions`,
+  `blocks`) with runtime-to-file mapping through binary sections (including
+  relocated PE/ELF module bases, raw files and PE preferred addresses).
+  `inst-analysis::trace` overlays explicit instruction and block counts on
+  common-model CFGs, propagates block counts to instructions, and reports
+  unmatched/incomplete events without rejecting the trace. Console `trace
+  import|show|clear` and `disasm`/`analyze` JSON/text expose execution counts;
+  the Disassembly menu imports/clears traces and highlights executed and
+  unexecuted listing rows and CFG blocks. Tests cover mapping relocated and
+  incomplete traces plus CFG/block coverage.
+- [x] **BIN-018** — The persistent project sidecar (`<file>.binox.json`)
+  stores labels, notes, tags, user-defined function boundaries, structures and
+  alternative decode interpretations (architecture, state, entry, range and
+  options) independently of binary bytes. Each save records a streaming
+  SHA-256 fingerprint of the binary; loading verifies it and withholds stale
+  data with a clear mismatch warning instead of silently applying addresses to
+  a changed file (legacy sidecars without a fingerprint load as unverified).
+  Interpretations are re-decoded from verified bytes on reopen, and console
+  `project` reports status/fingerprint/stored counts; opening a file surfaces
+  the same project state. Tests cover reopen round-trips, fingerprint
+  detection, stale-data withholding and legacy/invalid sidecars.
+
 ### Suggested implementation order
 
 The items need not be implemented in numerical order. Some features depend on
@@ -285,6 +408,20 @@ capabilities considerably more useful.
 - Highlight individual field ranges.
 - Handle structures extending beyond EOF safely.
 
+**Status: implemented.** `src/structures.rs` parses declarative JSON
+definitions (`name`, `endian`, `fields`, nested `structs`) with
+`u8..u64`/`i8..i64`/`f32`/`f64`, `pointer` widths, explicit offsets, per-field
+endianness, `array`/`count` or `type[N]` arrays, and `space` (`file`/`va`/`rva`)
+references resolved through `BinaryInfo`. Definitions persist in the
+`<file>.binox.json` sidecar (`structures`); console `struct add|list|show|remove|clear`
+inspects them (NDJSON under `--json`), and the bottom-dock **Structures** panel
+(File menu / top-bar **Structs** button) displays parsed fields next to the
+hex view, highlights a field's file range on click and jumps resolved
+references. Reads are bounds-checked with explicit truncated/error fields past
+EOF, plus array/nesting/total-field limits. Unit tests cover simple headers,
+nested structures, arrays, both endian modes, explicit offsets, references and
+EOF truncation; `tests/structures_cli.rs` covers console/sidecar round trips.
+
 ### BIN-011 — Register dependency navigation
 
 - **Severity:** Medium
@@ -305,6 +442,23 @@ capabilities considerably more useful.
 - Verify branch merges are represented correctly.
 - Verify register aliases and architecture-specific register widths are
   handled.
+
+**Status: implemented.** `inst-analysis`'s reaching-definition pass now records
+the definitions overwritten by each write (including definitions arriving on
+multiple CFG paths), and `src/dependencies.rs` builds per-instruction snapshots
+of backward reaching definitions, forward uses and overwritten definitions.
+Queries use canonical `RegisterKey`s, so x86 `rax/eax/ax/al/ah` and AArch64
+`wN/xN` aliases share a dependency chain while displaying the register
+spelling at each site; branch merges are marked on each link. The bottom-dock
+**Register Dependencies** panel (File menu / top-bar **Deps**) tracks the active
+disassembly selection, supports an optional register filter, shows backward,
+forward and overwritten groups, and clicking a row navigates to that
+instruction. The disassembly listing highlights related and overwritten rows
+with distinct colours. The console `deps [arch] <address> [register]` command
+emits the same snapshot as text or NDJSON. Unit tests in `src/dependencies.rs`
+cover a basic block, cross-block branch merges, overwritten values, x86/AArch64
+aliases and widths; `tests/dependencies_cli.rs` covers console navigation,
+merges and error handling.
 
 ### BIN-012 — Binary comparison
 
@@ -327,6 +481,24 @@ capabilities considerably more useful.
 - Verify corresponding locations remain navigable.
 - Test files of substantially different sizes.
 
+**Status: implemented.** `crates/analysis/src/diff.rs` diffs byte ranges with
+prefix/suffix trimming and a bounded Myers search (falling back to one
+replacement hunk beyond the edit-distance bound), and `translate_offset` maps
+locations across equal regions and changed hunks. `src/compare.rs` compares
+whole documents, matches sections by name, classifies them as
+identical/modified/added/removed and translates file offsets between both
+sides. The console `compare <other-file>` command (`diff` alias) emits the
+summary, section statuses, changed ranges and offset pairs as text or NDJSON.
+The bottom-dock **Binary Compare** panel (File menu / top-bar **Compare**)
+lists sections and changes; clicking an offset on either side reveals that
+range in the corresponding document's hex view, opening the comparison file in
+its own workspace when necessary. Function/instruction-sequence comparison
+remains available through `inst-analysis::compare::compare_sequences` for later
+workflow integration. Unit tests cover identical inputs, insert/delete/replace
+hunks, nonzero section bases, offset translation and bounded fallback;
+`tests/compare_cli.rs` covers identical files, inserted/deleted regions,
+modified executable sections, large size differences and error handling.
+
 ### BIN-013 — Instruction and value search
 
 - **Severity:** Low–medium
@@ -346,6 +518,21 @@ capabilities considerably more useful.
 - Match instruction sequences across different instruction lengths.
 - Verify results navigate to the correct instruction.
 - Test large files without blocking the UI.
+
+**Status: implemented.** `src/instruction_search.rs` searches decoded
+common-model `inst-model` instructions: immediate operands (with optional
+width), instruction sequences (wildcards allowed), register reads/writes
+including partial-register aliases via register families, and direct
+branch/call targets. Optional `reads:`/`writes:` filters combine with any
+pattern. The console `isearch [arch] <query>` command (`imm`, `seq`, `reg`,
+`target`, `--json` NDJSON) and the bottom-dock **Code Search** panel (File menu
+/ top-bar **Search**) share the same engine; results open/focus disassembly at
+the exact instruction. Sections are capped to a bounded prefix and decoding
+runs on the GPUI background executor with generation-based cancellation, so
+large files do not block the UI. Unit tests cover all supported architectures,
+variable-length x86 sequences, register effects, branch/call targets, result
+limits and malformed bytes; `tests/instruction_search_cli.rs` covers the
+console and NDJSON output.
 
 ## Milestone 4: Distinctive reverse-engineering features
 

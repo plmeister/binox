@@ -14,6 +14,9 @@ pub struct DefSite {
     pub instruction: usize,
     pub register: Register,
     pub key: RegisterKey,
+    /// Definition ids that this write overwrites without an intervening use
+    /// (including definitions arriving on multiple CFG paths).
+    pub overwritten: Vec<usize>,
 }
 
 /// A register use together with every definition that can reach it.
@@ -141,6 +144,7 @@ pub fn analyze_dataflow_with_cfg(instructions: &[Instruction], cfg: &Cfg) -> Dat
                 instruction: instruction_index,
                 register: register.clone(),
                 key,
+                overwritten: Vec::new(),
             });
             defs.push((key, def_id));
         }
@@ -187,6 +191,9 @@ pub fn analyze_dataflow_with_cfg(instructions: &[Instruction], cfg: &Cfg) -> Dat
                 });
             }
             for (key, def_id) in &facts[index].defs {
+                definitions[*def_id].overwritten = state
+                    .get(key)
+                    .map_or_else(Vec::new, |defs| defs.iter().copied().collect());
                 let mut set = BTreeSet::new();
                 set.insert(*def_id);
                 state.insert(*key, set);
@@ -315,5 +322,28 @@ mod tests {
             .find(|site| site.instruction == 3)
             .expect("add uses rax");
         assert_eq!(add_use.reaching_definitions, vec![0, 1]);
+        // The redefinition inside the branch overwrites the initial value on
+        // that path only.
+        let inner_def = flow
+            .definitions
+            .iter()
+            .position(|def| def.instruction == 2)
+            .expect("branch body defines rax");
+        assert_eq!(flow.definitions[inner_def].overwritten, vec![0]);
+        assert!(flow.definitions[0].overwritten.is_empty());
+    }
+
+    #[test]
+    fn overwritten_definitions_are_recorded_for_partial_aliases() {
+        let rax = reg(0, 64);
+        let eax = Register::new(InstructionSet::X86_64, RegisterClass::GeneralPurpose, 0, 32)
+            .partial(0, 32, 0);
+        let instructions = vec![
+            role(insn(0x1000, "mov"), rax, OperandAccess::WRITE),
+            role(insn(0x1002, "mov"), eax, OperandAccess::WRITE),
+        ];
+        let flow = analyze_dataflow(&instructions);
+        assert_eq!(flow.definitions.len(), 2);
+        assert_eq!(flow.definitions[1].overwritten, vec![0]);
     }
 }

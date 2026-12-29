@@ -341,15 +341,60 @@ pub struct MetadataRef {
 }
 
 /// A branch or call target.
+///
+/// `Relative` is a signed displacement from the **end** of the instruction
+/// (the next instruction address). Architectures whose branch base is the
+/// instruction address or an architecturally biased PC (for example ARM's
+/// `PC+8`, Thumb's `PC+4` and AArch64's current PC) have their decoders emit
+/// an absolute [`Target::Direct`] address instead. Analysis code resolves
+/// every target through [`Target::resolve`] or
+/// [`Instruction::resolved_target`] so direct and relative forms behave
+/// identically and no consumer re-implements the offset rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Direct(Address),
-    /// Relative displacement from the instruction address (bytes/bytecode).
+    /// Signed displacement from the end of the instruction (bytes/bytecode).
     Relative(i64),
     /// Register/stack/media indirect target; the full expression lives in an
     /// operand if present.
     Indirect,
     Unknown,
+}
+
+fn offset_address(address: Address, delta: i64) -> Option<Address> {
+    match address {
+        Address::Virtual(value) | Address::FileOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(|value| match address {
+                Address::Virtual(_) => Address::Virtual(value),
+                _ => Address::FileOffset(value),
+            })
+        }
+        Address::MethodOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u32::try_from(result).ok().map(Address::MethodOffset)
+        }
+    }
+}
+
+impl Target {
+    /// Resolve this target to an absolute address in the instruction's address
+    /// space. `Relative` is applied to the end of the instruction
+    /// (`instruction_address + instruction_size`).
+    pub fn resolve(self, instruction_address: Address, instruction_size: u8) -> Option<Address> {
+        match self {
+            Self::Direct(address) => Some(address),
+            Self::Relative(displacement) => offset_address(
+                instruction_address,
+                i64::from(instruction_size).checked_add(displacement)?,
+            ),
+            Self::Indirect | Self::Unknown => None,
+        }
+    }
+
+    pub fn is_direct(self) -> bool {
+        matches!(self, Self::Direct(_) | Self::Relative(_))
+    }
 }
 
 /// Operand variants shared by native and managed instruction sets.
@@ -618,7 +663,7 @@ impl Default for X86Extension {
 }
 
 /// ARM / AArch64 condition code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArmCondition {
     Eq,
     Ne,
@@ -637,6 +682,179 @@ pub enum ArmCondition {
     Al,
     Nv,
     Custom(u8),
+}
+
+impl ArmCondition {
+    /// Four-bit architectural condition encoding.
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Cs => 2,
+            Self::Cc => 3,
+            Self::Mi => 4,
+            Self::Pl => 5,
+            Self::Vs => 6,
+            Self::Vc => 7,
+            Self::Hi => 8,
+            Self::Ls => 9,
+            Self::Ge => 10,
+            Self::Lt => 11,
+            Self::Gt => 12,
+            Self::Le => 13,
+            Self::Al => 14,
+            Self::Nv => 15,
+            Self::Custom(value) => value & 0x0f,
+        }
+    }
+
+    /// Decode a four-bit architectural condition encoding.
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0x0f {
+            0 => Self::Eq,
+            1 => Self::Ne,
+            2 => Self::Cs,
+            3 => Self::Cc,
+            4 => Self::Mi,
+            5 => Self::Pl,
+            6 => Self::Vs,
+            7 => Self::Vc,
+            8 => Self::Hi,
+            9 => Self::Ls,
+            10 => Self::Ge,
+            11 => Self::Lt,
+            12 => Self::Gt,
+            13 => Self::Le,
+            14 => Self::Al,
+            value => Self::Custom(value),
+        }
+    }
+}
+
+/// Execution state for architectures whose instruction set can switch modes
+/// (ARM and Thumb interworking). Other architectures leave this `Unknown`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionState {
+    #[default]
+    Unknown,
+    Arm,
+    Thumb,
+}
+
+impl ExecutionState {
+    pub const fn from_iset(iset: InstructionSet) -> Self {
+        match iset {
+            InstructionSet::Arm => Self::Arm,
+            InstructionSet::Thumb => Self::Thumb,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn is_arm_family(self) -> bool {
+        matches!(self, Self::Arm | Self::Thumb)
+    }
+}
+
+/// ARM/Thumb IT (If-Then) execution state. The condition and low four bits
+/// correspond to the architectural ITSTATE accumulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ItState {
+    pub condition: ArmCondition,
+    /// Four-bit ITSTATE mask. The lowest set bit marks the end of the block.
+    pub mask: u8,
+}
+
+impl ItState {
+    pub const fn new(condition: ArmCondition, mask: u8) -> Self {
+        Self {
+            condition,
+            mask: mask & 0x0f,
+        }
+    }
+
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & 0x0f == 0 {
+            None
+        } else {
+            Some(Self {
+                condition: ArmCondition::from_bits(bits >> 4),
+                mask: bits & 0x0f,
+            })
+        }
+    }
+
+    pub const fn bits(self) -> u8 {
+        (self.condition.bits() << 4) | (self.mask & 0x0f)
+    }
+
+    /// Advance the ITSTATE accumulator as ARM `ITAdvance` does. Returns
+    /// `None` once the block has ended.
+    pub const fn advance(self) -> Option<Self> {
+        let bits = self.bits();
+        if bits & 0b111 == 0 {
+            None
+        } else {
+            Self::from_bits((bits & 0xe0) | ((bits << 1) & 0x1f))
+        }
+    }
+
+    pub const fn is_last(self) -> bool {
+        self.mask == 0b1000
+    }
+}
+
+/// How an instruction determines the execution state of its control-flow
+/// target. Decoders emit this common-model fact so analysis never needs to
+/// inspect instruction mnemonics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecutionStateTransition {
+    /// The target remains in the current execution state.
+    #[default]
+    None,
+    /// The target is always decoded in the named state (for example BLX
+    /// immediate from ARM to Thumb or Thumb to ARM).
+    SwitchTo(ExecutionState),
+    /// The target state is selected by bit 0 of the target address (BX/BLX
+    /// register and other interworking branches: 0 = ARM, 1 = Thumb).
+    Interworking,
+    /// Return to the caller's execution state; when a target address is known
+    /// bit 0 selects ARM/Thumb exactly like interworking.
+    Return,
+}
+
+impl ExecutionStateTransition {
+    /// Execution state for a target at `target` entered from `current`.
+    pub fn target_state(
+        self,
+        current: ExecutionState,
+        target: Option<u64>,
+    ) -> ExecutionState {
+        match self {
+            Self::None => current,
+            Self::SwitchTo(state) => state,
+            Self::Interworking | Self::Return => match target {
+                Some(address) if address & 1 != 0 => ExecutionState::Thumb,
+                Some(_) => ExecutionState::Arm,
+                None => ExecutionState::Unknown,
+            },
+        }
+    }
+
+    /// Strip interworking address tag bits from a resolved target address.
+    pub const fn normalize_target(self, target: u64) -> u64 {
+        match self {
+            Self::Interworking | Self::Return => target & !1,
+            Self::None | Self::SwitchTo(_) => target,
+        }
+    }
+}
+
+/// Address plus decoded execution state used by analysis locations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AnalysisLocation {
+    pub address: Address,
+    pub execution_state: ExecutionState,
+    pub it_state: Option<ItState>,
 }
 
 /// SIMD vector arrangement / lane metadata.
@@ -726,6 +944,31 @@ pub enum ArchExtension {
     },
 }
 
+/// Data operation performed by an instruction, derived by the decoder from
+/// its native opcode/encoding rather than from rendered mnemonic text. Analysis
+/// uses this to track pointer arithmetic and address formation without
+/// architecture-specific string checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DataOperation {
+    /// Not a recognised data-flow operation (control flow, compare, unknown).
+    #[default]
+    Unknown,
+    /// Copy a value or load from memory into a destination.
+    Move,
+    /// Compute an effective address without accessing memory (`lea`, `adr`).
+    AddressOf,
+    /// Integer/pointer addition.
+    Add,
+    /// Integer/pointer subtraction.
+    Subtract,
+    /// Integer/pointer multiplication or scaling.
+    Multiply,
+    /// Logical/bitwise operation.
+    Bitwise,
+    /// Shift or rotate operation.
+    Shift,
+}
+
 /// Decoded instruction in the common model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
@@ -747,6 +990,17 @@ pub struct Instruction {
     pub encoding: Encoding,
     /// Optional decoder-specific extension data. Empty for most instructions.
     pub extensions: Vec<ArchExtension>,
+    /// Execution state (ARM/Thumb) in which this instruction was decoded.
+    pub execution_state: ExecutionState,
+    /// IT-block state applying to this instruction, when inside an IT block.
+    pub it_state: Option<ItState>,
+    /// IT-block state established by this instruction for its successors.
+    pub it_state_set: Option<ItState>,
+    /// Effect of this instruction's control flow on the target execution state.
+    pub state_transition: ExecutionStateTransition,
+    /// Decoder-derived data-flow operation (move, address formation,
+    /// arithmetic). Analysis uses this instead of inspecting mnemonics.
+    pub operation: DataOperation,
 }
 
 impl Instruction {
@@ -768,6 +1022,11 @@ impl Instruction {
             control_flow: ControlFlow::Sequential,
             encoding: Encoding::new(encoding_offset, size),
             extensions: Vec::new(),
+            execution_state: ExecutionState::Unknown,
+            it_state: None,
+            it_state_set: None,
+            state_transition: ExecutionStateTransition::None,
+            operation: DataOperation::Unknown,
         }
     }
 
@@ -791,6 +1050,49 @@ impl Instruction {
         self
     }
 
+    pub fn with_execution_state(mut self, state: ExecutionState) -> Self {
+        self.execution_state = state;
+        self
+    }
+
+    pub fn with_it_state(mut self, state: Option<ItState>) -> Self {
+        self.it_state = state;
+        self
+    }
+
+    pub fn with_it_state_set(mut self, state: Option<ItState>) -> Self {
+        self.it_state_set = state;
+        self
+    }
+
+    pub fn with_state_transition(mut self, transition: ExecutionStateTransition) -> Self {
+        self.state_transition = transition;
+        self
+    }
+
+    pub fn with_operation(mut self, operation: DataOperation) -> Self {
+        self.operation = operation;
+        self
+    }
+
+    /// Execution state of the next sequential instruction, including IT
+    /// accumulator advance.
+    pub fn it_state_after(&self) -> Option<ItState> {
+        if let Some(set) = self.it_state_set {
+            return Some(set);
+        }
+        self.it_state.and_then(ItState::advance)
+    }
+
+    /// Analysis location describing this instruction's address and state.
+    pub fn location(&self) -> AnalysisLocation {
+        AnalysisLocation {
+            address: self.address,
+            execution_state: self.execution_state,
+            it_state: self.it_state,
+        }
+    }
+
     /// Borrow the original instruction bytes from the decoder's source buffer.
     pub fn raw_bytes<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
         self.encoding.bytes.bytes(source)
@@ -802,6 +1104,13 @@ impl Instruction {
 
     pub fn is_conditional(&self) -> bool {
         self.control_flow.is_conditional()
+    }
+
+    /// Resolve a control-flow or operand target against this instruction's
+    /// address and encoded length. The single canonical target-resolution
+    /// entry point used by analysis, listings and cross-references.
+    pub fn resolved_target(&self, target: Target) -> Option<Address> {
+        target.resolve(self.address, self.size)
     }
 
     pub fn reads_memory(&self) -> bool {
@@ -1492,4 +1801,24 @@ mod tests {
         let mem_effects = memory_effects(&push);
         assert_eq!(mem_effects.writes.len(), 1);
     }
+    #[test]
+    fn relative_targets_resolve_from_instruction_end() {
+        use crate::{Address, Target};
+        // Forward and backward relative branches with different lengths.
+        assert_eq!(Target::Relative(3).resolve(Address::Virtual(0x1000), 2), Some(Address::Virtual(0x1005)));
+        assert_eq!(Target::Relative(-2).resolve(Address::Virtual(0x1000), 2), Some(Address::Virtual(0x1000)));
+        assert_eq!(Target::Relative(-8).resolve(Address::Virtual(0x1000), 4), Some(Address::Virtual(0xFFC)));
+        assert_eq!(Target::Relative(0).resolve(Address::FileOffset(0x20), 5), Some(Address::FileOffset(0x25)));
+        assert_eq!(Target::Relative(4).resolve(Address::MethodOffset(0x10), 2), Some(Address::MethodOffset(0x16)));
+        assert_eq!(Target::Relative(-0x20).resolve(Address::MethodOffset(0x10), 1), None);
+        assert_eq!(Target::Direct(Address::Virtual(0x2000)).resolve(Address::Virtual(0x1000), 7), Some(Address::Virtual(0x2000)));
+        assert_eq!(Target::Indirect.resolve(Address::Virtual(0x1000), 7), None);
+        let mut insn = Instruction::new(Address::Virtual(0x1000), 5, InstructionSet::X86_64, "jmp", 0);
+        insn.control_flow = ControlFlow::Branch {
+            target: Target::Relative(0x20),
+            condition: Condition::Always,
+        };
+        assert_eq!(insn.resolved_target(Target::Relative(0x20)), Some(Address::Virtual(0x1025)));
+    }
+
 }

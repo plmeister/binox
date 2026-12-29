@@ -255,10 +255,28 @@ pub fn disassemble(
             rep: insn.has_rep_prefix(),
             repne: insn.has_repne_prefix(),
         }));
+        model.operation = classify_operation(&mnemonic);
         set_syntax(&mut model, text);
         out.push(model);
     }
     Ok(out)
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    match mnemonic {
+        "mov" | "movabs" | "movzx" | "movsx" | "movsxd" | "bswap" => DataOperation::Move,
+        "lea" => DataOperation::AddressOf,
+        "add" | "adc" | "inc" | "xadd" => DataOperation::Add,
+        "sub" | "sbb" | "dec" => DataOperation::Subtract,
+        "mul" | "imul" => DataOperation::Multiply,
+        "and" | "or" | "xor" | "not" | "neg" | "bt" | "bts" | "btr" | "btc" => {
+            DataOperation::Bitwise
+        }
+        "shl" | "sal" | "shr" | "sar" | "rol" | "ror" | "rcl" | "rcr" | "shld" | "shrd" => {
+            DataOperation::Shift
+        }
+        _ => DataOperation::Unknown,
+    }
 }
 
 fn insn_bytes<'a>(insn: &iced_x86::Instruction, source: &'a [u8], offset: usize) -> &'a [u8] {

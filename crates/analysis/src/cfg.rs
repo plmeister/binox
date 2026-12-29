@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use inst_model::analysis::flow_effects;
-use inst_model::{Address, ControlFlow, Instruction, Target};
+use inst_model::{
+    Address, ControlFlow, ExecutionState, Instruction, ItState, Target,
+};
 
 pub type BlockId = usize;
 
@@ -22,6 +24,10 @@ pub struct BasicBlock {
     /// True when the block ends in an indirect branch whose targets are not
     /// statically enumerable.
     pub has_indirect_successor: bool,
+    /// Execution state (ARM/Thumb) of the block's first instruction.
+    pub execution_state: ExecutionState,
+    /// IT-block state applying to the block's first instruction, if any.
+    pub it_state: Option<ItState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +41,8 @@ pub struct Edge {
     pub from: BlockId,
     pub to: BlockId,
     pub kind: EdgeKind,
+    /// Execution state of the target block (supports mixed ARM/Thumb CFGs).
+    pub target_state: ExecutionState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,13 +60,22 @@ pub struct Cfg {
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<Edge>,
     pub calls: Vec<CallSite>,
-    address_to_block: BTreeMap<Address, BlockId>,
+    address_to_block: BTreeMap<(Address, ExecutionState), BlockId>,
 }
 
 impl Cfg {
-    /// Block containing the instruction at `address`.
+    /// Block containing the instruction at `address` (the first state, when
+    /// overlapping alternatives share an address).
     pub fn block_for_address(&self, address: Address) -> Option<BlockId> {
-        self.address_to_block.get(&address).copied()
+        self.address_to_block
+            .iter()
+            .find(|((candidate, _), _)| *candidate == address)
+            .map(|(_, block)| *block)
+    }
+
+    /// Block containing the instruction at an exact address and state.
+    pub fn block_for_location(&self, address: Address, state: ExecutionState) -> Option<BlockId> {
+        self.address_to_block.get(&(address, state)).copied()
     }
 
     pub fn successors(&self, block: BlockId) -> &[BlockId] {
@@ -76,6 +93,13 @@ impl Cfg {
     pub fn edges_of(&self, block: BlockId) -> impl Iterator<Item = &Edge> {
         self.edges.iter().filter(move |edge| edge.from == block)
     }
+
+    /// Execution state of the block containing `address`.
+    pub fn state_at(&self, address: Address) -> Option<ExecutionState> {
+        self.block_for_address(address)
+            .and_then(|block| self.blocks.get(block))
+            .map(|block| block.execution_state)
+    }
 }
 
 fn is_block_terminator(control_flow: &ControlFlow) -> bool {
@@ -89,27 +113,46 @@ fn is_block_terminator(control_flow: &ControlFlow) -> bool {
     )
 }
 
-fn offset_address(address: Address, delta: i64) -> Option<Address> {
-    let apply = |value: u64| -> Option<u64> {
-        let result = (value as i128).checked_add(delta as i128)?;
-        u64::try_from(result).ok()
-    };
+fn resolve_target(instruction: &Instruction, target: Target) -> Option<Address> {
+    instruction.resolved_target(target)
+}
+
+fn address_with_value(address: Address, value: u64) -> Option<Address> {
     match address {
-        Address::Virtual(value) => apply(value).map(Address::Virtual),
-        Address::FileOffset(value) => apply(value).map(Address::FileOffset),
+        Address::Virtual(_) => Some(Address::Virtual(value)),
+        Address::FileOffset(_) => Some(Address::FileOffset(value)),
+        Address::MethodOffset(_) => u32::try_from(value).ok().map(Address::MethodOffset),
+    }
+}
+
+fn resolve_state_target(
+    instruction: &Instruction,
+    target: Target,
+) -> Option<(Address, ExecutionState)> {
+    let address = resolve_target(instruction, target)?;
+    let raw = address_value(address);
+    let transition = instruction.state_transition;
+    let state = transition.target_state(instruction.execution_state, Some(raw));
+    let normalized = transition.normalize_target(raw);
+    let address = address_with_value(address, normalized)?;
+    Some((address, state))
+}
+
+fn offset_address(address: Address, delta: i64) -> Option<Address> {
+    match address {
+        Address::Virtual(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(Address::Virtual)
+        }
+        Address::FileOffset(value) => {
+            let result = (value as i128).checked_add(delta as i128)?;
+            u64::try_from(result).ok().map(Address::FileOffset)
+        }
         Address::MethodOffset(value) => {
             let result = (value as i128).checked_add(delta as i128)?;
             let result = u32::try_from(result).ok()?;
             Some(Address::MethodOffset(result))
         }
-    }
-}
-
-fn resolve_target(instruction: &Instruction, target: Target) -> Option<Address> {
-    match target {
-        Target::Direct(address) => Some(address),
-        Target::Relative(displacement) => offset_address(instruction.address, displacement),
-        Target::Indirect | Target::Unknown => None,
     }
 }
 
@@ -130,14 +173,33 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
         return Cfg::default();
     }
 
-    let address_to_index: BTreeMap<Address, usize> = instructions
-        .iter()
-        .enumerate()
-        .map(|(index, instruction)| (instruction.address, index))
-        .collect();
+    let mut address_to_index: BTreeMap<(Address, ExecutionState), usize> = BTreeMap::new();
+    let mut address_fallback: BTreeMap<Address, usize> = BTreeMap::new();
+    for (index, instruction) in instructions.iter().enumerate() {
+        address_to_index
+            .entry((instruction.address, instruction.execution_state))
+            .or_insert(index);
+        address_fallback.entry(instruction.address).or_insert(index);
+    }
+    let target_index = |address: Address, state: ExecutionState| -> Option<usize> {
+        address_to_index
+            .get(&(address, state))
+            .copied()
+            .or_else(|| address_fallback.get(&address).copied())
+    };
 
     let mut leaders = BTreeSet::new();
     leaders.insert(0);
+    for index in 1..instructions.len() {
+        let previous = &instructions[index - 1];
+        let current = &instructions[index];
+        // A state or IT-block boundary always starts a new basic block.
+        if current.execution_state != previous.execution_state
+            || current.it_state != previous.it_state
+        {
+            leaders.insert(index);
+        }
+    }
     for (index, instruction) in instructions.iter().enumerate() {
         let flow = flow_effects(instruction);
         if is_block_terminator(&instruction.control_flow) && index + 1 < instructions.len() {
@@ -147,8 +209,8 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
             && !flow.is_call
         {
             for target in flow.branch_targets {
-                if let Some(address) = resolve_target(instruction, target)
-                    && let Some(&target_index) = address_to_index.get(&address)
+                if let Some((address, state)) = resolve_state_target(instruction, target)
+                    && let Some(target_index) = target_index(address, state)
                 {
                     leaders.insert(target_index);
                 }
@@ -181,7 +243,9 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
             *slot = block_id;
         }
         for instruction in &instructions[range.clone()] {
-            address_to_block.insert(instruction.address, block_id);
+            address_to_block
+                .entry((instruction.address, instruction.execution_state))
+                .or_insert(block_id);
         }
 
         blocks.push(BasicBlock {
@@ -192,6 +256,8 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
             successors: Vec::new(),
             predecessors: Vec::new(),
             has_indirect_successor: false,
+            execution_state: first.execution_state,
+            it_state: first.it_state,
         });
     }
 
@@ -205,8 +271,19 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
         }
         let block_id = instruction_to_block[instruction_index];
         for target in flow.branch_targets {
-            let target_block = resolve_target(instruction, target)
-                .and_then(|address| address_to_block.get(&address).copied());
+            let target_block = resolve_state_target(instruction, target).and_then(
+                |(address, state)| {
+                    address_to_block
+                        .get(&(address, state))
+                        .copied()
+                        .or_else(|| {
+                            address_to_block
+                                .iter()
+                                .find(|((candidate, _), _)| *candidate == address)
+                                .map(|(_, block)| *block)
+                        })
+                },
+            );
             calls.push(CallSite {
                 block: block_id,
                 address: instruction.address,
@@ -217,12 +294,19 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
     }
 
     let mut edges = Vec::new();
+    let block_states: Vec<ExecutionState> =
+        blocks.iter().map(|block| block.execution_state).collect();
     let mut record_edge = |from: BlockId, to: BlockId, kind: EdgeKind| {
         if !edges
             .iter()
             .any(|edge: &Edge| edge.from == from && edge.to == to && edge.kind == kind)
         {
-            edges.push(Edge { from, to, kind });
+            edges.push(Edge {
+                from,
+                to,
+                kind,
+                target_state: block_states.get(to).copied().unwrap_or_default(),
+            });
         }
     };
 
@@ -250,8 +334,16 @@ pub fn build_cfg(instructions: &[Instruction]) -> Cfg {
             blocks[block_id].has_indirect_successor = true;
         }
         for target in flow.branch_targets {
-            if let Some(address) = resolve_target(instruction, target)
-                && let Some(&to) = address_to_block.get(&address)
+            if let Some((address, state)) = resolve_state_target(instruction, target)
+                && let Some(to) = address_to_block
+                    .get(&(address, state))
+                    .copied()
+                    .or_else(|| {
+                        address_to_block
+                            .iter()
+                            .find(|((candidate, _), _)| *candidate == address)
+                            .map(|(_, block)| *block)
+                    })
             {
                 record_edge(block_id, to, EdgeKind::Branch);
             }
@@ -472,5 +564,128 @@ mod tests {
         // No intra-function edges cross call boundaries.
         assert_eq!(cfgs[0].edges.len(), 0);
         assert_eq!(cfgs[1].edges.len(), 0);
+    }
+    #[test]
+    fn relative_targets_resolve_from_instruction_end_and_match_direct() {
+        use inst_model::{Address, InstructionSet, Target};
+        let relative = Instruction::new(Address::Virtual(0x1000), 2, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(3),
+                condition: Condition::Always,
+            });
+        let direct = Instruction::new(Address::Virtual(0x1002), 2, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Direct(Address::Virtual(0x1005)),
+                condition: Condition::Always,
+            });
+        let target = insn(0x1005, 1, ControlFlow::Return);
+        let cfg_rel = build_cfg(&[relative, target.clone()]);
+        let cfg_direct = build_cfg(&[direct, target]);
+        assert_eq!(cfg_rel.blocks.len(), 2);
+        assert_eq!(cfg_rel.blocks[0].successors, vec![1]);
+        assert_eq!(cfg_rel.edges, cfg_direct.edges);
+        assert_eq!(cfg_rel.blocks[0].successors, cfg_direct.blocks[0].successors);
+
+        // Backward branch relative to the end of a longer instruction.
+        let back = Instruction::new(Address::Virtual(0x1005), 5, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(-0x0A),
+                condition: Condition::Always,
+            });
+        let head = insn(0x1000, 1, ControlFlow::Sequential);
+        let cfg = build_cfg(&[head, back]);
+        assert_eq!(cfg.blocks.len(), 1);
+        assert_eq!(cfg.blocks[0].successors, vec![0]);
+
+        let call = Instruction::new(Address::Virtual(0x2000), 3, InstructionSet::X86_64, "call", 0)
+            .with_control_flow(ControlFlow::Call {
+                target: Target::Relative(0x0D),
+            });
+        let callee = insn(0x2010, 1, ControlFlow::Return);
+        let cfg = build_cfg(&[call, callee]);
+        assert_eq!(cfg.calls.len(), 1);
+        assert_eq!(cfg.calls[0].target_block, Some(0));
+    }
+
+    #[test]
+    fn splits_blocks_on_execution_state_and_records_edge_target_state() {
+        use inst_model::{ExecutionState, ExecutionStateTransition};
+        let arm_branch = Instruction::new(
+            Address::Virtual(0x1000),
+            4,
+            InstructionSet::Arm,
+            "blx",
+            0,
+        )
+        .with_execution_state(ExecutionState::Arm)
+        .with_state_transition(ExecutionStateTransition::SwitchTo(ExecutionState::Thumb))
+        .with_control_flow(ControlFlow::Branch {
+            target: Target::Direct(Address::Virtual(0x2000)),
+            condition: Condition::Always,
+        });
+        let thumb_target = Instruction::new(
+            Address::Virtual(0x2000),
+            2,
+            InstructionSet::Thumb,
+            "bx",
+            0,
+        )
+        .with_execution_state(ExecutionState::Thumb)
+        .with_control_flow(ControlFlow::Return);
+        let cfg = build_cfg(&[arm_branch.clone(), thumb_target.clone()]);
+        assert_eq!(cfg.blocks.len(), 2);
+        assert_eq!(cfg.blocks[0].execution_state, ExecutionState::Arm);
+        assert_eq!(cfg.blocks[1].execution_state, ExecutionState::Thumb);
+        assert_eq!(cfg.blocks[0].successors, vec![1]);
+        assert_eq!(cfg.edges.len(), 1);
+        assert_eq!(cfg.edges[0].target_state, ExecutionState::Thumb);
+
+        // Adjacent instructions with different states always split blocks.
+        let mut next_thumb = thumb_target;
+        next_thumb.address = Address::Virtual(0x1004);
+        let cfg = build_cfg(&[arm_branch, next_thumb]);
+        assert_eq!(cfg.blocks.len(), 2);
+        assert_eq!(cfg.blocks[0].execution_state, ExecutionState::Arm);
+        assert_eq!(cfg.blocks[1].execution_state, ExecutionState::Thumb);
+    }
+
+    #[test]
+    fn splits_blocks_across_thumb_it_state_changes() {
+        use inst_model::{ArmCondition, ExecutionState, ItState};
+        let it = ItState::new(ArmCondition::Eq, 0b1000);
+        let it_insn = Instruction::new(
+            Address::Virtual(0x1000),
+            2,
+            InstructionSet::Thumb,
+            "it",
+            0,
+        )
+        .with_execution_state(ExecutionState::Thumb)
+        .with_it_state_set(Some(it));
+        let conditional = Instruction::new(
+            Address::Virtual(0x1002),
+            2,
+            InstructionSet::Thumb,
+            "movs",
+            2,
+        )
+        .with_execution_state(ExecutionState::Thumb)
+        .with_it_state(Some(it));
+        let outside = Instruction::new(
+            Address::Virtual(0x1004),
+            2,
+            InstructionSet::Thumb,
+            "bx",
+            4,
+        )
+        .with_execution_state(ExecutionState::Thumb)
+        .with_control_flow(ControlFlow::Return);
+        let cfg = build_cfg(&[it_insn, conditional, outside]);
+        assert_eq!(cfg.blocks.len(), 3);
+        assert_eq!(cfg.blocks[0].it_state, None);
+        assert_eq!(cfg.blocks[1].it_state, Some(it));
+        assert_eq!(cfg.blocks[2].it_state, None);
+        assert_eq!(cfg.blocks[0].successors, vec![1]);
+        assert_eq!(cfg.blocks[1].successors, vec![2]);
     }
 }

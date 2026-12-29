@@ -32,6 +32,44 @@ pub enum BinaryFormat {
     NativePdb,
 }
 
+/// Result of trying to detect and parse a container format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetectionStatus {
+    /// A supported container parsed successfully.
+    Recognized(BinaryFormat),
+    /// Valid or unknown data that Binox does not recognise as a supported
+    /// binary container; raw inspection remains available.
+    Unsupported,
+    /// The file matched a supported container's signature but parsing failed.
+    Malformed(String),
+}
+
+impl DetectionStatus {
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, DetectionStatus::Malformed(_))
+    }
+
+    pub fn is_recognized(&self) -> bool {
+        matches!(self, DetectionStatus::Recognized(_))
+    }
+
+    /// Human-readable status suitable for status bars and console output.
+    pub fn message(&self) -> String {
+        match self {
+            DetectionStatus::Recognized(format) => {
+                format!("Recognised {}", format.label())
+            }
+            DetectionStatus::Unsupported => {
+                "Unsupported format (not a recognised binary container); showing raw bytes"
+                    .to_string()
+            }
+            DetectionStatus::Malformed(reason) => {
+                format!("Malformed binary: {reason}; showing raw bytes")
+            }
+        }
+    }
+}
+
 impl BinaryFormat {
     pub fn label(self) -> &'static str {
         match self {
@@ -372,12 +410,22 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
+    parse_file_with_macho_slice(len, read, None)
+}
+
+/// Like [`parse_file`], optionally selecting a zero-based slice of a Mach-O
+/// universal binary (`None` uses the first slice).
+pub fn parse_file_with_macho_slice(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    macho_slice: Option<usize>,
+) -> Result<Option<BinaryInfo>, String> {
     let head = read(0, len.min(64) as usize);
     if head.starts_with(b"\x7fELF") {
         return elf::parse_file(len, read);
     }
     if macho::looks_like_macho(&head) {
-        return macho::parse_file(len, read);
+        return macho::parse_file_with_slice(len, read, macho_slice.unwrap_or(0));
     }
     if java::looks_like_class(&head) {
         return java::parse_file(len, read);
@@ -386,9 +434,9 @@ pub fn parse_file(
         return wasm::parse_file(len, read);
     }
     if macho::looks_like_fat(&head) {
-        return macho::parse_file(len, read);
+        return macho::parse_file_with_slice(len, read, macho_slice.unwrap_or(0));
     }
-    if pe::looks_like_mz(&head) {
+    if head.starts_with(b"MZ") {
         let Some(mut info) = pe::parse_file(len, read)? else {
             return Ok(None);
         };
@@ -501,6 +549,77 @@ mod tests {
     fn unrecognized_files_return_none() {
         assert!(BinaryInfo::parse(b"hello world").unwrap().is_none());
         assert!(BinaryInfo::parse(b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_containers_report_errors_instead_of_falling_back_silently() {
+        // ELF: signature present but header truncated.
+        let err = BinaryInfo::parse(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0")
+            .unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+
+        // ELF: valid ident but section table lies past EOF.
+        let mut elf = vec![0u8; 0x40];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[0x28..0x30].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3C..0x3E].copy_from_slice(&2u16.to_le_bytes());
+        let err = BinaryInfo::parse(&elf).unwrap_err();
+        assert!(err.contains("section header table"), "{err}");
+
+        // PE: MZ prefix but truncated DOS header.
+        let err = BinaryInfo::parse(b"MZ").unwrap_err();
+        assert!(err.contains("MZ") || err.contains("PE"), "{err}");
+        // PE: DOS header with e_lfanew past EOF.
+        let mut pe = vec![0u8; 0x40];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x200u32.to_le_bytes());
+        let err = BinaryInfo::parse(&pe).unwrap_err();
+        assert!(err.contains("PE"), "{err}");
+
+        // Mach-O: magic present but thin header truncated.
+        let err = BinaryInfo::parse(&[0xCF, 0xFA, 0xED, 0xFE, 0, 0]).unwrap_err();
+        assert!(err.contains("Mach-O"), "{err}");
+        // Mach-O universal header truncated.
+        let err = BinaryInfo::parse(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0]).unwrap_err();
+        assert!(err.contains("Mach-O") || err.contains("Java"), "{err}");
+
+        // WASM: magic present but header version missing.
+        let err = BinaryInfo::parse(b"\0asm").unwrap_err();
+        assert!(err.contains("wasm"), "{err}");
+        // WASM: unsupported version is malformed, not silently ignored.
+        let err = BinaryInfo::parse(b"\0asm\x02\0\0\0").unwrap_err();
+        assert!(err.contains("version"), "{err}");
+
+        // Java class file with signature + version but truncated metadata.
+        let mut class = vec![0u8; 8];
+        class[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        class[4..6].copy_from_slice(&0u16.to_be_bytes());
+        class[6..8].copy_from_slice(&52u16.to_be_bytes());
+        let err = BinaryInfo::parse(&class).unwrap_err();
+        assert!(err.contains("Java") || err.contains("class"), "{err}");
+    }
+
+    #[test]
+    fn truncated_magic_inputs_never_panic() {
+        let magics: &[&[u8]] = &[
+            b"\x7fELF",
+            b"MZ",
+            &[0xCF, 0xFA, 0xED, 0xFE],
+            &[0xFE, 0xED, 0xFA, 0xCF],
+            &[0xCA, 0xFE, 0xBA, 0xBE],
+            &[0xCA, 0xFE, 0xBA, 0xBF],
+            b"\0asm",
+        ];
+        for magic in magics {
+            for extra in 0..80usize {
+                let mut bytes = magic.to_vec();
+                bytes.extend(std::iter::repeat_n(0xA5, extra));
+                let _ = BinaryInfo::parse(&bytes);
+            }
+        }
     }
 
     #[test]

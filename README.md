@@ -48,6 +48,29 @@ you actually view or change, not to file size.
     the workspace's document, opened on demand from **File → Navigator Panel**,
     the top-bar **Navigator** button or `Ctrl+B`; click a row to jump the
     workspace to that address. No navigator is created until requested.
+  - **Code Search** (bottom, on demand) — instruction/value search over
+    decoded executable sections: immediates (`imm 0x1234 [width=32]`),
+    instruction sequences (`seq mov eax, 1 | add eax, 2 | ret`, `*` wildcard),
+    register reads/writes (`reg rax write`, `reads:rbx writes:rcx` filters) and
+    branch/call targets (`target 0x401000 call`). Query syntax matches console
+    `isearch`; decoding runs off the UI thread and clicking a result focuses
+    disassembly at that instruction. Open it from **File → Code Search Panel**
+    or the top-bar **Search** button.
+  - **Dependencies** (bottom, on demand) — register def-use navigation for
+    the selected instruction: reaching definitions (backward), reached uses
+    (forward) and overwritten definitions, with branch-merge markers and an
+    optional register filter (`eax`/`rax`, `w0`/`x0`, etc. resolve to the same
+    family). Clicking a row jumps disassembly to that instruction; related
+    rows are highlighted in the listing, with overwritten definitions in a
+    distinct colour. Open it from **File → Register Dependencies Panel** or
+    the top-bar **Deps** button.
+  - **Structures** (bottom, on demand) — user-defined declarative structures
+    parsed at a chosen base offset. Fields show offset, size, type, value and
+    resolved references; clicking a field selects/highlights its byte range in
+    the hex view, and reference fields jump to their resolved target. Open it
+    from **File → Structures Panel**, the top-bar **Structs** button, or console
+    `struct` commands. Definitions are stored in the document's
+    `<file>.binox.json` sidecar.
 - **Search** — hex pattern input such as `DE AD BE EF`, `deadbeef`, or
   `0xDEADBEEF`; searches forward from the cursor/selection and wraps once.
 - **Virtualized rendering** — only visible rows are built per frame; mouse
@@ -61,7 +84,14 @@ you actually view or change, not to file size.
   Disassembly View** in the **File** menu for an independent second view.
   ELF32/64, PE32/PE32+, Mach-O (32/64, thin/FAT), WASM, CLR and JVM class
   metadata are parsed (random-access reads for ELF/PE, so huge files are not
-  loaded); executable sections are listed first. Pick a section and an
+  loaded); executable sections are listed first. ELF program headers supply
+  fallback executable `PT_LOAD` segments for stripped or sectionless binaries,
+  skipping the ELF header so headers are never decoded as code, and map their
+  file offsets to virtual addresses. Mach-O universal binaries expose a
+  **File → Mach-O Slice** menu (and console `slice [list|<index>]`) that lists
+  every architecture slice, switches entry point/symbols/sections to the
+  selected slice, switches compatible disassembly views to its architecture,
+  and keeps section offsets relative to the original universal file. Pick a section and an
   architecture (`x86-16/32/64`, `ARM`, `Thumb`, `ARM64`, `RV32`, `RV64`, `CLR`,
   `JVM`, `WASM`) to decode it through the common `inst-model` instruction
   layer (`inst-decoders`, x86 in Intel syntax). ARM/Thumb renderer aliases are
@@ -74,10 +104,34 @@ you actually view or change, not to file size.
   reference a scanned string show its value inline beside the instruction.
   Non-executable sections can be shown with **All N sections**; plain files
   fall back to a `(raw file)` section. The listing has a vertical scrollbar.
+  The **Disassembly → Interpretations** menu retains competing decodes of the
+  same byte range (for example ARM and Thumb, or different entry points):
+  add the current selection as an interpretation, switch architecture/entry,
+  add another, then cycle between them. Instructions that overlap another
+  interpretation are marked `⇄`; each interpretation keeps its own instruction
+  boundaries and CFG and none overwrite the others.
+- **ARM/Thumb execution-state tracking** — the common model records ARM/Thumb
+  execution state, Thumb IT-block condition/mask state and `BX`/`BLX`
+  interworking transitions on every instruction. Discovery seeds state from
+  ELF `$a`/`$t` mapping symbols, follows `BLX` immediate switches and known
+  register-indirect `BX`/`BLX` targets (bit 0 selects Thumb), decodes targets
+  in the resulting state, and never mixes states when simulating backwards.
+  CFG blocks split at state/IT boundaries and edges carry their target state;
+  the console `disasm` JSON reports `execution_state` and `it_state` per
+  instruction.
+- **Analysis regression fixtures** — `crates/analysis/tests/fixtures` stores
+  small per-architecture byte fixtures (including malformed truncations) and
+  expected snapshots of instructions, targets, CFGs, functions and constants.
+  `cargo test --workspace` runs them without UI code; set
+  `BINOX_BLESS_FIXTURES=1` when intentionally updating snapshots.
 - **CFG graph and architecture-independent analysis** — `inst-analysis`
   derives function boundaries, CFG blocks/edges, call graphs, xrefs, stack
-  depth, categories, constant values, density heatmaps and recursive-descent
-  discovery from common-model facts only. The CFG graph opens in its own tab
+  depth, pointer/memory facts, categories, constant values, density heatmaps
+  and recursive-descent discovery from common-model facts only. Function provenance records the
+  strongest origin (symbol, import, DWARF, entry point, call target, user
+  boundary or heuristic) plus confidence and every competing candidate origin.
+  Relative branch targets resolve through one canonical `Target::resolve` /
+  `Instruction::resolved_target` path. The CFG graph opens in its own tab
   beside the assembly listing, laying out function-level basic blocks as
   cards linked by branch/fallthrough edges, with callers, depth and collapse
   controls in the Disassembly menu. Branch and call snippets name their target
@@ -292,8 +346,15 @@ src/
                    global actions/keybindings, open/save/close routing
   workspace_view.rs — per-workspace `Workspace` entity: top bar and app menus,
                    its own DockArea/DockSkin, views, optional panels, status
-  document.rs    — shared `Document` (buffer, path/name, parsed BinaryInfo)
-                   owned by one workspace and observed by all its views
+  document.rs    — shared `Document` (buffer, path/name, parsed BinaryInfo,
+                   content generation, address-space conversion and shared
+                   selection state) owned by one workspace and observed by all
+                   its views
+  selection.rs   — unified location/selection value model: explicit address
+                   spaces, ranges, multiple highlights and panel source ids
+  interpretations.rs — competing decode interpretations over one byte range,
+                   each with its own architecture, entry point, instructions
+                   and derived CFG
   app_model.rs   — `AppModel`: workspace entries/metadata, active workspace,
                    active panel slots, status, recents, selected disasm arch
   buffer.rs      — DocumentBuffer: mmap + piece table + undo/redo + save + find
@@ -342,7 +403,8 @@ src/
                    file offset); loads/saves the `<file>.binox.json`
                    sidecar atomically
   decode.rs      — data-format decode table (integers + floats) shared by UI/CLI
-  discover.rs    — recursive-descent function discovery adapter
+  discover.rs    — recursive-descent function discovery adapter with
+                   per-root provenance and user-defined function seeds
   source_map.rs  — source file/line lookup shared by DWARF and PDB views
   disasm/        — application dispatch over `inst-decoders` and listing
                    builder (`listing.rs`); architectures in `x86.rs`,
@@ -412,6 +474,13 @@ multiple disassembly views coexist in the center dock and all observe the same
 document, while per-view state (cursor, selection, chosen section, layout)
 stays local.
 
+Every edit advances the document's content generation (undo restores the
+earlier state id), so metadata is re-parsed and disassembly/string panels
+refresh only when content changed. Selection changes bump a separate revision
+and publish explicit address-space locations/ranges through the shared
+`Document`; hex, disassembly and strings views both highlight and navigate
+cross-view selections.
+
 `AppModel` is a shared `Entity` owned by `Binox`. Each `Document` mirrors its
 metadata (name, path, dirty, length, owned bytes) into `AppModel` through the
 owning workspace, and each panel records which panel id is active for its
@@ -442,7 +511,11 @@ binox> quit
 ```
 
 Commands include `open`, `inspect`, `hex`, `disasm <arch> [offset] [count]`,
-`analyze <arch>`, `discover <arch>`, `info`, `symbols [filter]`,
+`analyze <arch>`, `discover <arch>`, `function <address>|clear <address>`,
+`isearch [arch] <imm|seq|reg|target ...>`,
+`deps [arch] <address> [register]`, `compare <other-file>`,
+`struct add <file.json>|list|show <name> [base]|remove <name>|clear`,
+`info`, `symbols [filter]`,
 `imports [filter]`, `dwarf`, `pdb`, `addr`, `rebase <base>|reset`,
 `search text|utf16|utf16le|utf16be|hex|imm|refs ...`,
 `patch <offset> <hex>`, `nop <arch> <offset> [len]`, `save [path]`,
@@ -454,6 +527,150 @@ NDJSON objects, and failures are reported as
 `{"command":...,"ok":false,"error":...}`. Architecture names include
 `x86-16`, `x86-32`, `x86-64`, `arm`, `thumb`, `arm64`, `rv32`, `rv64`,
 `clr`, `jvm` and `wasm`.
+
+### Instruction and value search
+
+`isearch [arch] <query>` (and the **Code Search** panel) searches decoded
+instructions across executable sections (or the whole raw file). Common query
+forms:
+
+- `imm <value> [width=<bits>]` — immediate operand match (`0x`, `0b` or decimal;
+  negative values allowed).
+- `seq <insn> | <insn> | ...` — consecutive instruction sequence; each entry is
+  a mnemonic or normalized `mnemonic operands` text, `*` matches any
+  instruction. Literal numbers are compared canonically so hex/`h` suffixes and
+  decimal spellings are equivalent.
+- `reg <register> [read|write|readwrite]` — register-effects match; partial
+  register aliases (e.g. `eax`/`rax`, `w0`/`x0`) resolve to the same register
+  family.
+- `target <address> [any|call|branch]` — direct branch/call target match.
+- Append `reads:<reg[,reg]>` and/or `writes:<reg[,reg]>` to filter any pattern
+  by register accesses.
+
+`--json` returns an NDJSON report with `arch`, `query`, `count`, `truncated`,
+`instructions_scanned`, `sections_scanned`, `errors`, and `results` entries
+containing `section`, `section_offset`, `address`, `size`, `text` and
+`detail`. Search is bounded (8 MiB per section, 200,000 instructions and 512
+results by default); the panel decodes in the background and discards stale
+results when the document or architecture changes.
+
+### Binary comparison
+
+`compare <other-file>` (alias `diff`) compares the current document with
+another file. `inst-analysis::diff` reports changed byte ranges as `insert`,
+`delete` or `replace` hunks after trimming equal prefixes/suffixes and running
+a bounded Myers search (large differing middles fall back to a single
+replacement hunk). `src/compare.rs` adds matching sections by name, status
+(`identical`/`modified`/`added`/`removed`) and offset translation between both
+sides. `--json` reports `identical`, both file sizes, summary counts, changed
+ranges with both offsets/lengths, and per-section statuses/changes.
+
+The bottom-dock **Binary Compare** panel (File menu / top-bar **Compare**) uses
+the same model. Enter a path and click Compare; click an offset in either the
+first or second column to reveal that range in the document's hex view. The
+second side is opened as its own workspace if it is not already open, keeping
+corresponding locations navigable. Sequence-level semantic comparison over
+common-model instruction facts remains available in
+`inst-analysis::compare::compare_sequences`.
+
+### Memory and pointer analysis
+
+Decoders attest architecture-independent `DataOperation` facts (move, address
+formation, arithmetic, bitwise, shift) on each `inst-model` instruction.
+`inst-analysis::memory` runs a CFG-aware pointer pass over those facts to track
+register pointer values, resolve stack-frame slots and global/static addresses,
+record pointer arithmetic (including scaled base+index formation), and group
+repeated base-relative accesses into probable structure field layouts. Every
+pointer, arithmetic and memory-reference result is labelled `proven`,
+`heuristic` or `unresolved`, so computed PC-relative/stack facts stay distinct
+from raw-immediate guesses. Results are included in `ProgramSummary` and in
+console `analyze` text/JSON output under `memory` (`references`, `pointers`,
+`arithmetic`, `structures`).
+
+### Persistent analysis projects
+
+User annotations live in a sidecar next to the binary (`<file>.binox.json`),
+independent of the binary bytes. The sidecar stores labels, notes, tags,
+user-defined function boundaries, declarative structures and alternative
+decode interpretations (architecture, execution state, entry address, byte
+range and syntax options). Each save records a SHA-256 fingerprint and size of
+the binary; when the project is reopened the fingerprint is verified and the
+saved interpretations are re-decoded from the verified bytes.
+
+If the underlying binary has changed, loading reports a **mismatch** with both
+fingerprints and withholds the stale annotations instead of applying old
+addresses to different bytes. Legacy sidecars created before fingerprints
+still load but are marked **legacy/unverified**. The console `project` command
+prints the sidecar status, fingerprint and stored item counts; `open` also
+reports the project state, and the disassembly, strings and structures panels
+surface mismatch warnings in their status areas.
+
+### Dynamic execution traces
+
+Execution traces are imported as versioned JSON: optional `modules`
+(`name`, runtime `base`, optional `size`), `instructions` entries with
+`address` or `module`+`offset` and optional `count`, and `blocks` entries with
+`start`/`end` or module-relative `start_offset`/`end_offset` plus optional
+`count`. Numeric values accept JSON integers or decimal/`0x` strings.
+`src/trace.rs` maps runtime addresses to binary section/file offsets (including
+relocated PE/ELF module bases), and `inst-analysis::trace` overlays explicit
+instruction and basic-block counts on CFGs. Block counts propagate to
+instructions, and unmatched or clamped events are reported as incomplete
+rather than failing the import.
+
+Console: `trace import <trace.json>`, `trace show`, `trace clear`. After
+import, `disasm` rows include execution counts (`--json` adds
+`execution_count`/`executed`), and `analyze` adds per-block counts plus a
+`trace` coverage summary. In the GUI, use **Disassembly → Import execution
+trace…**; listing rows show execution counts and executed/unexecuted shading,
+and CFG blocks/functions show counts and distinct executed/unexecuted colors.
+Opening another file or clearing the trace removes the overlay.
+
+### Register dependency navigation
+
+`deps [arch] <address> [register]` (and the **Register Dependencies** panel)
+exposes CFG-aware reaching-definition analysis over decoded common-model
+instructions. For the selected instruction it reports the definitions reaching
+each register read (backward), the uses reached by each register write
+(forward), and the previous definitions overwritten by the write. Definitions
+and uses are keyed by canonical register family, so partial-register aliases
+(`eax`/`rax`/`ax`/`al`/`ah`, AArch64 `w0`/`x0`, and similar) share a dependency
+chain while the original register spelling is preserved at each site. Uses with
+multiple reaching definitions from branch paths carry a `branch_merge` flag.
+`--json` emits the selected instruction's `address`, `index`, `size`, `text`,
+`reads`, `writes`, `filter`, `filter_matched`, plus `backward`, `forward` and
+`overwritten` arrays of `{register, address, size, text, branch_merge}` links.
+The panel follows the active disassembly selection, lets you enter an optional
+register filter, and navigates to a linked instruction on click.
+
+### User-defined structures
+
+Structure definitions are plain JSON: a named object with optional `endian`
+(`little`/`big`), a `fields` array and optional nested `structs` keyed by type
+name. Field types are `u8`/`u16`/`u32`/`u64`, `i8`..`i64`, `f32`/`f64`,
+`pointer` (with `width` 1/2/4/8) or a nested structure name. Fields support
+explicit `offset` (number or `0x` string), per-field `endian`, arrays via
+`"array": N` / `"count": N` or a `type[N]` suffix, and `space`
+(`file`/`va`/`rva`) to treat integer/pointer values as document references
+resolved through the parsed binary metadata. Example:
+
+```json
+{
+  "name": "Header",
+  "endian": "little",
+  "fields": [
+    {"name": "magic", "type": "u32"},
+    {"name": "version", "type": "u16"},
+    {"name": "flags", "type": "u8[4]"},
+    {"name": "next", "type": "pointer", "width": 8, "space": "va", "offset": 16}
+  ]
+}
+```
+
+Load with `struct add header.json`, then inspect with `struct show Header
+0x100` or select it in the **Structures** panel. Reads past EOF are reported
+as truncated fields instead of failing, and arrays/nesting are capped to keep
+malformed definitions safe.
 
 ## Disassembly
 
@@ -490,8 +707,8 @@ and provides an explicit executable-section scan for Strings → Disassembly
 cross-references.
 
 `inst-analysis` derives CFGs, functions, call graphs, xrefs, stack depth,
-categories, constants and recursive-descent discovery from `inst-model` facts
-only. The disassembly view also builds a reverse index from branch target to
+pointers/memory references, categories, constants and recursive-descent
+discovery from `inst-model` facts only. The disassembly view also builds a reverse index from branch target to
 the rows that reference it: that index drives `◀n` incoming-reference counts,
 selection highlighting, and the REFERENCES list. **Find all sections** decodes
 the other executable sections to collect cross-section references.

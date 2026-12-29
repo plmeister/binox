@@ -189,12 +189,12 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 8 {
-        return Ok(None);
-    }
     let head = read(0, len.min(64) as usize);
     if !looks_like_wasm(&head) {
         return Ok(None);
+    }
+    if len < 8 || head.len() < 8 {
+        return Err("truncated wasm header".into());
     }
     if len > MAX_WASM_BYTES {
         return Err(format!("wasm module is too large ({len} bytes)"));

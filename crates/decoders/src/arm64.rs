@@ -202,6 +202,7 @@ fn convert(inst: ExInsn, addr: u64, offset: usize) -> Instruction {
         }
     }
 
+    out.operation = classify_operation(&mnemonic);
     let flag_effect = inst.flags();
     if !flag_effect.writes.is_empty() {
         flags = flags.union(InstructionFlags::SET_FLAGS);
@@ -370,12 +371,12 @@ fn map_reg(reg: Reg) -> Register {
         Reg::W(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 32, Some((0, num))),
         Reg::WSp(r) => {
             let class = if r.is_sp() { RegisterClass::StackPointer } else { RegisterClass::GeneralPurpose };
-            reg_named(InstructionSet::AArch64, &name, class, 31, 32, Some((0, 31)))
+            reg_named(InstructionSet::AArch64, &name, class, num, 32, Some((0, num)))
         }
         Reg::X(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 64, None),
         Reg::XSp(r) => {
             let class = if r.is_sp() { RegisterClass::StackPointer } else { RegisterClass::GeneralPurpose };
-            reg_named(InstructionSet::AArch64, &name, class, 31, 64, None)
+            reg_named(InstructionSet::AArch64, &name, class, num, 64, None)
         }
         Reg::Gp(_) => reg_named(InstructionSet::AArch64, &name, RegisterClass::GeneralPurpose, num, 64, None),
         Reg::WX(r) => reg_width_by_name(InstructionSet::AArch64, &name, num, r.is_64()),
@@ -476,6 +477,27 @@ fn cond_map(cond: ex::Cond) -> ArmCondition {
         Le => ArmCondition::Le,
         Al => ArmCondition::Al,
         Nv => ArmCondition::Nv,
+    }
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    match mnemonic {
+        "mov" | "movz" | "movn" | "movk" | "mvn" | "csel" | "csinc" | "csinv" | "csneg" => {
+            DataOperation::Move
+        }
+        "adr" | "adrp" => DataOperation::AddressOf,
+        "add" | "adds" | "adc" | "adcs" => DataOperation::Add,
+        "sub" | "subs" | "sbc" | "sbcs" => DataOperation::Subtract,
+        "mul" | "madd" | "msub" | "smull" | "umull" | "smulh" | "umulh" => {
+            DataOperation::Multiply
+        }
+        "and" | "ands" | "orr" | "eor" | "bic" | "bics" | "orn" | "eon" | "tst" => {
+            DataOperation::Bitwise
+        }
+        "lsl" | "lslv" | "lsr" | "lsrv" | "asr" | "asrv" | "ror" | "rorv" => {
+            DataOperation::Shift
+        }
+        _ => DataOperation::Unknown,
     }
 }
 

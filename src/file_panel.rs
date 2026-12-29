@@ -13,6 +13,9 @@ use gpui_kit::*;
 
 use crate::app_model::{AppModel, PanelSlot};
 use crate::document::Document;
+use crate::selection::{
+    AddressSpace, DocumentLocation, SelectionRange, SelectionState, next_selection_source,
+};
 use crate::theme;
 use crate::workspace_view::Workspace;
 
@@ -232,6 +235,14 @@ pub struct FilePanel {
     /// True while the pointer is dragging on the overview strip.
     overview_dragging: bool,
     pub cursor_endian: EndianTab,
+    /// Identity used when publishing shared selections.
+    selection_source: u64,
+    /// Document selection revision reflected in `shared_highlights`.
+    selection_revision: u64,
+    /// Content generation the cached byte-derived overview was rendered for.
+    content_generation: u64,
+    /// Ranges published by any view, converted to file-offset spans.
+    shared_highlights: Rc<Vec<(u64, u64)>>,
     _doc_subscription: Subscription,
 }
 
@@ -245,21 +256,62 @@ impl FilePanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let doc_subscription = cx.observe(&doc, |this, doc, cx| {
-            let doc = doc.read(cx);
-            this.name = doc.name.clone();
-            this.path = doc.path.clone();
-            this.dirty = doc.buffer.is_dirty();
-            this.len = doc.buffer.len();
-            this.overview = None;
+            let (name, path, dirty, len, generation, revision, highlights, primary, source) = {
+                let doc = doc.read(cx);
+                let highlights = doc
+                    .selection_ranges_in(AddressSpace::FileOffset)
+                    .into_iter()
+                    .map(|range| (range.start, range.end()))
+                    .collect();
+                let primary = doc
+                    .primary_selection_in(AddressSpace::FileOffset)
+                    .map(|location| location.value);
+                (
+                    doc.name.clone(),
+                    doc.path.clone(),
+                    doc.buffer.is_dirty(),
+                    doc.buffer.len(),
+                    doc.generation,
+                    doc.selection_revision,
+                    highlights,
+                    primary,
+                    doc.selection_source,
+                )
+            };
+            this.name = name;
+            this.path = path;
+            this.dirty = dirty;
+            this.len = len;
+            // Selection-only updates must not discard the rendered overview
+            // or touch byte-derived caches.
+            if this.content_generation != generation {
+                this.content_generation = generation;
+                this.overview = None;
+            }
+            if this.selection_revision != revision {
+                this.selection_revision = revision;
+                this.shared_highlights = Rc::new(highlights);
+                if source != Some(this.selection_source) && this.len > 0 {
+                    if let Some(offset) = primary {
+                        let offset = offset.min(this.len - 1);
+                        this.cursor = offset;
+                        this.anchor = None;
+                        this.nibble = None;
+                        this.ensure_cursor_visible();
+                    }
+                }
+            }
             cx.notify();
         });
-        let (name, path, dirty, len) = {
+        let selection_source = next_selection_source();
+        let (name, path, dirty, len, generation) = {
             let doc = doc.read(cx);
             (
                 doc.name.clone(),
                 doc.path.clone(),
                 doc.buffer.is_dirty(),
                 doc.buffer.len(),
+                doc.generation,
             )
         };
         Self {
@@ -284,6 +336,10 @@ impl FilePanel {
             overview_bounds: None,
             overview_dragging: false,
             cursor_endian: EndianTab::Little,
+            selection_source,
+            selection_revision: 0,
+            content_generation: generation,
+            shared_highlights: Rc::new(Vec::new()),
             _doc_subscription: doc_subscription,
         }
     }
@@ -351,7 +407,8 @@ impl FilePanel {
         Some((a.min(c), a.max(c) + 1))
     }
 
-    /// Push view cursor/selection metadata into the shared workspace model.
+    /// Push view cursor/selection metadata into the shared workspace model and
+    /// publish the selection in the shared document model.
     pub fn publish(&self, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else {
             return;
@@ -365,6 +422,33 @@ impl FilePanel {
             app.update_workspace_document(meta);
             app.update_workspace_view(id, cursor, selection, owned_bytes);
             cx.notify();
+        });
+
+        let source = self.selection_source;
+        let len = self.len;
+        let mut state = SelectionState::default();
+        match selection {
+            Some((start, end)) if end > start => {
+                state.select_range(
+                    SelectionRange::new(AddressSpace::FileOffset, start, end - start),
+                    source,
+                );
+            }
+            _ if cursor < len => {
+                state.select_range(
+                    SelectionRange::new(AddressSpace::FileOffset, cursor, 1),
+                    source,
+                );
+            }
+            _ => {
+                state.select_point(DocumentLocation::file_offset(cursor), source);
+            }
+        }
+        let doc = self.doc.clone();
+        doc.update(cx, |doc, cx| {
+            if doc.publish_selection(source, state) {
+                cx.notify();
+            }
         });
     }
 
@@ -786,7 +870,7 @@ impl FilePanel {
         let doc = self.doc.clone();
         let changed = doc
             .update(cx, |doc, cx| {
-                let result = doc.buffer.overwrite(offset, data);
+                let result = doc.edit(|buffer| buffer.overwrite(offset, data));
                 if result.is_ok() {
                     cx.notify();
                 }
@@ -846,7 +930,7 @@ impl FilePanel {
         };
         let doc = self.doc.clone();
         doc.update(cx, |doc, cx| {
-            let _ = doc.buffer.insert(offset, &[0]);
+            let _ = doc.edit(|buffer| buffer.insert(offset, &[0]));
             cx.notify();
         });
         self.cursor = offset;
@@ -866,7 +950,7 @@ impl FilePanel {
         let offset = self.cursor;
         let doc = self.doc.clone();
         doc.update(cx, |doc, cx| {
-            let _ = doc.buffer.delete(offset, 1);
+            let _ = doc.edit(|buffer| buffer.delete(offset, 1));
             cx.notify();
         });
         self.anchor = None;
@@ -880,7 +964,7 @@ impl FilePanel {
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
         let doc = self.doc.clone();
         if !doc.update(cx, |doc, cx| {
-            let changed = doc.buffer.undo();
+            let changed = doc.edit(|buffer| buffer.undo());
             if changed {
                 cx.notify();
             }
@@ -899,7 +983,7 @@ impl FilePanel {
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
         let doc = self.doc.clone();
         if !doc.update(cx, |doc, cx| {
-            let changed = doc.buffer.redo();
+            let changed = doc.edit(|buffer| buffer.redo());
             if changed {
                 cx.notify();
             }
@@ -942,25 +1026,22 @@ impl FilePanel {
         let pending_nibble = self.nibble;
         let doc = self.doc.clone();
         doc.update(cx, |doc, cx| {
-            if doc.buffer.len() == 0 {
-                let value = digit << 4;
-                if doc.buffer.insert(0, &[value]).is_ok() {
-                    inserted = true;
+            let (inserted_now, wrote_now) = doc.edit(|buffer| {
+                if buffer.len() == 0 {
+                    let value = digit << 4;
+                    return (buffer.insert(0, &[value]).is_ok(), false);
                 }
-            } else {
-                let current = doc.buffer.read_byte(cursor).unwrap_or(0);
+                let current = buffer.read_byte(cursor).unwrap_or(0);
                 if let Some(high) = pending_nibble {
                     let value = (high << 4) | digit;
-                    if doc.buffer.write_byte(cursor, value).is_ok() {
-                        wrote = true;
-                    }
+                    (false, buffer.write_byte(cursor, value).is_ok())
                 } else {
                     let value = (current & 0x0F) | (digit << 4);
-                    if doc.buffer.write_byte(cursor, value).is_ok() {
-                        wrote = true;
-                    }
+                    (false, buffer.write_byte(cursor, value).is_ok())
                 }
-            }
+            });
+            inserted = inserted_now;
+            wrote = wrote_now;
             cx.notify();
         });
         if inserted {
@@ -989,11 +1070,15 @@ impl FilePanel {
         let mut wrote = false;
         let doc = self.doc.clone();
         doc.update(cx, |doc, cx| {
-            if len == 0 {
-                inserted = doc.buffer.insert(0, &[byte]).is_ok();
-            } else {
-                wrote = doc.buffer.write_byte(cursor, byte).is_ok();
-            }
+            let (inserted_now, wrote_now) = doc.edit(|buffer| {
+                if len == 0 {
+                    (buffer.insert(0, &[byte]).is_ok(), false)
+                } else {
+                    (false, buffer.write_byte(cursor, byte).is_ok())
+                }
+            });
+            inserted = inserted_now;
+            wrote = wrote_now;
             cx.notify();
         });
         if inserted {
@@ -1199,6 +1284,7 @@ impl FilePanel {
         }
         let bytes = self.doc.read(cx).buffer.slice(row_base, bpr as usize);
         let selection = self.selection();
+        let shared_highlights = self.shared_highlights.clone();
         let mono = cx.theme().mono_font_family.clone();
 
         let mut row = div()
@@ -1233,12 +1319,17 @@ impl FilePanel {
             let offset = row_base + col;
             let is_cursor = offset == self.cursor;
             let selected = selection.is_some_and(|(start, end)| offset >= start && offset < end);
-            let bg = if is_cursor && selected {
+            let shared = shared_highlights
+                .iter()
+                .any(|&(start, end)| offset >= start && offset < end);
+            let bg = if is_cursor && (selected || shared) {
                 Some(theme::SELECTION_CURSOR_BG)
             } else if is_cursor {
                 Some(theme::CURSOR_BG)
             } else if selected {
                 Some(theme::SELECTION_BG)
+            } else if shared {
+                Some(theme::REFERENCE_BG)
             } else {
                 None
             };
@@ -1286,13 +1377,18 @@ impl FilePanel {
             let offset = row_base + col;
             let is_cursor = offset == self.cursor;
             let selected = selection.is_some_and(|(start, end)| offset >= start && offset < end);
+            let shared = shared_highlights
+                .iter()
+                .any(|&(start, end)| offset >= start && offset < end);
             let printable = (0x20..=0x7E).contains(&byte);
-            let bg = if is_cursor && selected {
+            let bg = if is_cursor && (selected || shared) {
                 Some(theme::SELECTION_CURSOR_BG)
             } else if is_cursor {
                 Some(theme::CURSOR_BG)
             } else if selected {
                 Some(theme::SELECTION_BG)
+            } else if shared {
+                Some(theme::REFERENCE_BG)
             } else {
                 None
             };

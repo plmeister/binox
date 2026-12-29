@@ -80,6 +80,11 @@ independent of any particular architecture or view.
 - [x] Analysis overlays in the disassembly listing (stack depth, category badges, function membership, comparison results) reusing the same indexed analysis results.
 - [x] CFG graph view in the disassembly tab: basic blocks rendered as boxes containing assembly, linked by branch/fallthrough edges.
 
+### Feature 11: Memory and pointer analysis
+- [x] Decoder-derived `DataOperation` facts in `inst-model` for move/address formation/arithmetic across native and managed decoders; no analysis mnemonic string checks.
+- [x] CFG-aware pointer value tracking, stack-relative and global/static memory classification, pointer arithmetic patterns and probable structure field layouts with explicit proven/heuristic/unresolved provenance (`inst-analysis::memory`).
+- [x] Integrate into `ProgramSummary` and console `analyze` text/JSON output.
+
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
 - New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
@@ -119,7 +124,7 @@ independent of any particular architecture or view.
 ### Later / hard
 - [ ] Type propagation and signature recovery across calls.
 - [ ] Decompiler / expression lifting over the common instruction model.
-- [ ] Diffing workflow in GUI over `inst-analysis::compare`.
+- [x] Byte/section binary compare and side-by-side offset navigation (`inst-analysis::diff`, Compare panel); function-level instruction-sequence diff UI still pending over `inst-analysis::compare`.
 
 ## Phase 7: QA Correctness and Reliability Backlog
 
@@ -130,30 +135,30 @@ reproduced before being treated as confirmed defects.** Start with the
 architectural foundation: BIN-002, BIN-003, BIN-005, BIN-009 and BIN-014.
 
 ### Milestone 1 — Correctness and reliability (P0)
-- [ ] **BIN-001** Protect against backing-file modification (critical).
-- [ ] **BIN-002** Analysis invalidation after edits (critical).
-- [ ] **BIN-003** Standardise relative branch target resolution (high).
-- [ ] **BIN-004** Report binary parser failures instead of silent fallback (high).
+- [x] **BIN-001** Protect against backing-file modification (critical).
+- [x] **BIN-002** Analysis invalidation after edits (critical).
+- [x] **BIN-003** Standardise relative branch target resolution (high).
+- [x] **BIN-004** Report binary parser failures instead of silent fallback (high).
 
 ### Milestone 2 — Analysis quality (P1)
-- [ ] **BIN-005** Improve function discovery provenance and confidence.
-- [ ] **BIN-006** ELF program-header support, including sectionless binaries.
-- [ ] **BIN-007** Mach-O universal architecture/slice selection.
-- [ ] **BIN-008** Expand analysis regression tests and binary fixtures.
+- [x] **BIN-005** Improve function discovery provenance and confidence.
+- [x] **BIN-006** ELF program-header support, including sectionless binaries.
+- [x] **BIN-007** Mach-O universal architecture/slice selection.
+- [x] **BIN-008** Expand analysis regression tests and binary fixtures.
 
 ### Milestone 3 — High-value usability features (P2)
-- [ ] **BIN-009** Unified document location and selection model.
-- [ ] **BIN-010** User-defined binary structures.
-- [ ] **BIN-011** Register dependency navigation.
-- [ ] **BIN-012** Binary comparison.
-- [ ] **BIN-013** Instruction and value search.
+- [x] **BIN-009** Unified document location and selection model.
+- [x] **BIN-010** User-defined binary structures.
+- [x] **BIN-011** Register dependency navigation.
+- [x] **BIN-012** Binary comparison.
+- [x] **BIN-013** Instruction and value search.
 
 ### Milestone 4 — Distinctive reverse-engineering features (P3)
-- [ ] **BIN-014** Multiple decode interpretations over the same byte range.
-- [ ] **BIN-015** ARM/Thumb execution-state tracking.
-- [ ] **BIN-016** Memory and pointer analysis.
-- [ ] **BIN-017** Dynamic execution trace import.
-- [ ] **BIN-018** Persistent analysis projects.
+- [x] **BIN-014** Multiple decode interpretations over the same byte range.
+- [x] **BIN-015** ARM/Thumb execution-state tracking.
+- [x] **BIN-016** Memory and pointer analysis.
+- [x] **BIN-017** Dynamic execution trace import.
+- [x] **BIN-018** Persistent analysis projects.
 
 **Cross-cutting contract:** the common instruction model (`inst-model`) and
 shared analysis layer own control-flow inference, address resolution and

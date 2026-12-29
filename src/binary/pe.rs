@@ -14,15 +14,27 @@ pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 0x40 {
+    let prefix = read(0, len.min(2) as usize);
+    if prefix != b"MZ" {
         return Ok(None);
+    }
+    if len < 0x40 {
+        return Err("truncated MZ/PE header".into());
     }
     let dos = read(0, 0x40);
     if !looks_like_mz(&dos) {
         return Ok(None);
     }
     let e_lfanew = read_u32(&dos, 0x3C, true)? as u64;
-    if read(e_lfanew, 4) != b"PE\0\0" {
+    if e_lfanew >= len {
+        return Err("PE header offset lies past end of file".into());
+    }
+    let signature = read(e_lfanew, 4);
+    if signature != b"PE\0\0" {
+        if signature.len() < 4 && b"PE\0\0".starts_with(&signature) {
+            return Err("truncated PE signature".into());
+        }
+        // Plain DOS executables are valid but unsupported containers.
         return Ok(None);
     }
     let coff_at = e_lfanew
@@ -47,7 +59,14 @@ pub fn parse_file(
     };
 
     let table_at = optional_at + optional_size as u64;
-    let table = read(table_at, section_count.saturating_mul(40));
+    let table_len = section_count.saturating_mul(40) as u64;
+    if table_at.checked_add(table_len).is_none_or(|end| end > len) {
+        return Err("PE section table extends past end of file".into());
+    }
+    let table = read(table_at, table_len as usize);
+    if table.len() < section_count.saturating_mul(40) {
+        return Err("truncated PE section table".into());
+    }
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let at = index * 40;

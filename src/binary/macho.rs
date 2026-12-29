@@ -1,9 +1,9 @@
 //! Mach-O thin/universal parser: load commands, segments/sections, symbol
 //! table, function starts and entry point.
 //!
-//! Supports 32- and 64-bit thin images in both endiannesses and picks the
-//! first slice of a universal (`FAT_MAGIC`/`FAT_MAGIC_64`) file. File offsets
-//! are always relative to the outer file.
+//! Supports 32- and 64-bit thin images in both endiannesses and universal
+//! (`FAT_MAGIC`/`FAT_MAGIC_64`) files with selectable architecture slices.
+//! Section file offsets are always relative to the outer universal file.
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -76,13 +76,136 @@ pub fn looks_like_fat(head: &[u8]) -> bool {
     head.len() >= 4 && (head[..4] == FAT_MAGIC || head[..4] == FAT_MAGIC_64)
 }
 
+const CPU_TYPE_X86: u32 = 7;
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM: u32 = 12;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_TYPE_ARM64_32: u32 = 0x0200_000C;
+const CPU_TYPE_POWERPC: u32 = 18;
+const CPU_TYPE_POWERPC64: u32 = 0x0100_0012;
+const MAX_FAT_SLICES: usize = 1024;
+
+/// One architecture slice inside a Mach-O universal binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatSlice {
+    pub index: usize,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    /// File offset of the slice in the outer universal file.
+    pub offset: u64,
+    /// Size of the slice in bytes.
+    pub size: u64,
+    /// Human-readable architecture name derived from `cputype`.
+    pub arch: &'static str,
+}
+
+impl FatSlice {
+    pub fn label(&self) -> String {
+        format!("{} (offset {:#x}, {} bytes)", self.arch, self.offset, self.size)
+    }
+}
+
+fn arch_label(cputype: u32) -> &'static str {
+    match cputype {
+        CPU_TYPE_X86 => "x86",
+        CPU_TYPE_X86_64 => "x86_64",
+        CPU_TYPE_ARM => "arm",
+        CPU_TYPE_ARM64 => "arm64",
+        CPU_TYPE_ARM64_32 => "arm64_32",
+        CPU_TYPE_POWERPC => "ppc",
+        CPU_TYPE_POWERPC64 => "ppc64",
+        _ => "unknown",
+    }
+}
+
+/// Enumerate the slices of a universal Mach-O file. Returns an empty list
+/// for non-universal input.
+pub fn list_fat_slices(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+) -> Result<Vec<FatSlice>, String> {
+    let head = read(0, len.min(8) as usize);
+    if !looks_like_fat(&head) {
+        return Ok(Vec::new());
+    }
+    if head.len() < 8 {
+        return Err("truncated Mach-O universal header".into());
+    }
+    let wide = head[..4] == FAT_MAGIC_64;
+    let count = read_u32(&head, 4, false)? as usize;
+    if count == 0 {
+        return Err("Mach-O universal binary has no slices".into());
+    }
+    if count > MAX_FAT_SLICES {
+        return Err(format!("Mach-O universal slice count {count} is too large"));
+    }
+    let entry_size = if wide { 32usize } else { 20usize };
+    let table_len = entry_size.saturating_mul(count);
+    if 8u64
+        .checked_add(table_len as u64)
+        .is_none_or(|end| end > len)
+    {
+        return Err("Mach-O universal slice table extends past end of file".into());
+    }
+    let table = read(8, table_len);
+    if table.len() < table_len {
+        return Err("truncated Mach-O universal slice table".into());
+    }
+    let mut slices = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = index * entry_size;
+        let cputype = read_u32(&table, at, false)?;
+        let cpusubtype = read_u32(&table, at + 4, false)?;
+        let (offset, size) = if wide {
+            (
+                read_u64(&table, at + 8, false)?,
+                read_u64(&table, at + 16, false)?,
+            )
+        } else {
+            (
+                read_u32(&table, at + 8, false)? as u64,
+                read_u32(&table, at + 12, false)? as u64,
+            )
+        };
+        if offset >= len {
+            return Err(format!(
+                "Mach-O universal slice {index} offset lies past end of file"
+            ));
+        }
+        if size == 0 || offset.checked_add(size).is_none_or(|end| end > len) {
+            return Err(format!(
+                "Mach-O universal slice {index} extends past end of file"
+            ));
+        }
+        slices.push(FatSlice {
+            index,
+            cputype,
+            cpusubtype,
+            offset,
+            size,
+            arch: arch_label(cputype),
+        });
+    }
+    Ok(slices)
+}
+
 pub fn parse_file(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
+    parse_file_with_slice(len, read, 0)
+}
+
+/// Parse a thin Mach-O image, or the selected slice (`slice_index`, 0-based)
+/// of a universal binary.
+pub fn parse_file_with_slice(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    slice_index: usize,
+) -> Result<Option<BinaryInfo>, String> {
     let head = read(0, len.min(32) as usize);
     if looks_like_fat(&head) {
-        return parse_fat(len, read);
+        return parse_fat(len, read, slice_index);
     }
     if !looks_like_macho(&head) {
         return Ok(None);
@@ -93,36 +216,23 @@ pub fn parse_file(
 fn parse_fat(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
+    slice_index: usize,
 ) -> Result<Option<BinaryInfo>, String> {
-    let head = read(0, len.min(40) as usize);
-    if head.len() < 20 {
-        return Ok(None);
-    }
-    let wide = head[..4] == FAT_MAGIC_64;
-    let count = read_u32(&head, 4, false)?;
-    if count == 0 {
-        return Ok(None);
-    }
-    let slice_offset = if wide {
-        read_u64(&head, 16, false)?
-    } else {
-        read_u32(&head, 16, false)? as u64
-    };
-    let slice_size = if wide {
-        read_u64(&head, 24, false)?
-    } else {
-        read_u32(&head, 20, false)? as u64
-    };
-    if slice_offset >= len {
-        return Ok(None);
-    }
-    let slice_size = slice_size.min(len - slice_offset);
+    let slices = list_fat_slices(len, read)?;
+    let slice = slices.get(slice_index).ok_or_else(|| {
+        format!(
+            "Mach-O universal slice {slice_index} is out of range ({} available)",
+            slices.len()
+        )
+    })?;
+    let slice_offset = slice.offset;
+    let slice_size = slice.size;
     if slice_size < 28 {
-        return Ok(None);
+        return Err("truncated Mach-O universal slice".into());
     }
     let slice_read = |offset: u64, size: usize| read(slice_offset.saturating_add(offset), size);
     let Some(mut info) = parse_thin(slice_size, &slice_read)? else {
-        return Ok(None);
+        return Err("Mach-O universal slice has no recognised header".into());
     };
     // Section offsets from parse_thin are relative to the slice; make them
     // relative to the containing universal file.
@@ -136,13 +246,10 @@ fn parse_thin(
     len: u64,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
 ) -> Result<Option<BinaryInfo>, String> {
-    if len < 28 {
+    if len < 4 {
         return Ok(None);
     }
     let head = read(0, len.min(32) as usize);
-    if head.len() < 28 {
-        return Ok(None);
-    }
     let (is_64, le) = match &head[..4] {
         x if x == MH_MAGIC_64 => (true, true),
         x if x == MH_MAGIC_32 => (false, true),
@@ -151,8 +258,8 @@ fn parse_thin(
         _ => return Ok(None),
     };
     let header_size = if is_64 { 32usize } else { 28usize };
-    if len < header_size as u64 {
-        return Ok(None);
+    if len < header_size as u64 || head.len() < header_size {
+        return Err("truncated Mach-O header".into());
     }
     let format = if is_64 {
         BinaryFormat::MachO64
@@ -165,6 +272,9 @@ fn parse_thin(
         return Err("Mach-O load command table is too large".into());
     }
     let commands = read(header_size as u64, sizeofcmds);
+    if commands.len() < sizeofcmds {
+        return Err("truncated Mach-O load commands".into());
+    }
 
     let mut all_sections: Vec<SectionRecord> = Vec::new();
     let mut segments: Vec<SegmentRecord> = Vec::new();
@@ -943,6 +1053,95 @@ mod tests {
         assert_eq!(info.format, BinaryFormat::MachO64);
         assert_eq!(info.sections[0].offset, 0x400);
         assert_eq!(info.address_to_offset(0x1_0000_0310), Some(0x410));
+    }
+
+    fn thin_with_arch_and_entry(cputype: u32, entryoff: u64) -> Vec<u8> {
+        let mut bytes = macho64_fixture();
+        bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+        // Append LC_MAIN after the existing 3 load commands.
+        bytes[16..20].copy_from_slice(&4u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&216u32.to_le_bytes());
+        let cmd = 224usize;
+        bytes[cmd..cmd + 4].copy_from_slice(&LC_MAIN.to_le_bytes());
+        bytes[cmd + 4..cmd + 8].copy_from_slice(&24u32.to_le_bytes());
+        bytes[cmd + 8..cmd + 16].copy_from_slice(&entryoff.to_le_bytes());
+        bytes
+    }
+
+    fn fat_with_slices(slices: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let table_end = 8 + 20 * slices.len();
+        let first_offset = (table_end + 0xFF) & !0xFF;
+        let mut bytes = vec![0u8; first_offset];
+        bytes[..4].copy_from_slice(&FAT_MAGIC);
+        bytes[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+        let mut cursor = first_offset;
+        for (index, (cputype, thin)) in slices.iter().enumerate() {
+            let entry = 8 + index * 20;
+            bytes[entry..entry + 4].copy_from_slice(&cputype.to_be_bytes());
+            bytes[entry + 4..entry + 8].copy_from_slice(&3u32.to_be_bytes());
+            bytes[entry + 8..entry + 12].copy_from_slice(&(cursor as u32).to_be_bytes());
+            bytes[entry + 12..entry + 16].copy_from_slice(&(thin.len() as u32).to_be_bytes());
+            bytes[entry + 16..entry + 20].copy_from_slice(&12u32.to_be_bytes());
+            let end = cursor + thin.len();
+            if bytes.len() < end {
+                bytes.resize(end, 0);
+            }
+            bytes[cursor..end].copy_from_slice(thin);
+            cursor = (end + 0xFF) & !0xFF;
+        }
+        bytes
+    }
+
+    #[test]
+    fn universal_binary_lists_slices_and_switches_arch_and_entry() {
+        let base = 0x1_0000_0000u64;
+        let x86 = thin_with_arch_and_entry(CPU_TYPE_X86_64, 0x300);
+        let arm = thin_with_arch_and_entry(CPU_TYPE_ARM64, 0x310);
+        let bytes = fat_with_slices(&[(CPU_TYPE_X86_64, x86), (CPU_TYPE_ARM64, arm)]);
+
+        let slices = list_fat_slices(bytes.len() as u64, &|offset, len| {
+            let start = (offset as usize).min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            bytes[start..end].to_vec()
+        })
+        .unwrap();
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].arch, "x86_64");
+        assert_eq!(slices[1].arch, "arm64");
+        assert!(slices[0].offset > 8);
+        assert!(slices[1].offset > slices[0].offset);
+        assert_eq!(slices[0].size, 0x400);
+        assert_eq!(slices[1].size, 0x400);
+
+        let info0 = BinaryInfo::parse(&bytes).unwrap().unwrap();
+        assert_eq!(info0.entry, Some(base + 0x300));
+        assert_eq!(info0.sections[0].offset, slices[0].offset + 0x300);
+        assert_eq!(
+            info0.address_to_offset(base + 0x310),
+            Some(slices[0].offset + 0x310)
+        );
+
+        let read = |offset: u64, len: usize| {
+            let start = (offset as usize).min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            bytes[start..end].to_vec()
+        };
+        let info1 = parse_file_with_slice(bytes.len() as u64, &read, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info1.entry, Some(base + 0x310));
+        assert_eq!(info1.sections[0].offset, slices[1].offset + 0x300);
+        assert_eq!(
+            info1.address_to_offset(base + 0x310),
+            Some(slices[1].offset + 0x310)
+        );
+        // Both slices share the same virtual layout here but map to different
+        // outer-file offsets and have distinct entry points.
+        assert_ne!(info0.sections[0].offset, info1.sections[0].offset);
+        assert_ne!(info0.entry, info1.entry);
+
+        let err = parse_file_with_slice(bytes.len() as u64, &read, 2).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
     }
 
     #[test]

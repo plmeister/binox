@@ -108,6 +108,73 @@ pub fn disassemble_with_options(
     }
 }
 
+/// Decode up to `max_instructions` instructions linearly, starting in an
+/// explicit execution state. For ARM/Thumb the requested state selects the
+/// instruction set; the decoder threads IT state across Thumb instructions.
+/// Other architectures ignore the state fields and decode normally.
+pub fn disassemble_with_state(
+    arch: DecoderArch,
+    bytes: &[u8],
+    address: inst_model::Address,
+    execution_state: inst_model::ExecutionState,
+    max_instructions: usize,
+    options: DisasmOptions,
+) -> Result<Vec<Instruction>, String> {
+    if max_instructions == 0 {
+        return Ok(Vec::new());
+    }
+    match arch {
+        DecoderArch::Arm | DecoderArch::Thumb => {
+            let mode = match execution_state {
+                inst_model::ExecutionState::Arm => arm::ArmMode::A32,
+                inst_model::ExecutionState::Thumb => arm::ArmMode::T32,
+                inst_model::ExecutionState::Unknown => {
+                    if arch == DecoderArch::Arm {
+                        arm::ArmMode::A32
+                    } else {
+                        arm::ArmMode::T32
+                    }
+                }
+            };
+            Ok(arm::disassemble_with_state(
+                mode,
+                bytes,
+                address,
+                max_instructions,
+                options,
+                None,
+            ))
+        }
+        _ => disassemble_with_options(arch, bytes, address, max_instructions, options),
+    }
+}
+
+/// Decode one instruction in an explicit execution and IT state, where the
+/// architecture supports them. The returned instruction carries the effective
+/// state and IT-set information as common-model facts.
+pub fn decode_with_state(
+    arch: DecoderArch,
+    bytes: &[u8],
+    address: inst_model::Address,
+    execution_state: inst_model::ExecutionState,
+    it_state: Option<inst_model::ItState>,
+    options: DisasmOptions,
+) -> Option<Instruction> {
+    match arch {
+        DecoderArch::Arm | DecoderArch::Thumb => {
+            let mode = if arch == DecoderArch::Arm {
+                arm::ArmMode::A32
+            } else {
+                arm::ArmMode::T32
+            };
+            arm::decode_with_state(mode, bytes, address, execution_state, it_state, options)
+        }
+        _ => disassemble_with_options(arch, bytes, address, 1, options)
+            .ok()
+            .and_then(|mut instructions| instructions.pop()),
+    }
+}
+
 /// Store exact rendered syntax (`"mnemonic operands"`) on an instruction,
 /// replacing any syntax already present.
 pub fn set_syntax(insn: &mut Instruction, text: String) {

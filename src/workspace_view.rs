@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::dock::{
     DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, Panel, PanelId, panel_handle,
@@ -25,13 +26,18 @@ use crate::disasm_panel::{DisasmMenuAction, DisasmMenuState, DisasmPanel};
 use crate::document::Document;
 use crate::file_panel::{FilePanel, HexLayout};
 use crate::map_panel::{MapKind, MapPanel};
-use crate::panels::{CursorDataPanel, SymbolsPanel, ToolsPanel};
+use crate::panels::{
+    ComparePanel, CursorDataPanel, DependencyPanel, InstructionSearchPanel, StructuresPanel,
+    SymbolsPanel, ToolsPanel,
+};
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
-    OpenByteMap, OpenCursorData, OpenEntropy, OpenPath, OpenStrings, PopOutWorkspace, PrevTab,
+    OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch,
+    OpenPath,
+    OpenStructures, OpenStrings, PopOutWorkspace, PrevTab,
     RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock, ToggleNavigator,
     UndoEdit,
 };
@@ -111,6 +117,42 @@ fn build_disassembly_menu(
         )
         .checked(state.arm_push_pop_aliases),
     );
+
+    let interpretation_count = state.interpretation_count;
+    let active_interpretation = state.active_interpretation.clone();
+    let interpretation_root = root.clone();
+    menu = menu.submenu("Interpretations", window, cx, move |mut submenu, _, _| {
+        if let Some(label) = &active_interpretation {
+            submenu = submenu.item(
+                PopupMenuItem::new(format!("Active: {label}")).disabled(true),
+            );
+        } else {
+            submenu = submenu.item(
+                PopupMenuItem::new("No interpretation active").disabled(true),
+            );
+        }
+        submenu = submenu.item(disasm_menu_item(
+            interpretation_root.clone(),
+            "Add at selected instruction",
+            DisasmMenuAction::AddInterpretation,
+        ));
+        submenu = submenu.item(
+            disasm_menu_item(
+                interpretation_root.clone(),
+                "Next interpretation",
+                DisasmMenuAction::NextInterpretation,
+            )
+            .disabled(interpretation_count == 0),
+        );
+        submenu.item(
+            disasm_menu_item(
+                interpretation_root.clone(),
+                "Previous interpretation",
+                DisasmMenuAction::PreviousInterpretation,
+            )
+            .disabled(interpretation_count == 0),
+        )
+    });
 
     menu = menu.separator();
     menu = menu.item(
@@ -212,6 +254,23 @@ fn build_disassembly_menu(
             )
         });
     menu = menu.separator();
+    if let Some(status) = state.trace_status.clone() {
+        menu = menu.item(PopupMenuItem::new(status).disabled(true));
+    }
+    menu = menu.item(disasm_menu_item(
+        root.clone(),
+        "Import execution trace…",
+        DisasmMenuAction::ImportTrace,
+    ));
+    menu = menu.item(
+        disasm_menu_item(
+            root.clone(),
+            "Clear execution trace",
+            DisasmMenuAction::ClearTrace,
+        )
+        .disabled(!state.trace_loaded),
+    );
+    menu = menu.separator();
     menu.item(disasm_menu_item(
         root,
         "Reload sections",
@@ -246,6 +305,10 @@ pub struct Workspace {
     /// Optional panels; recreated on demand after their tab is closed.
     navigator: Option<WeakEntity<SymbolsPanel>>,
     cursor_panel: Option<WeakEntity<CursorDataPanel>>,
+    structures_panel: Option<WeakEntity<StructuresPanel>>,
+    instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
+    dependency_panel: Option<WeakEntity<DependencyPanel>>,
+    compare_panel: Option<WeakEntity<ComparePanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -307,6 +370,16 @@ impl Workspace {
         });
         let cursor_panel = cx.new(|cx| CursorDataPanel::new(app.clone(), root.clone(), cx));
 
+        let initial_status: SharedString = if let Some(path) = &path {
+            let notice = doc.read(cx).detection().message();
+            if doc.read(cx).detection().is_recognized() {
+                format!("Opened {}", path.display()).into()
+            } else {
+                format!("Opened {} — {notice}", path.display()).into()
+            }
+        } else {
+            "New untitled document".into()
+        };
         let mut this = Self {
             id,
             doc,
@@ -318,17 +391,17 @@ impl Workspace {
             goto_input,
             find_input,
             layout,
-            status: if let Some(path) = &path {
-                format!("Opened {}", path.display()).into()
-            } else {
-                "New untitled document".into()
-            },
+            status: initial_status,
             hex_tabs: vec![hex_panel.downgrade()],
             disasm_tabs: Vec::new(),
             strings_tabs: Vec::new(),
             map_tabs: Vec::new(),
             navigator: None,
             cursor_panel: Some(cursor_panel.downgrade()),
+            structures_panel: None,
+            instruction_search_panel: None,
+            dependency_panel: None,
+            compare_panel: None,
             _subscriptions: Vec::new(),
         };
 
@@ -374,6 +447,26 @@ impl Workspace {
         });
         this._subscriptions = vec![dock_sub, path_sub, app_sub, doc_sub];
 
+        // Poll the backing file so external modification/truncation/replacement
+        // is reported promptly without ever touching invalid mapped pages.
+        let watched_doc = this.doc.downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let alive = watched_doc.update(cx, |doc, cx| {
+                    if doc.check_backing() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         match startup_tab {
             StartupTab::None => {}
             StartupTab::Disasm => this.open_disasm_tab(window, cx),
@@ -386,6 +479,58 @@ impl Workspace {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Switch the active Mach-O universal slice and refresh dependent views.
+    pub fn select_macho_slice(&mut self, index: usize, cx: &mut Context<Self>) {
+        let result = self.doc.update(cx, |doc, cx| {
+            let result = doc.select_macho_slice(index);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(()) => {
+                let label = self
+                    .doc
+                    .read(cx)
+                    .macho_slices()
+                    .get(index)
+                    .map(|slice| slice.label())
+                    .unwrap_or_else(|| format!("slice {index}"));
+                let arch = self
+                    .doc
+                    .read(cx)
+                    .macho_slices()
+                    .get(index)
+                    .and_then(|slice| match slice.arch {
+                        "x86_64" => Some(Arch::X86_64),
+                        "x86" => Some(Arch::X86_32),
+                        "arm64" | "arm64_32" => Some(Arch::Arm64),
+                        "arm" => Some(Arch::Arm),
+                        _ => None,
+                    });
+                if let Some(arch) = arch {
+                    let tabs: Vec<_> = self
+                        .disasm_tabs
+                        .iter()
+                        .filter_map(|weak| self.weak_in_dock(weak, cx))
+                        .collect();
+                    for tab in tabs {
+                        tab.update(cx, |panel, cx| panel.set_arch(arch, cx));
+                    }
+                    self.app.update(cx, |app, cx| {
+                        if app.disasm_arch != arch {
+                            app.disasm_arch = arch;
+                            cx.notify();
+                        }
+                    });
+                }
+                self.set_status(format!("Mach-O slice: {label}"), cx);
+            }
+            Err(err) => self.set_status(err, cx),
+        }
     }
 
     pub fn set_status(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -476,6 +621,29 @@ impl Workspace {
 
     fn active_hex_panel(&self, cx: &App) -> Option<Entity<FilePanel>> {
         self.current_hex_panel(cx)
+    }
+
+    /// Register dependency snapshot for the active listing's selected
+    /// instruction, plus the section coordinates needed to navigate to its
+    /// related rows.
+    pub(crate) fn dependency_snapshot(
+        &self,
+        filter: Option<&str>,
+        cx: &App,
+    ) -> Option<(crate::dependencies::DependencySnapshot, u64, String)> {
+        let active = self
+            .active_disasm_panel(cx)
+            .filter(|panel| !panel.read(cx).is_graph())
+            .or_else(|| {
+                self.disasm_tabs.iter().find_map(|weak| {
+                    let panel = self.weak_in_dock(weak, cx)?;
+                    (!panel.read(cx).is_graph()).then_some(panel)
+                })
+            })?;
+        let panel = active.read(cx);
+        let (section_offset, section_name) = panel.selected_section_ref()?;
+        let snapshot = panel.dependency_snapshot(filter)?;
+        Some((snapshot, section_offset, section_name))
     }
 
     /// The disassembly panel currently selected in the center dock, if any.
@@ -1446,6 +1614,179 @@ impl Workspace {
         self.open_cursor_data(window, cx);
     }
 
+    fn open_structures_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .structures_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let tab = cx.new(|cx| StructuresPanel::new(doc, root, window, cx));
+            self.structures_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(220.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        self.set_status("Structures panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_structures_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_structures_panel(window, cx);
+    }
+
+    fn open_dependency_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .dependency_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let app = self.app.clone();
+            let tab = cx.new(|cx| DependencyPanel::new(doc, app, root, window, cx));
+            self.dependency_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(230.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        self.set_status("Register dependency panel", cx);
+        cx.notify();
+    }
+
+    fn open_compare_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .compare_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let host = self.host.clone();
+            let tab = cx.new(|cx| ComparePanel::new(doc, root, host, window, cx));
+            self.compare_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(240.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        self.set_status("Binary compare panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_compare_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_panel(window, cx);
+    }
+
+    pub(crate) fn open_dependency_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dependency_panel(window, cx);
+    }
+
+    fn open_instruction_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .instruction_search_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let app = self.app.clone();
+            let tab = cx.new(|cx| InstructionSearchPanel::new(doc, app, root, window, cx));
+            self.instruction_search_panel = Some(tab.downgrade());
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    panel_handle(tab.clone()),
+                    DockPlacement::Bottom,
+                    Some(px(230.0)),
+                    window,
+                    cx,
+                );
+                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            });
+            tab
+        };
+        let panel_id = PanelId::from(tab.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        self.set_status("Code search panel", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_instruction_search_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_instruction_search_panel(window, cx);
+    }
+
     pub(crate) fn toggle_bottom_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_dock(DockPlacement::Bottom, window, cx);
     }
@@ -1533,6 +1874,37 @@ impl Workspace {
         self.open_cursor_data(window, cx);
     }
 
+    fn on_open_structures(
+        &mut self,
+        _: &OpenStructures,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_structures_panel(window, cx);
+    }
+
+    fn on_open_instruction_search(
+        &mut self,
+        _: &OpenInstructionSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_instruction_search_panel(window, cx);
+    }
+
+    fn on_open_compare(&mut self, _: &OpenCompare, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_panel(window, cx);
+    }
+
+    fn on_open_dependencies(
+        &mut self,
+        _: &OpenDependencies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dependency_panel(window, cx);
+    }
+
     fn on_new_hex_view(
         &mut self,
         _: &NewHexView,
@@ -1597,6 +1969,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match &action {
+            DisasmMenuAction::ImportTrace => {
+                self.import_trace_dialog(window, cx);
+                return;
+            }
             DisasmMenuAction::ShowListing => {
                 self.open_disasm_tab(window, cx);
                 return;
@@ -1650,10 +2026,90 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Prompt for a trace JSON file and apply it to every disassembly tab in
+    /// this workspace. Tabs share the same document, so one mapping applies to
+    /// all listings and CFG graphs.
+    pub(crate) fn import_trace_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import trace".into()),
+        });
+        cx.spawn_in(window, async move |this, window| {
+            let result = receiver.await;
+            let _ = window.update(|_window, cx| {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                this.update(cx, |workspace, cx| match result {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                        let path = paths[0].clone();
+                        let tabs: Vec<_> = workspace
+                            .disasm_tabs
+                            .iter()
+                            .filter_map(|weak| workspace.weak_in_dock(weak, cx))
+                            .collect();
+                        if tabs.is_empty() {
+                            workspace.set_status(
+                                "Open a Disassembly tab before importing a trace",
+                                cx,
+                            );
+                            return;
+                        }
+                        let mut first_error = None;
+                        let mut applied = 0usize;
+                        let mut status = None;
+                        for tab in tabs {
+                            match tab.update(cx, |panel, cx| {
+                                let result = panel.import_trace_file(&path, cx);
+                                if result.is_ok() {
+                                    status = panel.trace_status();
+                                }
+                                result
+                            }) {
+                                Ok(()) => applied += 1,
+                                Err(err) => {
+                                    first_error.get_or_insert(err);
+                                }
+                            }
+                        }
+                        if applied > 0 {
+                            workspace.set_status(
+                                status.unwrap_or_else(|| {
+                                    format!(
+                                        "Imported trace {} into {applied} disassembly tab(s)",
+                                        path.display()
+                                    )
+                                }),
+                                cx,
+                            );
+                        } else if let Some(err) = first_error {
+                            workspace.set_status(format!("Trace import failed: {err}"), cx);
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        workspace.set_status(format!("File picker error: {err}"), cx);
+                    }
+                    Err(_) => {}
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Compact application menu strip in the workspace toolbar: File and
     /// Disassembly options that would otherwise fill the disassembly header.
     fn render_app_menus(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let disasm_root = cx.entity().downgrade();
+        let slice_root = cx.entity().downgrade();
+        let macho_slices = self.doc.read(cx).macho_slices().to_vec();
+        let selected_slice = self.doc.read(cx).macho_slice_index();
         let host = self.host.clone();
         let id = self.id;
         h_flex()
@@ -1666,13 +2122,36 @@ impl Workspace {
                     .ghost()
                     .label("File ▾")
                     .tooltip("Workspace, file, view and panel commands")
-                    .dropdown_menu(move |menu, _, cx| {
+                    .dropdown_menu(move |menu, window, cx| {
                         let mut menu = menu
                             .item(PopupMenuItem::new("New Workspace").action(Box::new(NewDoc)))
                             .item(PopupMenuItem::new("Open…").action(Box::new(OpenPath)))
                             .item(PopupMenuItem::new("Save").action(Box::new(SaveDoc)))
                             .item(PopupMenuItem::new("Save As…").action(Box::new(SaveAs)))
-                            .item(PopupMenuItem::new("Close Tab / Workspace").action(Box::new(CloseTab)))
+                            .item(PopupMenuItem::new("Close Tab / Workspace").action(Box::new(CloseTab)));
+                        if macho_slices.len() > 1 {
+                            let slices = macho_slices.clone();
+                            let root = slice_root.clone();
+                            menu = menu.submenu("Mach-O Slice", window, cx, move |mut submenu, _, _| {
+                                for slice in &slices {
+                                    let index = slice.index;
+                                    let root = root.clone();
+                                    submenu = submenu.item(
+                                        PopupMenuItem::new(format!("{} — {}", index, slice.label()))
+                                            .checked(index == selected_slice)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(root) = root.upgrade() {
+                                                    root.update(cx, |root, cx| {
+                                                        root.select_macho_slice(index, cx);
+                                                    });
+                                                }
+                                            }),
+                                    );
+                                }
+                                submenu
+                            });
+                        }
+                        let mut menu = menu
                             .separator()
                             .item(
                                 PopupMenuItem::new("New Hex View")
@@ -1696,6 +2175,22 @@ impl Workspace {
                             .item(
                                 PopupMenuItem::new("Data at Cursor Panel")
                                     .action(Box::new(OpenCursorData)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Structures Panel")
+                                    .action(Box::new(OpenStructures)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Code Search Panel")
+                                    .action(Box::new(OpenInstructionSearch)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Register Dependencies Panel")
+                                    .action(Box::new(OpenDependencies)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Binary Compare Panel")
+                                    .action(Box::new(OpenCompare)),
                             )
                             .separator();
                         let host_pop = host.clone();
@@ -1938,6 +2433,46 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("btn-structures")
+                    .xsmall()
+                    .ghost()
+                    .label("Structs")
+                    .tooltip("Open/close the user-defined structures panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_structures_panel(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-code-search")
+                    .xsmall()
+                    .ghost()
+                    .label("Search")
+                    .tooltip("Open/close the instruction and value search panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_instruction_search_panel(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-dependencies")
+                    .xsmall()
+                    .ghost()
+                    .label("Deps")
+                    .tooltip("Open/close the register dependency panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_dependency_panel(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-compare")
+                    .xsmall()
+                    .ghost()
+                    .label("Compare")
+                    .tooltip("Open/close the binary comparison panel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_compare_panel(window, cx);
+                    })),
+            )
+            .child(
                 div()
                     .max_w(px(200.0))
                     .min_w_0()
@@ -1993,7 +2528,18 @@ impl Render for Workspace {
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx))
             .is_some();
-        let active_info: Option<(SharedString, bool, u64, u64, usize, u64, usize, Option<String>)> = {
+        #[allow(clippy::type_complexity)]
+        let active_info: Option<(
+            SharedString,
+            bool,
+            u64,
+            u64,
+            usize,
+            u64,
+            usize,
+            Option<String>,
+            Option<(String, bool)>,
+        )> = {
             let doc = self.doc.read(cx);
             let app = self.app.read(cx);
             let entry = app.workspace(self.id);
@@ -2001,6 +2547,14 @@ impl Render for Workspace {
             let address_text = self
                 .current_hex_panel(cx)
                 .and_then(|panel| panel.read(cx).cursor_address_text(cx));
+            let notice = if let Some(backing) = doc.backing_notice() {
+                Some((backing, true))
+            } else {
+                match doc.detection() {
+                    crate::binary::DetectionStatus::Recognized(_) => None,
+                    status => Some((status.message(), false)),
+                }
+            };
             Some((
                 doc.name.clone(),
                 doc.buffer.is_dirty(),
@@ -2010,6 +2564,7 @@ impl Render for Workspace {
                 doc.buffer.owned_bytes(),
                 doc.buffer.piece_count(),
                 address_text,
+                notice,
             ))
         };
 
@@ -2061,6 +2616,7 @@ impl Render for Workspace {
             owned,
             pieces,
             address_text,
+            notice,
         )) = active_info
         {
             let mut right = h_flex()
@@ -2079,6 +2635,14 @@ impl Render for Workspace {
                     len,
                     human_size(len)
                 ));
+            if let Some((message, stale)) = notice {
+                right = right.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(if stale { theme::DIRTY } else { theme::ACCENT }))
+                        .child(message),
+                );
+            }
             if let Some(address_text) = address_text {
                 right = right.child(
                     div()
@@ -2130,6 +2694,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_bottom))
             .on_action(cx.listener(Self::on_toggle_navigator))
             .on_action(cx.listener(Self::on_open_cursor_data))
+            .on_action(cx.listener(Self::on_open_structures))
+            .on_action(cx.listener(Self::on_open_instruction_search))
+            .on_action(cx.listener(Self::on_open_dependencies))
+            .on_action(cx.listener(Self::on_open_compare))
             .on_action(cx.listener(Self::on_new_hex_view))
             .on_action(cx.listener(Self::on_new_disasm_view))
             .on_action(cx.listener(Self::on_pop_out_workspace))

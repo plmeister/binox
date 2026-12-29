@@ -9,9 +9,52 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use inst_model::{Address, ControlFlow, Instruction, MetadataKind, Operand, Target};
+use inst_model::{Address, ControlFlow, Instruction, MetadataKind, Operand};
 
 use crate::references::{ReferenceKind, references};
+
+/// How a function boundary was established.
+///
+/// Ordered roughly from strongest evidence to weakest; when several sources
+/// propose the same start, the highest-confidence origin is reported and all
+/// candidates are preserved in [`Function::candidate_origins`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FunctionOrigin {
+    UserDefined,
+    Symbol,
+    Import,
+    DebugInfo,
+    EntryPoint,
+    CallTarget,
+    Heuristic,
+}
+
+impl FunctionOrigin {
+    /// Base confidence (0..=100) for a boundary from this source.
+    pub const fn confidence(self) -> u8 {
+        match self {
+            Self::UserDefined => 100,
+            Self::Symbol => 100,
+            Self::Import => 95,
+            Self::DebugInfo => 90,
+            Self::EntryPoint => 85,
+            Self::CallTarget => 75,
+            Self::Heuristic => 40,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserDefined => "user-defined",
+            Self::Symbol => "symbol",
+            Self::Import => "import",
+            Self::DebugInfo => "debug-info",
+            Self::EntryPoint => "entry-point",
+            Self::CallTarget => "call-target",
+            Self::Heuristic => "heuristic",
+        }
+    }
+}
 
 /// One function: a contiguous run of instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +69,13 @@ pub struct Function {
     pub end: u64,
     /// Number of instructions in the function.
     pub instruction_count: usize,
+    /// Strongest evidence for this function's start boundary.
+    pub origin: FunctionOrigin,
+    /// Confidence (0..=100) of the reported boundary.
+    pub confidence: u8,
+    /// Every distinct origin that proposed this start address, in origin
+    /// kind order, so conflicting evidence is not lost.
+    pub candidate_origins: Vec<FunctionOrigin>,
 }
 
 /// The kind of a call edge.
@@ -75,10 +125,29 @@ pub struct CallGraph {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionHints {
     pub starts: BTreeSet<u64>,
+    /// Known provenance for start addresses. Addresses present in `starts` but
+    /// absent here are treated as entry-point hints for backwards
+    /// compatibility.
+    pub origins: BTreeMap<u64, BTreeSet<FunctionOrigin>>,
     pub internal_targets: BTreeSet<u64>,
     /// Split functions at address holes in the instruction list (recursive
     /// discovery omits unreachable data between functions).
     pub split_gaps: bool,
+}
+
+impl FunctionHints {
+    /// Register a function start with its provenance. Multiple origins for the
+    /// same address are preserved in the resulting function's candidates.
+    pub fn add_function(&mut self, address: u64, origin: FunctionOrigin) {
+        self.starts.insert(address);
+        self.origins.entry(address).or_default().insert(origin);
+    }
+
+    /// Record a user-defined function boundary. User boundaries outrank every
+    /// heuristic source when the same start also has inferred evidence.
+    pub fn add_user_function(&mut self, address: u64) {
+        self.add_function(address, FunctionOrigin::UserDefined);
+    }
 }
 
 impl CallGraph {
@@ -170,10 +239,8 @@ fn is_terminal(instruction: &Instruction) -> bool {
 /// entries. Branch targets are usually internal basic blocks of the same
 /// function and must not split it.
 fn direct_call_target(instruction: &Instruction) -> Option<u64> {
-    if let ControlFlow::Call { target } = &instruction.control_flow
-        && let Target::Direct(address) = target
-    {
-        return Some(address_of_value(*address));
+    if let ControlFlow::Call { target } = &instruction.control_flow {
+        return instruction.resolved_target(*target).map(address_of_value);
     }
     None
 }
@@ -204,13 +271,11 @@ fn target_addresses(instructions: &[Instruction]) -> BTreeSet<u64> {
 fn conditional_branch_targets(instructions: &[Instruction]) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for instruction in instructions {
-        if let ControlFlow::Branch {
-            target: Target::Direct(address),
-            condition,
-        } = &instruction.control_flow
+        if let ControlFlow::Branch { target, condition } = &instruction.control_flow
             && *condition != inst_model::Condition::Always
+            && let Some(address) = instruction.resolved_target(*target)
         {
-            out.insert(address_of_value(*address));
+            out.insert(address_of_value(address));
         }
     }
     out
@@ -256,6 +321,40 @@ pub fn identify_functions_with_names(
     names: &BTreeMap<u64, String>,
 ) -> Vec<Function> {
     identify_functions_with_hints(instructions, names, &FunctionHints::default())
+}
+
+fn function_provenance(
+    start: u64,
+    names: &BTreeMap<u64, String>,
+    hints: &FunctionHints,
+    call_targets: &BTreeSet<u64>,
+) -> (FunctionOrigin, u8, Vec<FunctionOrigin>) {
+    let mut candidates = BTreeSet::new();
+    if names.contains_key(&start) {
+        candidates.insert(FunctionOrigin::Symbol);
+    }
+    if let Some(origins) = hints.origins.get(&start) {
+        candidates.extend(origins.iter().copied());
+    }
+    if hints.starts.contains(&start) && hints.origins.get(&start).is_none() {
+        candidates.insert(FunctionOrigin::EntryPoint);
+    }
+    if call_targets.contains(&start) {
+        candidates.insert(FunctionOrigin::CallTarget);
+    }
+    if candidates.is_empty() {
+        candidates.insert(FunctionOrigin::Heuristic);
+    }
+    let chosen = candidates
+        .iter()
+        .copied()
+        .max_by_key(|origin| (origin.confidence(), std::cmp::Reverse(*origin)))
+        .unwrap_or(FunctionOrigin::Heuristic);
+    (
+        chosen,
+        chosen.confidence(),
+        candidates.into_iter().collect(),
+    )
 }
 
 /// Identify functions with explicit discovery hints for entry points and
@@ -307,12 +406,17 @@ pub fn identify_functions_with_hints(
             continue;
         }
         let start = address_of(slice.first().unwrap());
+        let (origin, confidence, candidate_origins) =
+            function_provenance(start, names, hints, &call_targets);
         out.push(Function {
             id: i as u64,
             name: function_name(slice, start, names),
             start,
             end: address_of(slice.last().unwrap()),
             instruction_count: slice.len(),
+            origin,
+            confidence,
+            candidate_origins,
         });
     }
     out
@@ -340,14 +444,14 @@ pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
             }
         }
         if let ControlFlow::Call { target } = &instruction.control_flow {
-            match target {
-                Target::Direct(address) => out.push(CallEdge {
+            match instruction.resolved_target(*target) {
+                Some(address) => out.push(CallEdge {
                     from: address_of(instruction),
-                    to: Some(address_of_value(*address)),
+                    to: Some(address_of_value(address)),
                     kind: CallKind::Direct,
                 }),
-                _ if metadata_calls => {}
-                _ => out.push(CallEdge {
+                None if metadata_calls => {}
+                None => out.push(CallEdge {
                     from: address_of(instruction),
                     to: indirect_call_target(instruction),
                     kind: CallKind::Indirect,
@@ -363,7 +467,7 @@ pub fn call_edges(instructions: &[Instruction]) -> Vec<CallEdge> {
 fn indirect_call_target(instruction: &Instruction) -> Option<u64> {
     if !matches!(
         &instruction.control_flow,
-        ControlFlow::Call { target } if !matches!(target, Target::Direct(_))
+        ControlFlow::Call { target } if !target.is_direct()
     ) {
         return None;
     }
@@ -411,7 +515,7 @@ pub fn function_call_edges(instructions: &[Instruction]) -> Vec<FunctionCallEdge
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inst_model::{InstructionSet, MetadataKind, MetadataRef, OperandAccess, OperandEntry};
+    use inst_model::{InstructionSet, MetadataKind, MetadataRef, OperandAccess, OperandEntry, Target};
 
     fn insn(address: u64, control_flow: ControlFlow) -> Instruction {
         Instruction::new(
@@ -627,4 +731,62 @@ mod tests {
         assert_eq!(funcs[0].end, 0x1004);
         assert_eq!(funcs[0].instruction_count, 3);
     }
+    #[test]
+    fn user_defined_boundary_outranks_inferred_origins_and_preserves_candidates() {
+        let insns = vec![
+            insn(
+                0x1000,
+                ControlFlow::Call {
+                    target: Target::Direct(Address::Virtual(0x2000)),
+                },
+            ),
+            insn(0x1005, ControlFlow::Return),
+            insn(0x2000, ControlFlow::Sequential),
+            insn(0x2004, ControlFlow::Return),
+        ];
+        let names = BTreeMap::from([
+            (0x1000, "main".to_string()),
+            (0x2000, "callee".to_string()),
+        ]);
+        let mut hints = FunctionHints::default();
+        hints.add_user_function(0x2000);
+        // 0x2000 is also a call target, a symbol and a user boundary.
+        let funcs = identify_functions_with_hints(&insns, &names, &hints);
+        assert_eq!(funcs.len(), 2);
+        let callee = &funcs[1];
+        assert_eq!(callee.start, 0x2000);
+        assert_eq!(callee.name, "callee");
+        assert_eq!(callee.origin, FunctionOrigin::UserDefined);
+        assert_eq!(callee.confidence, 100);
+        assert_eq!(
+            callee.candidate_origins,
+            vec![
+                FunctionOrigin::UserDefined,
+                FunctionOrigin::Symbol,
+                FunctionOrigin::CallTarget,
+            ]
+        );
+    }
+
+    #[test]
+    fn boundary_without_evidence_is_marked_heuristic() {
+        let insns = vec![
+            insn(0x1000, ControlFlow::Sequential),
+            insn(0x1004, ControlFlow::Return),
+        ];
+        let funcs = identify_functions(&insns);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].origin, FunctionOrigin::Heuristic);
+        assert_eq!(funcs[0].confidence, FunctionOrigin::Heuristic.confidence());
+    }
+
+    #[test]
+    fn legacy_start_hint_is_treated_as_entry_point() {
+        let insns = vec![insn(0x1000, ControlFlow::Return)];
+        let mut hints = FunctionHints::default();
+        hints.starts.insert(0x1000);
+        let funcs = identify_functions_with_hints(&insns, &BTreeMap::new(), &hints);
+        assert_eq!(funcs[0].origin, FunctionOrigin::EntryPoint);
+    }
+
 }

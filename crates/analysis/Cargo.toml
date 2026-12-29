@@ -7,3 +7,7 @@ license = "MIT"
 
 [dependencies]
 inst-model = { path = "../inst-model" }
+
+[dev-dependencies]
+inst-decoders = { path = "../decoders" }
+serde_json = "1"

@@ -21,6 +21,9 @@
 //! - `addr <value>` — describe as VA/RVA/file offset/section
 //! - `rebase <base>|reset` — override the image base for address conversions
 //! - `search <text|utf16|utf16le|utf16be|hex|imm> <query>` — search contents
+//! - `isearch [arch] <query>` — instruction/value search across executable sections
+//! - `deps [arch] <address> [register]` — register definitions/uses reaching an instruction
+//! - `struct add <file> | list | show <name> [base] | remove <name> | clear` — load, inspect and parse user-defined binary structures
 //! - `patch <offset> <hex bytes>` / `nop <arch> <offset> [len]` / `save [path]` — edit and write a patched copy
 //! - `--script <file>` / `--exec "<cmd>; ..."` run commands non-interactively
 //! - `--json` (or a per-command `--json` suffix) emits one compact JSON object
@@ -59,6 +62,12 @@ struct Console {
     rebase: Option<u64>,
     /// Instruction rendering options (ARM push/pop vs stm/ldm).
     options: DisasmOptions,
+    /// Selected slice of a Mach-O universal binary.
+    macho_slice: usize,
+    /// Imported execution trace mapped to the open binary, if any.
+    trace: Option<crate::trace::TraceImport>,
+    /// Display path of the imported trace file, for status output.
+    trace_path: Option<String>,
 }
 
 impl Console {
@@ -70,6 +79,47 @@ impl Console {
             json_now: json,
             rebase: None,
             options,
+            macho_slice: 0,
+            trace: None,
+            trace_path: None,
+        }
+    }
+
+    /// User-defined function starts persisted in the open file's sidecar.
+    fn user_functions(&self) -> Vec<u64> {
+        self.path
+            .as_deref()
+            .map(crate::annotations::Annotations::load)
+            .map(|annotations| annotations.function_starts().collect())
+            .unwrap_or_default()
+    }
+
+    fn set_user_function(&mut self, address: u64, start: bool) {
+        let Some(path) = self.path.clone() else {
+            self.emit_fail("function", "No file open");
+            return;
+        };
+        let mut annotations = crate::annotations::Annotations::load(&path);
+        let changed = annotations.set_function_start(address, start);
+        if changed {
+            if let Err(err) = annotations.save(&path) {
+                self.emit_fail("function", &format!("Could not save annotations: {err}"));
+                return;
+            }
+        }
+        if self.json_now {
+            emit_json(json!({
+                "command": "function",
+                "ok": true,
+                "address": address,
+                "user_defined": start,
+                "changed": changed,
+            }));
+        } else {
+            println!(
+                "{}user-defined function at {address:#x}",
+                if start { "" } else { "cleared " }
+            );
         }
     }
 
@@ -86,16 +136,35 @@ impl Console {
             Ok(path) => match DocumentBuffer::open(&path) {
                 Ok(buffer) => {
                     let display_path = path.display().to_string();
+                    let project_status =
+                        crate::annotations::Annotations::load_checked(&path).1;
                     self.buffer = Some(buffer);
                     self.path = Some(path);
+                    self.macho_slice = 0;
+                    self.trace = None;
+                    self.trace_path = None;
+                    let detection = match self.parse_info() {
+                        Ok(Some(info)) => binary::DetectionStatus::Recognized(info.format),
+                        Ok(None) => binary::DetectionStatus::Unsupported,
+                        Err(err) => binary::DetectionStatus::Malformed(err),
+                    };
                     if self.json_now {
                         emit_json(json!({
                             "command": "open",
                             "ok": true,
                             "path": display_path,
+                            "detection": detection.message(),
+                            "recognised": detection.is_recognized(),
+                            "project": project_status.json(),
                         }));
                     } else {
                         println!("Opened {display_path}");
+                        if !detection.is_recognized() {
+                            println!("warning: {}", detection.message());
+                        }
+                        if let Some(warning) = project_status.warning() {
+                            println!("warning: {warning}");
+                        }
                     }
                 }
                 Err(err) => self.emit_fail("open", &format!("Could not open {raw}: {err}")),
@@ -273,27 +342,67 @@ impl Console {
             self.options,
         ) {
             Ok(insns) => {
+                let coverage = self.trace.as_ref().map(|trace| trace.coverage(&insns));
                 if self.json_now {
                     let instructions: Vec<Value> = insns
                         .iter()
                         .map(|insn| {
-                            json!({
+                            let mut value = json!({
                                 "address": insn.address_u64(),
                                 "size": insn.size,
                                 "text": insn.text(),
-                            })
+                                "execution_state": execution_state_json(insn.execution_state),
+                                "it_state": it_state_json(insn.it_state),
+                            });
+                            if let Some(coverage) = coverage.as_ref()
+                                && let Some(object) = value.as_object_mut()
+                            {
+                                let count = coverage
+                                    .instruction_counts
+                                    .get(&insn.address_u64())
+                                    .copied()
+                                    .unwrap_or(0);
+                                object.insert("execution_count".into(), json!(count));
+                                object.insert("executed".into(), json!(count > 0));
+                            }
+                            value
                         })
                         .collect();
-                    emit_json(json!({
+                    let mut value = json!({
                         "command": "disasm",
                         "arch": arch.label(),
                         "offset": offset,
                         "count": count,
                         "instructions": instructions,
-                    }));
+                    });
+                    if let Some(coverage) = coverage.as_ref()
+                        && let Some(object) = value.as_object_mut()
+                    {
+                        object.insert("trace".into(), trace_coverage_json(coverage));
+                    }
+                    emit_json(value);
                 } else {
                     for insn in insns {
-                        println!("{}: {}", format!("{:08X}", insn.address_u64()), insn.text());
+                        let trace = coverage
+                            .as_ref()
+                            .map(|coverage| {
+                                let count = coverage
+                                    .instruction_counts
+                                    .get(&insn.address_u64())
+                                    .copied()
+                                    .unwrap_or(0);
+                                if count > 0 {
+                                    format!("  ; executed {count}x")
+                                } else {
+                                    "  ; not executed".to_string()
+                                }
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "{}: {}{trace}",
+                            format!("{:08X}", insn.address_u64()),
+                            insn.text()
+                        );
                     }
                 }
             }
@@ -425,7 +534,7 @@ impl Console {
                 names.insert(0u64, method.name.clone());
                 let title = format!("{} [RVA {:#x}]", method.name, method.rva);
                 let mut method_json = json_mode.then(|| {
-                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None)
+                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None, None)
                 });
                 if let Some(pdb) = embedded_pdb.or_else(|| {
                     sibling_pdb
@@ -466,6 +575,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                         None,
                     );
@@ -538,6 +648,7 @@ impl Console {
                         &names,
                         None,
                         None,
+                        None,
                     ));
                 } else {
                     print_analysis(
@@ -547,6 +658,7 @@ impl Console {
                         &instructions,
                         focus,
                         &names,
+                        None,
                         None,
                         None,
                     );
@@ -654,6 +766,7 @@ impl Console {
                         &names,
                         None,
                         Some(&hints),
+                        None,
                     );
                     if let Some(object) = value.as_object_mut() {
                         object.insert("function_index".into(), json!(function.index));
@@ -688,6 +801,7 @@ impl Console {
                         &names,
                         None,
                         Some(&hints),
+                        None,
                     );
                 }
             }
@@ -736,8 +850,15 @@ impl Console {
             }
             None => vec![binary::raw_section(len)],
         };
-        let discovered =
-            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options);
+        let user_functions = self.user_functions();
+        let discovered = discovery::discover_with_options_and_user_functions(
+            arch,
+            info.as_ref(),
+            buffer,
+            max_instructions,
+            self.options,
+            &user_functions,
+        );
         let use_discovery = discovered
             .as_ref()
             .is_some_and(|result| !result.instructions.is_empty());
@@ -810,6 +931,13 @@ impl Console {
                     .filter(|address| in_section(address))
                     .copied()
                     .collect();
+                hints.origins = result
+                    .hints
+                    .origins
+                    .iter()
+                    .filter(|(address, _)| in_section(address))
+                    .map(|(address, origins)| (*address, origins.clone()))
+                    .collect();
                 hints.internal_targets = result
                     .hints
                     .internal_targets
@@ -820,6 +948,13 @@ impl Console {
                 for function in &result.functions {
                     if in_section(&function.start) {
                         hints.starts.insert(function.start);
+                        for origin in &function.candidate_origins {
+                            hints
+                                .origins
+                                .entry(function.start)
+                                .or_default()
+                                .insert(*origin);
+                        }
                     }
                 }
                 hints.split_gaps = result.hints.split_gaps;
@@ -864,6 +999,7 @@ impl Console {
                     &symbol_names,
                     dwarf,
                     hints_ref,
+                    self.trace.as_ref(),
                 ));
             } else {
                 print_analysis(
@@ -875,6 +1011,7 @@ impl Console {
                     &symbol_names,
                     dwarf,
                     hints_ref,
+                    self.trace.as_ref(),
                 );
             }
         }
@@ -945,9 +1082,15 @@ impl Console {
             .as_ref()
             .map(|info| info.format.label())
             .unwrap_or("unknown");
-        let Some(result) =
-            discovery::discover_with_options(arch, info.as_ref(), buffer, max_instructions, self.options)
-        else {
+        let user_functions = self.user_functions();
+        let Some(result) = discovery::discover_with_options_and_user_functions(
+            arch,
+            info.as_ref(),
+            buffer,
+            max_instructions,
+            self.options,
+            &user_functions,
+        ) else {
             self.emit_fail(
                 "discover",
                 &format!(
@@ -1002,12 +1145,14 @@ impl Console {
         println!("functions ({}):", result.functions.len());
         for function in result.functions.iter().take(64) {
             println!(
-                "  [{}] {} {:#x}..{:#x} ({} insns)",
+                "  [{}] {} {:#x}..{:#x} ({} insns) [{} {}%]",
                 function.id,
                 function.name,
                 function.start,
                 function.end,
                 function.instruction_count,
+                function.origin.as_str(),
+                function.confidence,
             );
         }
         if result.functions.len() > 64 {
@@ -1064,18 +1209,115 @@ impl Console {
             return Err("No file open".to_string());
         };
         let len = buffer.len();
-        binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len))
+        let read = |off: u64, read_len: usize| buffer.slice(off, read_len);
+        let slices = binary::macho::list_fat_slices(len, &read)?;
+        let selected = (!slices.is_empty()).then_some(self.macho_slice);
+        binary::parse_file_with_macho_slice(len, &read, selected)
+    }
+
+    fn slice_command(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("slice", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let slices = match binary::macho::list_fat_slices(len, &|off, read_len| {
+            buffer.slice(off, read_len)
+        }) {
+            Ok(slices) => slices,
+            Err(err) => {
+                self.emit_fail("slice", &format!("Could not parse Mach-O slices: {err}"));
+                return;
+            }
+        };
+        if slices.is_empty() {
+            self.emit_fail("slice", "Not a Mach-O universal binary");
+            return;
+        }
+        if let Some(raw) = args.first() {
+            if raw == "list" {
+                if json_mode {
+                    let items: Vec<Value> = slices
+                        .iter()
+                        .map(|slice| {
+                            json!({
+                                "index": slice.index,
+                                "arch": slice.arch,
+                                "cputype": slice.cputype,
+                                "cpusubtype": slice.cpusubtype,
+                                "offset": slice.offset,
+                                "size": slice.size,
+                                "selected": slice.index == self.macho_slice,
+                            })
+                        })
+                        .collect();
+                    emit_json(json!({
+                        "command": "slice",
+                        "ok": true,
+                        "selected": self.macho_slice,
+                        "slices": items,
+                    }));
+                } else {
+                    for slice in &slices {
+                        println!(
+                            "{}slice {}: {} (offset {:#x}, {} bytes)",
+                            if slice.index == self.macho_slice { "* " } else { "  " },
+                            slice.index,
+                            slice.arch,
+                            slice.offset,
+                            slice.size
+                        );
+                    }
+                }
+                return;
+            }
+            let index = match raw.parse::<usize>() {
+                Ok(index) => index,
+                Err(_) => {
+                    self.emit_fail("slice", "Usage: slice [list|<index>]");
+                    return;
+                }
+            };
+            if index >= slices.len() {
+                self.emit_fail(
+                    "slice",
+                    &format!("Slice {index} is out of range ({} available)", slices.len()),
+                );
+                return;
+            }
+            self.macho_slice = index;
+        }
+        let selected = &slices[self.macho_slice];
+        if json_mode {
+            emit_json(json!({
+                "command": "slice",
+                "ok": true,
+                "selected": selected.index,
+                "arch": selected.arch,
+                "offset": selected.offset,
+                "size": selected.size,
+            }));
+        } else {
+            println!(
+                "Mach-O slice {}: {} (offset {:#x}, {} bytes)",
+                selected.index, selected.arch, selected.offset, selected.size
+            );
+        }
     }
 
     fn parsed_info_or_fail(&self, command: &str) -> Option<binary::BinaryInfo> {
         match self.parse_info() {
             Ok(Some(info)) => Some(info),
             Ok(None) => {
-                self.emit_fail(command, "Unrecognised or unreadable binary format");
+                self.emit_fail(
+                    command,
+                    "Unsupported file format (not a recognised binary container); raw inspection is still available",
+                );
                 None
             }
             Err(err) => {
-                self.emit_fail(command, &err);
+                self.emit_fail(command, &format!("Malformed binary: {err}"));
                 None
             }
         }
@@ -1099,6 +1341,12 @@ impl Console {
         } else {
             info.sections.iter().collect()
         };
+        let slices = self.buffer.as_ref().map(|buffer| {
+            let len = buffer.len();
+            binary::macho::list_fat_slices(len, &|off, read_len| buffer.slice(off, read_len))
+                .unwrap_or_default()
+        });
+        let slices = slices.unwrap_or_default();
         if json_mode {
             let sections: Vec<Value> = sections
                 .iter()
@@ -1109,6 +1357,18 @@ impl Console {
                         "offset": section.offset,
                         "size": section.size,
                         "executable": section.executable,
+                    })
+                })
+                .collect();
+            let slice_json: Vec<Value> = slices
+                .iter()
+                .map(|slice| {
+                    json!({
+                        "index": slice.index,
+                        "arch": slice.arch,
+                        "offset": slice.offset,
+                        "size": slice.size,
+                        "selected": slice.index == self.macho_slice,
                     })
                 })
                 .collect();
@@ -1127,10 +1387,17 @@ impl Console {
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
                 "wasm": info.wasm.as_ref().map(wasm_summary_json),
                 "dwarf": info.dwarf.as_ref().map(dwarf_summary_json),
+                "macho_slices": slice_json,
+                "selected_macho_slice": self.macho_slice,
             }));
             return;
         }
         println!("format: {}", info.format.label());
+        if slices.len() > 1 {
+            if let Some(slice) = slices.get(self.macho_slice) {
+                println!("slice: {} ({})", slice.index, slice.label());
+            }
+        }
         println!("size: {size} bytes ({size:#x})");
         if let Some(entry) = info.entry {
             let described = info.describe_address_with_base(entry, self.rebase);
@@ -2223,6 +2490,728 @@ impl Console {
         }
     }
 
+    fn function_command(&mut self, args: &[String]) {
+        let (clear, raw) = match args {
+            [raw] => (false, raw.as_str()),
+            [mode, raw] if mode == "clear" || mode == "remove" => (true, raw.as_str()),
+            _ => {
+                self.emit_fail("function", "Usage: function <address> | function clear <address>");
+                return;
+            }
+        };
+        let Some(address) = parse_number(raw) else {
+            self.emit_fail("function", &format!("Invalid address: {raw}"));
+            return;
+        };
+        self.set_user_function(address, !clear);
+    }
+
+    fn dependency_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail(
+                "deps",
+                "Usage: deps [arch] <address> [register]  (address is instruction VA/file-offset)",
+            );
+            return;
+        }
+        let (arch, rest): (disasm::Arch, &[String]) =
+            if let Some(arch) = disasm::Arch::parse(&args[0]) {
+                (arch, &args[1..])
+            } else {
+                (disasm::Arch::default(), args)
+            };
+        let Some(raw_address) = rest.first() else {
+            self.emit_fail("deps", "Missing instruction address");
+            return;
+        };
+        let address = match crate::util::parse_offset(raw_address) {
+            Ok(address) => address,
+            Err(err) => {
+                self.emit_fail("deps", &err);
+                return;
+            }
+        };
+        let filter = rest.get(1).map(String::as_str);
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("deps", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let info = self.parse_info().ok().flatten();
+        let (sections, _) = crate::instruction_search::collect_sections(
+            info.as_ref(),
+            len,
+            |offset, read_len| buffer.slice(offset, read_len),
+        );
+        let mut found = None;
+        for section in &sections {
+            let Ok(instructions) = disasm::disassemble_with_options(
+                arch,
+                &section.bytes,
+                section.address,
+                crate::instruction_search::DEFAULT_MAX_INSTRUCTIONS,
+                self.options,
+            ) else {
+                continue;
+            };
+            if let Some(index) = instructions
+                .iter()
+                .position(|insn| insn.address_u64() == address)
+            {
+                let snapshot = crate::dependencies::snapshot_for_instruction(
+                    &instructions,
+                    index,
+                    filter,
+                );
+                if let Some(snapshot) = snapshot {
+                    found = Some((section.name.clone(), snapshot));
+                    break;
+                }
+            }
+        }
+        let Some((section_name, snapshot)) = found else {
+            self.emit_fail(
+                "deps",
+                &format!(
+                    "No decoded {} instruction at {address:#x}; provide the address used by disassembly (section VA for mapped binaries, file offset for raw files)",
+                    arch.label()
+                ),
+            );
+            return;
+        };
+        if self.json_now {
+            let mut value = snapshot.to_json();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("arch".into(), json!(arch.label()));
+                object.insert("section".into(), json!(section_name));
+            }
+            emit_json(value);
+        } else {
+            println!(
+                "{} {:#x}  {}  [reads: {} | writes: {}]",
+                arch.label(),
+                snapshot.selected_address,
+                snapshot.selected_text,
+                if snapshot.reads.is_empty() {
+                    "-".to_string()
+                } else {
+                    snapshot.reads.join(", ")
+                },
+                if snapshot.writes.is_empty() {
+                    "-".to_string()
+                } else {
+                    snapshot.writes.join(", ")
+                }
+            );
+            if !snapshot.filter_matched {
+                println!(
+                    "  register filter '{}' did not match any register in {}",
+                    snapshot.filter.as_deref().unwrap_or(""),
+                    section_name
+                );
+            }
+            let print_links = |title: &str, links: &[crate::dependencies::DependencyLink]| {
+                println!("  {title}: {}", links.len());
+                for link in links {
+                    println!(
+                        "    {:#010x}  {:<8}  {}{}",
+                        link.address,
+                        link.register,
+                        link.text,
+                        if link.branch_merge { "  [merge]" } else { "" }
+                    );
+                }
+            };
+            print_links("definitions reaching selected uses", &snapshot.backward);
+            print_links("uses reached by selected writes", &snapshot.forward);
+            print_links("overwritten definitions", &snapshot.overwritten);
+        }
+    }
+
+    fn compare_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail("compare", "Usage: compare <other-file>");
+            return;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("compare", "No file open");
+            return;
+        };
+        let raw_path = args.join(" ");
+        let other_path = match crate::util::resolve_path(&raw_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.emit_fail("compare", &err);
+                return;
+            }
+        };
+        let other_buffer = match DocumentBuffer::open(&other_path) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                self.emit_fail(
+                    "compare",
+                    &format!("Could not open {}: {err}", other_path.display()),
+                );
+                return;
+            }
+        };
+        let first_label = self
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "current buffer".to_string());
+        let second_label = other_path.display().to_string();
+        let first_info = self.parse_info().ok().flatten();
+        let second_info = crate::compare::parse_buffer_info(&other_buffer).ok().flatten();
+        let comparison = crate::compare::compare_buffers(
+            &first_label,
+            buffer,
+            first_info.as_ref(),
+            &second_label,
+            &other_buffer,
+            second_info.as_ref(),
+        );
+        if self.json_now {
+            emit_json(comparison.to_json());
+            return;
+        }
+        println!(
+            "{} vs {} — {}",
+            first_label,
+            second_label,
+            crate::compare::summary_line(&comparison)
+        );
+        for section in &comparison.sections {
+            if section.status != crate::compare::SectionStatus::Identical {
+                println!(
+                    "  section {:<20} {:<9} {} change(s){}",
+                    section.name,
+                    section.status.label(),
+                    section.changes.len(),
+                    if section.executable { "  [code]" } else { "" }
+                );
+            }
+        }
+        for change in &comparison.changes {
+            println!("  {}", crate::compare::change_label(change));
+        }
+    }
+
+    fn instruction_search_command(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.emit_fail(
+                "isearch",
+                "Usage: isearch [arch] <imm <value> [width=<bits>] | seq <insn> | <insn> ... | reg <register> [read|write|readwrite] | target <address> [any|call|branch]> [reads:<reg>] [writes:<reg>]",
+            );
+            return;
+        }
+        let (arch, query_args): (disasm::Arch, &[String]) =
+            if let Some(arch) = disasm::Arch::parse(&args[0]) {
+                if args.len() < 2 {
+                    self.emit_fail("isearch", "Missing instruction search query");
+                    return;
+                }
+                (arch, &args[1..])
+            } else {
+                (disasm::Arch::default(), args)
+            };
+        let raw_query = query_args.join(" ");
+        let query = match crate::instruction_search::InstructionQuery::parse(&raw_query) {
+            Ok(query) => query,
+            Err(err) => {
+                self.emit_fail("isearch", &err);
+                return;
+            }
+        };
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("isearch", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let info = self.parse_info().ok().flatten();
+        let (sections, _) = crate::instruction_search::collect_sections(
+            info.as_ref(),
+            len,
+            |offset, read_len| buffer.slice(offset, read_len),
+        );
+        let report = crate::instruction_search::search_sections(
+            arch,
+            &sections,
+            &query,
+            self.options,
+            crate::instruction_search::SearchLimits::default(),
+        );
+        if self.json_now {
+            emit_json(report.to_json());
+        } else {
+            println!(
+                "{} {}: {} match(es) · scanned {} instruction(s) in {} section(s){}",
+                report.arch,
+                report.query,
+                report.hits.len(),
+                report.instructions_scanned,
+                report.sections_scanned,
+                if report.truncated { " (truncated)" } else { "" }
+            );
+            for error in &report.errors {
+                println!("  warning: {error}");
+            }
+            for hit in &report.hits {
+                println!(
+                    "  {:>10}  {:>2}  {:<40}  {}",
+                    format!("{:#x}", hit.address),
+                    hit.size,
+                    hit.text,
+                    hit.detail
+                );
+            }
+        }
+    }
+
+    fn structure_command(&mut self, args: &[String]) {
+        let Some(sub) = args.first().map(String::as_str) else {
+            self.emit_fail(
+                "struct",
+                "Usage: struct add <file> | list | show <name> [base] | remove <name> | clear",
+            );
+            return;
+        };
+        match sub {
+            "add" | "load" => {
+                let raw_path = args[1..].join(" ");
+                if raw_path.trim().is_empty() {
+                    self.emit_fail("struct", "Usage: struct add <file.json>");
+                    return;
+                }
+                let path = match crate::util::resolve_path(&raw_path) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.emit_fail("struct", &err);
+                        return;
+                    }
+                };
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.emit_fail(
+                            "struct",
+                            &format!("Could not read {}: {err}", path.display()),
+                        );
+                        return;
+                    }
+                };
+                let defs = match crate::structures::parse_structure_json(&text) {
+                    Ok(defs) => defs,
+                    Err(err) => {
+                        self.emit_fail("struct", &err);
+                        return;
+                    }
+                };
+                let Some(doc_path) = self.path.clone() else {
+                    self.emit_fail("struct", "No file open (structures are stored in its sidecar)");
+                    return;
+                };
+                let mut annotations = crate::annotations::Annotations::load(&doc_path);
+                let mut names = Vec::new();
+                let mut changed = false;
+                for def in &defs {
+                    changed |= annotations.set_structure(def);
+                    names.push(def.name.clone());
+                }
+                if changed {
+                    if let Err(err) = annotations.save(&doc_path) {
+                        self.emit_fail("struct", &format!("Could not save annotations: {err}"));
+                        return;
+                    }
+                }
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "struct",
+                        "ok": true,
+                        "action": "add",
+                        "structures": names,
+                        "changed": changed,
+                        "source": path.display().to_string(),
+                    }));
+                } else {
+                    println!(
+                        "Loaded {} structure definition(s) from {}: {}",
+                        names.len(),
+                        path.display(),
+                        names.join(", ")
+                    );
+                }
+            }
+            "list" | "ls" => {
+                let Some(doc_path) = self.path.clone() else {
+                    self.emit_fail("struct", "No file open");
+                    return;
+                };
+                let annotations = crate::annotations::Annotations::load(&doc_path);
+                let names: Vec<String> = annotations.structures().keys().cloned().collect();
+                if self.json_now {
+                    let items: Vec<Value> = annotations
+                        .structures()
+                        .iter()
+                        .map(|(name, value)| {
+                            let fields = value
+                                .get("fields")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            json!({"name": name, "fields": fields})
+                        })
+                        .collect();
+                    emit_json(json!({
+                        "command": "struct",
+                        "ok": true,
+                        "action": "list",
+                        "structures": items,
+                    }));
+                } else if names.is_empty() {
+                    println!("No structure definitions in the sidecar");
+                } else {
+                    for (name, value) in annotations.structures() {
+                        let fields = value
+                            .get("fields")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0);
+                        println!("{name} ({fields} field(s))");
+                    }
+                }
+            }
+            "show" | "parse" => {
+                let Some(name) = args.get(1) else {
+                    self.emit_fail("struct", "Usage: struct show <name> [base_offset]");
+                    return;
+                };
+                let base = match args.get(2) {
+                    Some(raw) => match crate::util::parse_offset(raw) {
+                        Ok(base) => base,
+                        Err(err) => {
+                            self.emit_fail("struct", &err);
+                            return;
+                        }
+                    },
+                    None => 0,
+                };
+                let Some(doc_path) = self.path.clone() else {
+                    self.emit_fail("struct", "No file open");
+                    return;
+                };
+                let annotations = crate::annotations::Annotations::load(&doc_path);
+                let def = match annotations.structure_def(name) {
+                    Ok(Some(def)) => def,
+                    Ok(None) => {
+                        self.emit_fail("struct", &format!("No structure named '{name}'"));
+                        return;
+                    }
+                    Err(err) => {
+                        self.emit_fail("struct", &err);
+                        return;
+                    }
+                };
+                let info = self.parse_info().ok().flatten();
+                let len = self.buffer.as_ref().map(DocumentBuffer::len).unwrap_or(0);
+                let rebase = self.rebase;
+                let resolver = |space, target| {
+                    crate::structures::resolve_reference(
+                        info.as_ref(),
+                        len,
+                        rebase,
+                        space,
+                        target,
+                    )
+                };
+                let parsed = {
+                    let Some(buffer) = self.buffer.as_ref() else {
+                        self.emit_fail("struct", "No file open");
+                        return;
+                    };
+                    crate::structures::parse_structure_with(
+                        &def,
+                        base,
+                        len,
+                        |offset, read_len| {
+                            let end = offset.checked_add(read_len as u64)?;
+                            (end <= len).then(|| buffer.slice(offset, read_len))
+                        },
+                        &resolver,
+                    )
+                };
+                if self.json_now {
+                    let mut value = parsed.to_json();
+                    if let Value::Object(ref mut object) = value {
+                        object.insert("command".into(), Value::String("struct".into()));
+                        object.insert("ok".into(), Value::Bool(true));
+                        object.insert("action".into(), Value::String("show".into()));
+                    }
+                    emit_json(value);
+                } else {
+                    println!(
+                        "{} @ {:#x} ({} bytes{})",
+                        parsed.name,
+                        parsed.base_offset,
+                        parsed.size,
+                        if parsed.truncated { ", truncated" } else { "" }
+                    );
+                    for field in &parsed.fields {
+                        print_parsed_field(field, 0);
+                    }
+                }
+            }
+            "remove" | "delete" | "rm" => {
+                let Some(name) = args.get(1) else {
+                    self.emit_fail("struct", "Usage: struct remove <name>");
+                    return;
+                };
+                let Some(doc_path) = self.path.clone() else {
+                    self.emit_fail("struct", "No file open");
+                    return;
+                };
+                let mut annotations = crate::annotations::Annotations::load(&doc_path);
+                let removed = annotations.remove_structure(name);
+                if removed {
+                    if let Err(err) = annotations.save(&doc_path) {
+                        self.emit_fail("struct", &format!("Could not save annotations: {err}"));
+                        return;
+                    }
+                }
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "struct",
+                        "ok": true,
+                        "action": "remove",
+                        "name": name,
+                        "removed": removed,
+                    }));
+                } else if removed {
+                    println!("Removed structure '{name}'");
+                } else {
+                    println!("No structure named '{name}'");
+                }
+            }
+            "clear" => {
+                let Some(doc_path) = self.path.clone() else {
+                    self.emit_fail("struct", "No file open");
+                    return;
+                };
+                let mut annotations = crate::annotations::Annotations::load(&doc_path);
+                let cleared = annotations.clear_structures();
+                if cleared {
+                    if let Err(err) = annotations.save(&doc_path) {
+                        self.emit_fail("struct", &format!("Could not save annotations: {err}"));
+                        return;
+                    }
+                }
+                if self.json_now {
+                    emit_json(json!({
+                        "command": "struct",
+                        "ok": true,
+                        "action": "clear",
+                        "cleared": cleared,
+                    }));
+                } else if cleared {
+                    println!("Cleared all structure definitions");
+                } else {
+                    println!("No structure definitions to clear");
+                }
+            }
+            other => {
+                self.emit_fail(
+                    "struct",
+                    &format!(
+                        "Unknown struct subcommand '{other}'. Usage: struct add <file> | list | show <name> [base] | remove <name> | clear"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn project_command(&self) {
+        let Some(path) = self.path.as_deref() else {
+            self.emit_fail("project", "No file open");
+            return;
+        };
+        let (annotations, status) = crate::annotations::Annotations::load_checked(path);
+        let counts = json!({
+            "labels": annotations.label_count(),
+            "notes": annotations.note_count(),
+            "tags": annotations.tag_count(),
+            "functions": annotations.function_count(),
+            "structures": annotations.structure_count(),
+            "interpretations": annotations.interpretation_count(),
+        });
+        if self.json_now {
+            let mut value = status.json();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("command".into(), json!("project"));
+                object.insert("ok".into(), json!(true));
+                object.insert(
+                    "path".into(),
+                    json!(path.display().to_string()),
+                );
+                object.insert(
+                    "sidecar".into(),
+                    json!(crate::annotations::Annotations::sidecar_path(path).display().to_string()),
+                );
+                object.insert("status".into(), json!(status.label()));
+                object.insert("counts".into(), counts);
+            }
+            emit_json(value);
+        } else {
+            println!(
+                "Project {}: {}",
+                crate::annotations::Annotations::sidecar_path(path).display(),
+                status.label()
+            );
+            if let Some(warning) = status.warning() {
+                println!("warning: {warning}");
+            }
+            println!(
+                "  {} label(s), {} note(s), {} tag(s), {} function(s), {} structure(s), {} interpretation(s){}",
+                annotations.label_count(),
+                annotations.note_count(),
+                annotations.tag_count(),
+                annotations.function_count(),
+                annotations.structure_count(),
+                annotations.interpretation_count(),
+                if status.applied() { "" } else { " (not applied)" }
+            );
+        }
+    }
+
+    fn trace_command(&mut self, args: &[String]) {
+        let action = args.first().map(String::as_str).unwrap_or("show");
+        let json_mode = self.json_now;
+        match action {
+            "import" | "load" => {
+                let raw_path = args.get(1..).unwrap_or(&[]).join(" ");
+                if raw_path.trim().is_empty() {
+                    self.emit_fail("trace", "Usage: trace import <trace.json>");
+                    return;
+                }
+                let path = match crate::util::resolve_path(&raw_path) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Bad trace path: {err}"));
+                        return;
+                    }
+                };
+                let contents = match std::fs::read_to_string(&path) {
+                    Ok(contents) => contents,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Could not read trace {}: {err}", path.display()));
+                        return;
+                    }
+                };
+                let parsed = match crate::trace::ParsedTrace::parse(&contents) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        self.emit_fail("trace", &format!("Invalid trace: {err}"));
+                        return;
+                    }
+                };
+                let (sections, image_base) = match self.buffer.as_ref() {
+                    Some(buffer) => {
+                        let len = buffer.len();
+                        match self.parse_info() {
+                            Ok(Some(info)) => {
+                                let sections = if info.sections.is_empty() {
+                                    vec![binary::raw_section(len)]
+                                } else {
+                                    info.sections
+                                };
+                                (sections, info.image_base)
+                            }
+                            Ok(None) => (vec![binary::raw_section(len)], 0),
+                            Err(err) => {
+                                self.emit_fail("trace", &format!("Could not parse binary: {err}"));
+                                return;
+                            }
+                        }
+                    }
+                    None => {
+                        self.emit_fail("trace", "No file open");
+                        return;
+                    }
+                };
+                let import = crate::trace::map_trace(&parsed, &sections, image_base);
+                let summary = crate::trace::summary_json(&import);
+                let status = import.status_line();
+                let incomplete = import.summary.is_incomplete();
+                self.trace = Some(import);
+                self.trace_path = Some(path.display().to_string());
+                if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "action": "import",
+                        "path": path.display().to_string(),
+                        "status": status,
+                        "incomplete": incomplete,
+                        "summary": summary,
+                    }));
+                } else {
+                    println!("{status}");
+                    if incomplete {
+                        println!("warning: incomplete trace — unmapped events were skipped");
+                    }
+                }
+            }
+            "clear" => {
+                let had_trace = self.trace.take().is_some();
+                self.trace_path = None;
+                if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "action": "clear",
+                        "cleared": had_trace,
+                    }));
+                } else if had_trace {
+                    println!("Cleared execution trace");
+                } else {
+                    println!("No execution trace loaded");
+                }
+            }
+            "show" | "status" => {
+                if let Some(trace) = self.trace.as_ref() {
+                    let status = trace.status_line();
+                    if json_mode {
+                        emit_json(json!({
+                            "command": "trace",
+                            "ok": true,
+                            "loaded": true,
+                            "path": self.trace_path,
+                            "status": status,
+                            "incomplete": trace.summary.is_incomplete(),
+                            "summary": crate::trace::summary_json(trace),
+                        }));
+                    } else {
+                        if let Some(path) = &self.trace_path {
+                            println!("trace: {path}");
+                        }
+                        println!("{status}");
+                    }
+                } else if json_mode {
+                    emit_json(json!({
+                        "command": "trace",
+                        "ok": true,
+                        "loaded": false,
+                    }));
+                } else {
+                    println!("No execution trace loaded");
+                }
+            }
+            other => self.emit_fail(
+                "trace",
+                &format!("Unknown trace subcommand '{other}'. Usage: trace import <trace.json> | show | clear"),
+            ),
+        }
+    }
+
     fn help(&self) {
         let lines = [
             "  open <path>      open a file",
@@ -2231,6 +3220,13 @@ impl Console {
             "  disasm <arch> [off] [n]  disassemble (archs: x86-16, x86-32, x86-64, arm, thumb, arm64, rv32, rv64, clr, jvm, wasm)",
             "  analyze <arch> [max] [focus]  recursively discover code and print classification, functions, call graph, constants, CFG, xrefs, jump tables",
             "  discover <arch> [max]  recursively discover reachable functions and jump tables",
+            "  function <address> | function clear <address>  define/remove a user function boundary in the sidecar",
+            "  isearch [arch] <imm|seq|reg|target ...>  search decoded instructions and values",
+            "  deps [arch] <address> [register]  show register definitions/uses and overwritten values for an instruction",
+            "  struct add <file.json> | list | show <name> [base] | remove <name> | clear  user-defined structures",
+            "  project          show persistent-project verification status, fingerprint and stored data counts",
+            "  trace import <trace.json> | show | clear  import an execution trace and overlay coverage on disassembly/CFG",
+            "  compare <other-file>  diff current bytes and named sections against another file",
             "  pdb              show PDB documents/sequence points or native symbols",
             "  dwarf [summary|files|functions|inlines|lines] [filter]  show DWARF debug info",
             "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
@@ -2253,7 +3249,7 @@ impl Console {
             "  quit",
         ];
         if self.json_now {
-            emit_json(json!({"command": "help", "commands": lines}));
+            emit_json(json!({"command": "help", "commands": lines.to_vec()}));
         } else {
             println!("Commands:");
             for line in lines {
@@ -2265,6 +3261,34 @@ impl Console {
 
 fn emit_json(value: Value) {
     println!("{value}");
+}
+
+fn print_parsed_field(field: &crate::structures::ParsedField, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let mut line = format!(
+        "{indent}{:#010x} {:>4}  {:<14} {:<24} = {}",
+        field.offset, field.size, field.type_name, field.name, field.display
+    );
+    if let Some(reference) = &field.reference {
+        match reference.resolved_offset {
+            Some(offset) => {
+                line.push_str(&format!(" -> {} {}", reference.space.label(), crate::util::hex_offset(offset)));
+            }
+            None => {
+                line.push_str(&format!(" -> {} (unresolved)", reference.space.label()));
+            }
+        }
+    }
+    if field.truncated {
+        line.push_str(" [truncated]");
+    }
+    if let Some(error) = &field.error {
+        line.push_str(&format!(" ({error})"));
+    }
+    println!("{line}");
+    for child in &field.children {
+        print_parsed_field(child, depth + 1);
+    }
 }
 
 fn symbol_kind_label(kind: binary::SymbolKind) -> &'static str {
@@ -2521,6 +3545,13 @@ fn function_json(function: &inst_analysis::Function) -> Value {
         "start": function.start,
         "end": function.end,
         "instruction_count": function.instruction_count,
+        "origin": function.origin.as_str(),
+        "confidence": function.confidence,
+        "candidate_origins": function
+            .candidate_origins
+            .iter()
+            .map(|origin| origin.as_str())
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -2543,8 +3574,10 @@ fn analysis_json(
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
     hints: Option<&FunctionHints>,
+    trace: Option<&crate::trace::TraceImport>,
 ) -> Value {
     let default_hints = FunctionHints::default();
+    let coverage = trace.map(|trace| trace.coverage(instructions));
     let summary = analyze_program_with_hints(
         instructions,
         symbol_names,
@@ -2568,6 +3601,13 @@ fn analysis_json(
                 "start": function.start,
                 "end": function.end,
                 "instruction_count": function.instruction_count,
+                "origin": function.origin.as_str(),
+                "confidence": function.confidence,
+                "candidate_origins": function
+                    .candidate_origins
+                    .iter()
+                    .map(|origin| origin.as_str())
+                    .collect::<Vec<_>>(),
                 "callers": summary.call_graph.callers_of(function.id),
                 "callees": summary.call_graph.callees_of(function.id),
                 "source": source.as_ref().map(source_location_json),
@@ -2619,7 +3659,13 @@ fn analysis_json(
         .blocks
         .iter()
         .map(|block| {
-            json!({
+            let execution_count = coverage
+                .as_ref()
+                .map(|coverage| coverage.block_count_for_range(
+                    addr_value(block.start),
+                    addr_value(block.end),
+                ).unwrap_or(0));
+            let mut value = json!({
                 "id": block.id,
                 "start": addr_value(block.start),
                 "end": addr_value(block.end),
@@ -2627,7 +3673,16 @@ fn analysis_json(
                 "successors": block.successors,
                 "predecessors": block.predecessors,
                 "indirect": block.has_indirect_successor,
-            })
+                "execution_state": execution_state_json(block.execution_state),
+                "it_state": it_state_json(block.it_state),
+            });
+            if let Some(count) = execution_count
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("execution_count".into(), json!(count));
+                object.insert("executed".into(), json!(count > 0));
+            }
+            value
         })
         .collect();
     let edges: Vec<Value> = cfg
@@ -2638,6 +3693,7 @@ fn analysis_json(
                 "from": edge.from,
                 "to": edge.to,
                 "kind": format!("{:?}", edge.kind),
+                "target_state": execution_state_json(edge.target_state),
             })
         })
         .collect();
@@ -2657,6 +3713,82 @@ fn analysis_json(
             }));
         }
     }
+    let memory_references: Vec<Value> = summary
+        .memory
+        .references
+        .iter()
+        .map(|reference| {
+            json!({
+                "instruction": reference.instruction,
+                "address": reference.address,
+                "function_id": reference.function_id,
+                "function": reference.function_name,
+                "access": operand_access_label(reference.access),
+                "region": memory_region_json(reference.region),
+                "confidence": reference.confidence.label(),
+                "displacement": reference.displacement,
+                "indexed": reference.indexed,
+            })
+        })
+        .collect();
+    let pointer_facts: Vec<Value> = summary
+        .memory
+        .pointers
+        .iter()
+        .map(|fact| {
+            json!({
+                "instruction": fact.instruction,
+                "address": fact.address,
+                "function_id": fact.function_id,
+                "register": fact.register,
+                "operation": format!("{:?}", fact.operation),
+                "target": pointer_target_json(fact.value.target),
+                "confidence": fact.value.confidence.label(),
+            })
+        })
+        .collect();
+    let pointer_arithmetic: Vec<Value> = summary
+        .memory
+        .arithmetic
+        .iter()
+        .map(|pattern| {
+            json!({
+                "instruction": pattern.instruction,
+                "address": pattern.address,
+                "function_id": pattern.function_id,
+                "register": pattern.register,
+                "operation": format!("{:?}", pattern.operation),
+                "input": pointer_target_json(pattern.input.target),
+                "offset": pattern.offset,
+                "result": pattern.result.map(|value| pointer_target_json(value.target)),
+                "confidence": pattern.confidence.label(),
+            })
+        })
+        .collect();
+    let structures: Vec<Value> = summary
+        .memory
+        .structures
+        .iter()
+        .map(|structure| {
+            json!({
+                "function_id": structure.function_id,
+                "function": structure.function_name,
+                "base": pointer_target_json(structure.base),
+                "confidence": structure.confidence.label(),
+                "fields": structure
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        json!({
+                            "offset": field.offset,
+                            "instruction_indices": field.instruction_indices,
+                            "addresses": field.addresses,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     json!({
         "name": name,
         "base": base,
@@ -2681,7 +3813,96 @@ fn analysis_json(
             "final_depth": summary.stack_state.depth,
             "unresolved": summary.stack_state.unresolved,
         },
+        "memory": {
+            "references": memory_references,
+            "pointers": pointer_facts,
+            "arithmetic": pointer_arithmetic,
+            "structures": structures,
+        },
+        "trace": coverage.as_ref().map(trace_coverage_json),
     })
+}
+
+fn operand_access_label(access: inst_model::OperandAccess) -> &'static str {
+    if access == inst_model::OperandAccess::ADDRESS_ONLY {
+        "address"
+    } else if access.reads() && access.writes() {
+        "read_write"
+    } else if access.writes() {
+        "write"
+    } else if access.reads() {
+        "read"
+    } else {
+        "none"
+    }
+}
+
+fn pointer_target_json(target: inst_analysis::PointerTarget) -> Value {
+    match target {
+        inst_analysis::PointerTarget::Stack { offset } => {
+            json!({"kind": "stack", "offset": offset})
+        }
+        inst_analysis::PointerTarget::Global { address } => {
+            json!({"kind": "global", "address": address})
+        }
+    }
+}
+
+fn memory_region_json(region: inst_analysis::MemoryRegion) -> Value {
+    match region {
+        inst_analysis::MemoryRegion::Stack { offset } => {
+            json!({"kind": "stack", "offset": offset})
+        }
+        inst_analysis::MemoryRegion::Global { address } => {
+            json!({"kind": "global", "address": address})
+        }
+        inst_analysis::MemoryRegion::Indexed { base, offset } => json!({
+            "kind": "indexed",
+            "base": pointer_target_json(base),
+            "offset": offset,
+        }),
+        inst_analysis::MemoryRegion::Unknown => json!({"kind": "unknown"}),
+    }
+}
+
+fn trace_coverage_json(coverage: &inst_analysis::TraceCoverage) -> Value {
+    json!({
+        "total_instructions": coverage.total_instructions,
+        "executed_instructions": coverage.executed_instructions,
+        "total_blocks": coverage.total_blocks,
+        "executed_blocks": coverage.executed_blocks,
+        "dynamic_instruction_count": coverage.dynamic_instruction_count,
+        "matched_instruction_events": coverage.matched_instruction_events,
+        "unmatched_instruction_events": coverage.unmatched_instruction_events,
+        "matched_block_events": coverage.matched_block_events,
+        "unmatched_block_events": coverage.unmatched_block_events,
+        "blocks": coverage.blocks.iter().map(|block| json!({
+            "id": block.block,
+            "start": block.start,
+            "end": block.end,
+            "execution_count": block.count,
+            "executed": block.count > 0,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn execution_state_json(state: inst_model::ExecutionState) -> Value {
+    let label = match state {
+        inst_model::ExecutionState::Unknown => "Unknown",
+        inst_model::ExecutionState::Arm => "Arm",
+        inst_model::ExecutionState::Thumb => "Thumb",
+    };
+    json!(label)
+}
+
+fn it_state_json(state: Option<inst_model::ItState>) -> Value {
+    match state {
+        Some(it) => json!({
+            "condition": format!("{:?}", it.condition),
+            "mask": it.mask,
+        }),
+        None => Value::Null,
+    }
 }
 
 fn parse_number(raw: &str) -> Option<u64> {
@@ -2869,6 +4090,7 @@ fn print_analysis(
     symbol_names: &BTreeMap<u64, String>,
     dwarf: Option<&binary::dwarf::DwarfInfo>,
     hints: Option<&FunctionHints>,
+    trace: Option<&crate::trace::TraceImport>,
 ) {
     println!(
         "== {name} @ {:#x} ({size} bytes, {} instructions) ==",
@@ -2876,6 +4098,7 @@ fn print_analysis(
         instructions.len()
     );
     let default_hints = FunctionHints::default();
+    let coverage = trace.map(|trace| trace.coverage(instructions));
     let summary = analyze_program_with_hints(
         instructions,
         symbol_names,
@@ -2887,6 +4110,24 @@ fn print_analysis(
         .map(|(category, count)| format!("{category:?}={count}"))
         .collect();
     println!("categories: {}", categories.join(" "));
+    if let Some(coverage) = coverage.as_ref() {
+        println!(
+            "trace: {}/{} instructions executed, {}/{} blocks executed, {} dynamic instruction hits",
+            coverage.executed_instructions,
+            coverage.total_instructions,
+            coverage.executed_blocks,
+            coverage.total_blocks,
+            coverage.dynamic_instruction_count,
+        );
+        if coverage.matched_instruction_events < trace.map_or(0, |t| t.summary.instruction_events) {
+            println!(
+                "  mapped instruction events not in this slice: {} (unmatched in slice: {})",
+                trace.map_or(0, |t| t.summary.instruction_events)
+                    .saturating_sub(coverage.matched_instruction_events),
+                coverage.unmatched_instruction_events,
+            );
+        }
+    }
 
     let functions = summary.functions();
     let names: BTreeMap<u64, &str> = functions
@@ -2926,12 +4167,14 @@ fn print_analysis(
             .map(|line| format!(" @ {}:{}", line.file, line.line))
             .unwrap_or_default();
         println!(
-            "  [{}] {} {:#x}..{:#x} ({} insns) callers={:?} callees={:?}{source}",
+            "  [{}] {} {:#x}..{:#x} ({} insns) [{} {}%] callers={:?} callees={:?}{source}",
             function.id,
             function.name,
             function.start,
             function.end,
             function.instruction_count,
+            function.origin.as_str(),
+            function.confidence,
             callers
                 .iter()
                 .map(|id| names.get(id).copied().unwrap_or("?"))
@@ -3042,8 +4285,21 @@ fn print_analysis(
                     .join(",")
             }
         };
+        let trace_label = coverage
+            .as_ref()
+            .map(|coverage| {
+                let count = coverage
+                    .block_count_for_range(addr_value(block.start), addr_value(block.end))
+                    .unwrap_or(0);
+                if count > 0 {
+                    format!(" · executed {count}x")
+                } else {
+                    " · not executed".to_string()
+                }
+            })
+            .unwrap_or_default();
         println!(
-            "  #{} {:#x}..{:#x} ({} insns) succ=[{}] pred=[{}]{}",
+            "  #{} {:#x}..{:#x} ({} insns) succ=[{}] pred=[{}]{}{trace_label}",
             block.id,
             addr_value(block.start),
             addr_value(block.end),
@@ -3105,6 +4361,56 @@ fn print_analysis(
     if named.len() > 16 {
         println!("  … {} more named xrefs", named.len() - 16);
     }
+
+    let memory_refs: Vec<_> = summary
+        .memory
+        .references
+        .iter()
+        .filter(|reference| in_focus(reference.address))
+        .collect();
+    let pointer_facts = summary
+        .memory
+        .pointers
+        .iter()
+        .filter(|fact| in_focus(fact.address))
+        .count();
+    let arithmetic = summary
+        .memory
+        .arithmetic
+        .iter()
+        .filter(|pattern| in_focus(pattern.address))
+        .count();
+    let structures = summary.memory.structures.len();
+    println!(
+        "memory: {} references, {pointer_facts} pointer facts, {arithmetic} arithmetic patterns, {structures} structures",
+        memory_refs.len()
+    );
+    for reference in memory_refs.iter().take(16) {
+        let region = match reference.region {
+            inst_analysis::MemoryRegion::Stack { offset } => format!("stack[{offset:+}]"),
+            inst_analysis::MemoryRegion::Global { address } => format!("global {address:#x}"),
+            inst_analysis::MemoryRegion::Indexed { base, offset } => {
+                let base = match base {
+                    inst_analysis::PointerTarget::Stack { offset: base_offset } => {
+                        format!("stack[{base_offset:+}]")
+                    }
+                    inst_analysis::PointerTarget::Global { address } => format!("global {address:#x}"),
+                };
+                format!("{base}{offset:+} indexed")
+            }
+            inst_analysis::MemoryRegion::Unknown => "unknown".to_string(),
+        };
+        println!(
+            "  {:#x}: {} {region} ({}){}",
+            reference.address,
+            operand_access_label(reference.access),
+            reference.confidence.label(),
+            if reference.indexed { " indexed" } else { "" },
+        );
+    }
+    if memory_refs.len() > 16 {
+        println!("  … {} more memory references", memory_refs.len() - 16);
+    }
 }
 
 impl Console {
@@ -3143,9 +4449,17 @@ impl Console {
             "disasm" => self.disasm(&parts[1..]),
             "analyze" => self.analyze(&parts[1..]),
             "discover" => self.discover(&parts[1..]),
+            "function" => self.function_command(&parts[1..]),
+            "isearch" | "findcode" | "searchinsn" => self.instruction_search_command(&parts[1..]),
+            "deps" | "dependencies" | "dataflow" => self.dependency_command(&parts[1..]),
+            "struct" | "structs" => self.structure_command(&parts[1..]),
+            "project" => self.project_command(),
+            "trace" | "coverage" => self.trace_command(&parts[1..]),
+            "compare" | "diff" => self.compare_command(&parts[1..]),
             "pdb" => self.show_pdb(),
             "dwarf" => self.show_dwarf(&parts[1..]),
             "info" => self.show_info(),
+            "slice" => self.slice_command(&parts[1..]),
             "symbols" => self.show_symbols(&parts[1..]),
             "imports" => self.show_imports(&parts[1..]),
             "v2f" => self.convert_address(&parts[1..], true),

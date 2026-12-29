@@ -169,6 +169,40 @@ fn riscv_decodes_li_and_ret() {
 }
 
 #[test]
+fn riscv_marks_jal_ra_as_call_and_jal_x0_as_branch() {
+    use inst_model::{ControlFlow, Target};
+    // li a0,1 ; jal ra,+8 (call to 0x100c) ; ret ; ret
+    let call = disassemble(
+        DecoderArch::RiscV64,
+        &[0x13, 0x05, 0x10, 0x00, 0xEF, 0x00, 0x80, 0x00, 0x67, 0x80, 0x00, 0x00],
+        Address::Virtual(0x1000),
+        8,
+    )
+    .unwrap();
+    assert!(matches!(
+        call[1].control_flow,
+        ControlFlow::Call {
+            target: Target::Direct(Address::Virtual(0x100c))
+        }
+    ));
+    // jal x0,+8 is an unconditional branch, not a call.
+    let branch = disassemble(
+        DecoderArch::RiscV64,
+        &[0x6F, 0x00, 0x80, 0x00],
+        Address::Virtual(0x1000),
+        8,
+    )
+    .unwrap();
+    assert!(matches!(
+        branch[0].control_flow,
+        ControlFlow::Branch {
+            target: Target::Direct(Address::Virtual(0x1008)),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn clr_decodes_nop_and_ret() {
     let insns = disassemble(
         DecoderArch::Clr,

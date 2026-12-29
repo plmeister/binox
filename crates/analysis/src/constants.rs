@@ -5,7 +5,7 @@
 //! from. No instruction text is inspected.
 
 use inst_model::{
-    AddressingMode, ControlFlow, Instruction, Operand, RegisterClass, Target,
+    AddressingMode, ControlFlow, Instruction, Operand, RegisterClass,
 };
 
 /// Where a resolved constant value came from.
@@ -52,9 +52,9 @@ pub fn resolve_constants(instruction: &Instruction) -> Vec<ResolvedConstant> {
         ControlFlow::Branch { target, .. }
         | ControlFlow::Call { target }
         | ControlFlow::IndirectBranch { target } => {
-            if let Target::Direct(address) = target {
+            if let Some(address) = instruction.resolved_target(*target) {
                 out.push(ResolvedConstant {
-                    value: address_value(*address),
+                    value: address_value(address),
                     source: ConstantSource::BranchTarget,
                     operand_index: None,
                     signed: false,
@@ -110,13 +110,15 @@ pub fn resolve_constants(instruction: &Instruction) -> Vec<ResolvedConstant> {
                     signed: false,
                 });
             }
-            Operand::BranchTarget(Target::Direct(address)) => {
-                out.push(ResolvedConstant {
-                    value: address_value(*address),
-                    source: ConstantSource::BranchTarget,
-                    operand_index: Some(index),
-                    signed: false,
-                });
+            Operand::BranchTarget(target) => {
+                if let Some(address) = instruction.resolved_target(*target) {
+                    out.push(ResolvedConstant {
+                        value: address_value(address),
+                        source: ConstantSource::BranchTarget,
+                        operand_index: Some(index),
+                        signed: false,
+                    });
+                }
             }
             _ => {}
         }
@@ -201,4 +203,17 @@ mod tests {
         assert_eq!(constants[0].value, 0x402000);
         assert_eq!(constants[0].source, ConstantSource::MemoryAbsolute);
     }
+    #[test]
+    fn relative_branch_constants_resolve_from_instruction_end() {
+        let branch = Instruction::new(Address::Virtual(0x1000), 4, InstructionSet::X86_64, "jmp", 0)
+            .with_control_flow(ControlFlow::Branch {
+                target: Target::Relative(-0x18),
+                condition: inst_model::Condition::Always,
+            });
+        let constants = resolve_constants(&branch);
+        assert_eq!(constants.len(), 1);
+        assert_eq!(constants[0].value, 0x0FEC);
+        assert_eq!(constants[0].source, ConstantSource::BranchTarget);
+    }
+
 }

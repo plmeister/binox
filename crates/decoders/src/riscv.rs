@@ -216,6 +216,7 @@ pub fn disassemble(
             flags = flags.union(InstructionFlags::NO_OPERANDS);
         }
         model.flags = model.flags.union(flags);
+        model.operation = classify_operation(&mnemonic);
         model.extensions.push(ArchExtension::RiscV(RiscVExtension {
             compressed: ins.length() < 4,
             rounding_mode: None,
@@ -232,6 +233,23 @@ pub fn disassemble(
         out.push(model);
     }
     Ok(out)
+}
+
+fn classify_operation(mnemonic: &str) -> DataOperation {
+    let m = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
+    match m {
+        "mv" | "li" | "lui" | "sext.b" | "sext.h" | "zext.b" | "zext.h" => {
+            DataOperation::Move
+        }
+        "auipc" => DataOperation::AddressOf,
+        "add" | "addi" | "addw" | "addiw" | "add.uw" => DataOperation::Add,
+        "sub" | "subw" => DataOperation::Subtract,
+        "mul" | "mulh" | "mulhsu" | "mulhu" | "mulw" => DataOperation::Multiply,
+        "and" | "andi" | "or" | "ori" | "xor" | "xori" => DataOperation::Bitwise,
+        "sll" | "slli" | "srl" | "srli" | "sra" | "srai" | "sllw" | "slliw" | "srlw"
+        | "srliw" | "sraw" | "sraiw" | "rol" | "ror" => DataOperation::Shift,
+        _ => DataOperation::Unknown,
+    }
 }
 
 fn normalize_riscv_text(text: &str) -> String {
@@ -440,13 +458,24 @@ fn classify_flow(
             },
             InstructionFlags::BRANCH.union(InstructionFlags::CONDITIONAL),
         ),
-        0x6f => (
-            ControlFlow::Branch {
-                target: direct_target.map_or(Target::Unknown, Target::Direct),
-                condition: Condition::Always,
-            },
-            InstructionFlags::BRANCH,
-        ),
+        0x6f => {
+            if rd == 1 || is_call {
+                (
+                    ControlFlow::Call {
+                        target: direct_target.map_or(Target::Unknown, Target::Direct),
+                    },
+                    InstructionFlags::CALL,
+                )
+            } else {
+                (
+                    ControlFlow::Branch {
+                        target: direct_target.map_or(Target::Unknown, Target::Direct),
+                        condition: Condition::Always,
+                    },
+                    InstructionFlags::BRANCH,
+                )
+            }
+        }
         0x67 => {
             if is_return || (rd == 0 && rs1 == 1) {
                 (ControlFlow::Return, InstructionFlags::RETURN)

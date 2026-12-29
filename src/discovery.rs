@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use inst_analysis::{DiscoveryResult, Endian, discover_functions_with_endian};
-use inst_model::Instruction;
+use inst_analysis::{
+    DiscoverSeed, DiscoveryResult, Endian, FunctionOrigin, discover_functions_with_state,
+};
+use inst_model::{ExecutionState, Instruction, ItState};
 
 use crate::binary::{self, BinaryInfo, Section, SymbolKind};
 use crate::buffer::DocumentBuffer;
@@ -80,6 +82,27 @@ pub fn discover_with_options(
     max_instructions: usize,
     options: DisasmOptions,
 ) -> Option<DiscoveryResult> {
+    discover_with_options_and_user_functions(
+        arch,
+        info,
+        buffer,
+        max_instructions,
+        options,
+        &[],
+    )
+}
+
+/// Like [`discover_with_options`], also seeding user-defined function
+/// boundaries. A user boundary outranks inferred origins at the same address
+/// while all candidate origins remain recorded with the resulting function.
+pub fn discover_with_options_and_user_functions(
+    arch: Arch,
+    info: Option<&BinaryInfo>,
+    buffer: &DocumentBuffer,
+    max_instructions: usize,
+    options: DisasmOptions,
+    user_functions: &[u64],
+) -> Option<DiscoveryResult> {
     if max_instructions == 0 || matches!(arch, Arch::Clr | Arch::Jvm | Arch::Wasm) {
         return None;
     }
@@ -102,43 +125,50 @@ pub fn discover_with_options(
         return None;
     }
 
-    let mut roots: BTreeSet<u64> = BTreeSet::new();
-    let mut add_root = |address: u64| {
+    let mut seed_origins: BTreeMap<u64, BTreeSet<FunctionOrigin>> = BTreeMap::new();
+    let mut add_seed = |address: u64, origin: FunctionOrigin| {
         if ranges.iter().any(|range| range.contains(address)) {
-            roots.insert(address);
+            seed_origins.entry(address).or_default().insert(origin);
         }
     };
     if let Some(info) = info {
         if let Some(entry) = info.entry {
-            add_root(entry);
+            add_seed(entry, FunctionOrigin::EntryPoint);
         }
         for symbol in &info.symbols {
             if symbol.kind == SymbolKind::Function {
-                add_root(symbol.address);
+                add_seed(symbol.address, FunctionOrigin::Symbol);
             }
         }
         for import in &info.imports {
             if let Some(stub) = import.stub {
-                add_root(stub);
+                add_seed(stub, FunctionOrigin::Import);
             }
         }
         if let Some(dwarf) = info.dwarf.as_ref() {
             for function in &dwarf.functions {
-                add_root(function.low_pc);
+                add_seed(function.low_pc, FunctionOrigin::DebugInfo);
             }
         }
     }
+    for &address in user_functions {
+        add_seed(address, FunctionOrigin::UserDefined);
+    }
     // Never leave an executable section completely unseeded: stripped
     // binaries still expose otherwise unreferenced code regions this way.
+    // These fallback roots are heuristic, not proven function starts.
     for range in &ranges {
-        if !roots
-            .iter()
+        if !seed_origins
+            .keys()
             .any(|root| *root >= range.start && *root < range.end)
         {
-            roots.insert(range.start);
+            seed_origins
+                .entry(range.start)
+                .or_default()
+                .insert(FunctionOrigin::Heuristic);
         }
     }
-    if roots.is_empty() {
+    if seed_origins.is_empty() {
         return None;
     }
 
@@ -149,7 +179,49 @@ pub fn discover_with_options(
         Some(false) => Endian::Big,
         _ => Endian::Little,
     };
-    let decode = |address: u64| -> Option<Instruction> {
+    let arm_family = matches!(arch, Arch::Arm | Arch::Thumb);
+    let default_state = match arch {
+        Arch::Arm => ExecutionState::Arm,
+        Arch::Thumb => ExecutionState::Thumb,
+        _ => ExecutionState::Unknown,
+    };
+    // ELF mapping symbols (`$a`, `$t`, `$d` and suffixed variants) record the
+    // instruction set for following addresses. Use them as state hints for
+    // seed addresses without turning data markers into code roots.
+    let mut mapping_states: Vec<(u64, ExecutionState)> = Vec::new();
+    if arm_family && let Some(info) = info {
+        for symbol in &info.symbols {
+            if symbol.kind != SymbolKind::Other {
+                continue;
+            }
+            let state = if symbol.name == "$a" || symbol.name.starts_with("$a.") {
+                Some(ExecutionState::Arm)
+            } else if symbol.name == "$t" || symbol.name.starts_with("$t.") {
+                Some(ExecutionState::Thumb)
+            } else {
+                None
+            };
+            if let Some(state) = state {
+                mapping_states.push((symbol.address, state));
+            }
+        }
+        mapping_states.sort_by_key(|(address, _)| *address);
+    }
+    let state_for_seed = |address: u64| -> ExecutionState {
+        if !arm_family {
+            return ExecutionState::Unknown;
+        }
+        mapping_states
+            .iter()
+            .rev()
+            .find(|(marker, _)| *marker <= address)
+            .map(|(_, state)| *state)
+            .unwrap_or(default_state)
+    };
+    let decode = |address: u64,
+                  state: ExecutionState,
+                  it_state: Option<ItState>|
+     -> Option<Instruction> {
         let range = ranges.iter().find(|range| range.contains(address))?;
         let offset = range.offset.checked_add(address - range.start)?;
         let take = (range.end - address).min(MAX_INSTRUCTION_BYTES) as usize;
@@ -157,9 +229,8 @@ pub fn discover_with_options(
         if bytes.is_empty() {
             return None;
         }
-        let mut decoded =
-            disasm::disassemble_with_options(arch, &bytes, address, 1, options).ok()?;
-        let instruction = decoded.pop()?;
+        let instruction =
+            disasm::decode_with_state(arch, &bytes, address, state, it_state, options)?;
         if instruction.size == 0
             || address.checked_add(instruction.size as u64)? > range.end
         {
@@ -182,9 +253,17 @@ pub fn discover_with_options(
         (bytes.len() == len).then_some(bytes)
     };
 
-    let root_list: Vec<u64> = roots.into_iter().collect();
-    Some(discover_functions_with_endian(
-        &root_list,
+    let seeds: Vec<DiscoverSeed> = seed_origins
+        .into_iter()
+        .flat_map(|(address, origins)| {
+            let state = state_for_seed(address);
+            origins.into_iter().map(move |origin| {
+                DiscoverSeed::new(address, origin).with_execution_state(state)
+            })
+        })
+        .collect();
+    Some(discover_functions_with_state(
+        &seeds,
         &names,
         decode,
         read_memory,
@@ -284,4 +363,95 @@ mod tests {
         let roots: BTreeSet<u64> = result.roots.iter().copied().collect();
         assert_eq!(roots, BTreeSet::from([0]));
     }
+    fn binary_info_with_symbol(entry: Option<u64>, symbol: Option<&str>) -> BinaryInfo {
+        BinaryInfo {
+            format: crate::binary::BinaryFormat::Elf64,
+            sections: vec![Section {
+                name: ".text".into(),
+                offset: 0,
+                size: 1,
+                address: 0x401000,
+                executable: true,
+            }],
+            image_base: 0,
+            entry,
+            little_endian: true,
+            symbols: symbol
+                .map(|name| vec![crate::binary::Symbol {
+                    name: name.into(),
+                    address: 0x401000,
+                    size: 1,
+                    kind: SymbolKind::Function,
+                }])
+                .unwrap_or_default(),
+            imports: Vec::new(),
+            clr: None,
+            java: None,
+            pdb: None,
+            wasm: None,
+            dwarf: None,
+        }
+    }
+
+    #[test]
+    fn stripped_and_unstripped_binaries_report_distinct_provenance() {
+        // 0x401000: ret
+        let buffer = buffer_with(&[0xC3]);
+
+        let unstripped = binary_info_with_symbol(Some(0x401000), Some("main"));
+        let result =
+            discover(Arch::X86_64, Some(&unstripped), &buffer, 100).expect("unstripped");
+        assert_eq!(result.functions.len(), 1);
+        let function = &result.functions[0];
+        assert_eq!(function.name, "main");
+        assert_eq!(function.origin, FunctionOrigin::Symbol);
+        assert_eq!(function.confidence, 100);
+        assert!(function.candidate_origins.contains(&FunctionOrigin::Symbol));
+        assert!(function.candidate_origins.contains(&FunctionOrigin::EntryPoint));
+
+        // Stripped: still has an entry point, so it is not a bare heuristic.
+        let stripped_entry = binary_info_with_symbol(Some(0x401000), None);
+        let result =
+            discover(Arch::X86_64, Some(&stripped_entry), &buffer, 100).expect("stripped entry");
+        let function = &result.functions[0];
+        assert_eq!(function.name, "sub_401000");
+        assert_eq!(function.origin, FunctionOrigin::EntryPoint);
+        assert_eq!(function.confidence, FunctionOrigin::EntryPoint.confidence());
+
+        // Fully stripped: no entry/symbol/debug info, only a heuristic section root.
+        let bare = binary_info_with_symbol(None, None);
+        let result = discover(Arch::X86_64, Some(&bare), &buffer, 100).expect("bare");
+        let function = &result.functions[0];
+        assert_eq!(function.origin, FunctionOrigin::Heuristic);
+        assert_eq!(function.confidence, FunctionOrigin::Heuristic.confidence());
+        assert_eq!(function.candidate_origins, vec![FunctionOrigin::Heuristic]);
+    }
+
+    #[test]
+    fn user_defined_boundary_is_seeded_and_kept_as_candidate() {
+        // 0x401000: nop (4 bytes: 90 90 90 90 at raw offset 0) then ret at 0x401004
+        let bytes = [0x90, 0x90, 0x90, 0x90, 0xC3];
+        let buffer = buffer_with(&bytes);
+        let mut info = binary_info_with_symbol(Some(0x401000), Some("main"));
+        info.sections[0].size = bytes.len() as u64;
+        let result = discover_with_options_and_user_functions(
+            Arch::X86_64,
+            Some(&info),
+            &buffer,
+            100,
+            DisasmOptions::default(),
+            &[0x401002],
+        )
+        .expect("user discovery");
+        assert_eq!(result.functions.len(), 2);
+        assert_eq!(result.functions[0].start, 0x401000);
+        assert_eq!(result.functions[1].start, 0x401002);
+        assert_eq!(result.functions[1].origin, FunctionOrigin::UserDefined);
+        assert_eq!(result.functions[1].confidence, 100);
+        assert!(result.roots.contains(&0x401002));
+        assert!(result.hints.origins.get(&0x401002).is_some_and(|origins| {
+            origins.contains(&FunctionOrigin::UserDefined)
+        }));
+    }
+
 }

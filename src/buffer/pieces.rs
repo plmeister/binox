@@ -165,11 +165,21 @@ impl PieceTable {
             let take = available.min(out.len() - written);
             match piece {
                 Piece::Source { start, .. } => {
-                    // The mmap is created from exactly the source length, so
-                    // every Source piece is in bounds.
-                    let mmap = mmap.expect("source piece without a backing mmap");
+                    // The backing file may have been truncated externally or
+                    // detached; only copy bytes still present in the mapping
+                    // and zero-fill the rest.
                     let from = (start + into_piece) as usize;
-                    out[written..written + take].copy_from_slice(&mmap[from..from + take]);
+                    let copied = match mmap {
+                        Some(mmap) if from < mmap.len() => {
+                            let n = take.min(mmap.len() - from);
+                            out[written..written + n].copy_from_slice(&mmap[from..from + n]);
+                            n
+                        }
+                        _ => 0,
+                    };
+                    if copied < take {
+                        out[written + copied..written + take].fill(0);
+                    }
                 }
                 Piece::Owned(data) => {
                     let from = into_piece as usize;

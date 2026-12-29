@@ -1,0 +1,2782 @@
+[
+  {
+    "arch": "x86_16",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 4,
+      "Return": 2,
+      "Stack": 3
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1007",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x1008",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1007",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x1003",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x1007",
+            "target": {
+              "address": "virtual:0x1007",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1006",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x1007",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_1007",
+          "origin": "call-target",
+          "start": "0x1007"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "mov",
+        "size": 3
+      },
+      {
+        "address": "virtual:0x1003",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1007"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1007"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x1007",
+            "target": {
+              "address": "virtual:0x1007",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "X86",
+        "mnemonic": "call",
+        "size": 3
+      },
+      {
+        "address": "virtual:0x1006",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "ret",
+        "size": 1
+      },
+      {
+        "address": "virtual:0x1007",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "ret",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "x86-16_call_and_return",
+    "ok": true,
+    "stack_depth": 2,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1003",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1007"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1007"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1006",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x1007",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "x86_32",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 5,
+      "Return": 2,
+      "Stack": 4
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x401009",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x401000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x40100a",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            4,
+            5
+          ],
+          "predecessors": [],
+          "start": "virtual:0x401009",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x401003",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x401009",
+            "target": {
+              "address": "virtual:0x401009",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x401008",
+          "id": 0,
+          "instruction_count": 4,
+          "name": "sub_401000",
+          "origin": "heuristic",
+          "start": "0x401000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x401009",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_401009",
+          "origin": "call-target",
+          "start": "0x401009"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x401000",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "push",
+        "size": 1
+      },
+      {
+        "address": "virtual:0x401001",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "mov",
+        "size": 2
+      },
+      {
+        "address": "virtual:0x401003",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x401009"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x401009"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x401009",
+            "target": {
+              "address": "virtual:0x401009",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "X86",
+        "mnemonic": "call",
+        "size": 5
+      },
+      {
+        "address": "virtual:0x401008",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "ret",
+        "size": 1
+      },
+      {
+        "address": "virtual:0x401009",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86",
+        "mnemonic": "ret",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "x86-32_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x401000",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x401001",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x401003",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x401009"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x401009"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x401008",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x401009",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "x86_64",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 5,
+      "Return": 2,
+      "Stack": 4
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x40100a",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x401000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x40100b",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            4,
+            5
+          ],
+          "predecessors": [],
+          "start": "virtual:0x40100a",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x401004",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x40100a",
+            "target": {
+              "address": "virtual:0x40100a",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x401009",
+          "id": 0,
+          "instruction_count": 4,
+          "name": "sub_401000",
+          "origin": "heuristic",
+          "start": "0x401000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x40100a",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_40100a",
+          "origin": "call-target",
+          "start": "0x40100a"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x401000",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "X86_64",
+        "mnemonic": "push",
+        "size": 1
+      },
+      {
+        "address": "virtual:0x401001",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "X86_64",
+        "mnemonic": "mov",
+        "size": 3
+      },
+      {
+        "address": "virtual:0x401004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x40100a"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x40100a"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x40100a",
+            "target": {
+              "address": "virtual:0x40100a",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "X86_64",
+        "mnemonic": "call",
+        "size": 5
+      },
+      {
+        "address": "virtual:0x401009",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86_64",
+        "mnemonic": "ret",
+        "size": 1
+      },
+      {
+        "address": "virtual:0x40100a",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "X86_64",
+        "mnemonic": "ret",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "x86-64_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x401000",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x401001",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x401004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x40100a"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x40100a"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x401009",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x40100a",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "arm",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 3,
+      "Trap": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x100c",
+          "id": 0,
+          "indirect_successor": true,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x1010",
+          "id": 1,
+          "indirect_successor": true,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x100c",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x1004",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1008",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x100c",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_100c",
+          "origin": "call-target",
+          "start": "0x100c"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Arm",
+        "mnemonic": "add",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "Arm",
+        "mnemonic": "bl",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": [],
+        "flow": {
+          "kind": "indirect-branch",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "indirect"
+            }
+          }
+        },
+        "iset": "Arm",
+        "mnemonic": "bx",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": [],
+        "flow": {
+          "kind": "indirect-branch",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "indirect"
+            }
+          }
+        },
+        "iset": "Arm",
+        "mnemonic": "bx",
+        "size": 4
+      }
+    ],
+    "malformed": false,
+    "name": "arm_a32_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "thumb",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 3,
+      "Trap": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1008",
+          "id": 0,
+          "indirect_successor": true,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x100a",
+          "id": 1,
+          "indirect_successor": true,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1008",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x1002",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x1008",
+            "target": {
+              "address": "virtual:0x1008",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1006",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x1008",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_1008",
+          "origin": "call-target",
+          "start": "0x1008"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Thumb",
+        "mnemonic": "movs",
+        "size": 2
+      },
+      {
+        "address": "virtual:0x1002",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1008"
+          },
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1008"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x1008",
+            "target": {
+              "address": "virtual:0x1008",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "Thumb",
+        "mnemonic": "bl",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1006",
+        "constants": [],
+        "flow": {
+          "kind": "indirect-branch",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "indirect"
+            }
+          }
+        },
+        "iset": "Thumb",
+        "mnemonic": "bx",
+        "size": 2
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": [],
+        "flow": {
+          "kind": "indirect-branch",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "indirect"
+            }
+          }
+        },
+        "iset": "Thumb",
+        "mnemonic": "bx",
+        "size": 2
+      }
+    ],
+    "malformed": false,
+    "name": "thumb_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1002",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1008"
+          },
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1008"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1006",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "arm64",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 3,
+      "Return": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x100c",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x1010",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x100c",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x1004",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1008",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x100c",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_100c",
+          "origin": "call-target",
+          "start": "0x100c"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "AArch64",
+        "mnemonic": "mov",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "AArch64",
+        "mnemonic": "bl",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "AArch64",
+        "mnemonic": "ret",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "AArch64",
+        "mnemonic": "ret",
+        "size": 4
+      }
+    ],
+    "malformed": false,
+    "name": "arm64_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "riscv32",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 1,
+      "Return": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x100c",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x1010",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x100c",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x1004",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1008",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x100c",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_100c",
+          "origin": "call-target",
+          "start": "0x100c"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "RiscV32",
+        "mnemonic": "li",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x100c",
+            "target": {
+              "address": "virtual:0x100c",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "RiscV32",
+        "mnemonic": "jal",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "RiscV32",
+        "mnemonic": "ret",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "RiscV32",
+        "mnemonic": "ret",
+        "size": 4
+      }
+    ],
+    "malformed": false,
+    "name": "riscv32_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x100c"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x1008",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x100c",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "riscv64",
+    "categories": {
+      "Branch": 1,
+      "Call": 1,
+      "Register": 1,
+      "Return": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1000c",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            3
+          ],
+          "predecessors": [],
+          "start": "virtual:0x10000",
+          "successors": []
+        },
+        {
+          "end": "virtual:0x10010",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            3,
+            4
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000c",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "virtual:0x10004",
+          "block": 0,
+          "target": {
+            "resolved": "virtual:0x1000c",
+            "target": {
+              "address": "virtual:0x1000c",
+              "kind": "direct"
+            }
+          },
+          "target_block": 1
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [
+        {
+          "from": 0,
+          "to": [
+            1
+          ]
+        }
+      ],
+      "callers": [
+        {
+          "from": [
+            0
+          ],
+          "to": 1
+        }
+      ],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x10008",
+          "id": 0,
+          "instruction_count": 3,
+          "name": "sub_10000",
+          "origin": "heuristic",
+          "start": "0x10000"
+        },
+        {
+          "candidate_origins": [
+            "call-target"
+          ],
+          "confidence": 75,
+          "end": "0x1000c",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_1000c",
+          "origin": "call-target",
+          "start": "0x1000c"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x10000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "RiscV64",
+        "mnemonic": "li",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x10004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1000c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1000c"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": "virtual:0x1000c",
+            "target": {
+              "address": "virtual:0x1000c",
+              "kind": "direct"
+            }
+          }
+        },
+        "iset": "RiscV64",
+        "mnemonic": "jal",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x10008",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "RiscV64",
+        "mnemonic": "ret",
+        "size": 4
+      },
+      {
+        "address": "virtual:0x1000c",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "RiscV64",
+        "mnemonic": "ret",
+        "size": 4
+      }
+    ],
+    "malformed": false,
+    "name": "riscv64_call_and_return",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x10000",
+        "constants": [
+          {
+            "operand_index": 1,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x10004",
+        "constants": [
+          {
+            "operand_index": null,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1000c"
+          },
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "BranchTarget",
+            "value": "0x1000c"
+          }
+        ]
+      },
+      {
+        "address": "virtual:0x10008",
+        "constants": []
+      },
+      {
+        "address": "virtual:0x1000c",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "clr",
+    "categories": {
+      "Call": 1,
+      "Return": 2
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "method:0x102",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            2
+          ],
+          "predecessors": [],
+          "start": "method:0x100",
+          "successors": []
+        },
+        {
+          "end": "method:0x108",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            2,
+            4
+          ],
+          "predecessors": [],
+          "start": "method:0x102",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "method:0x102",
+          "block": 1,
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "unknown"
+            }
+          },
+          "target_block": null
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [
+        {
+          "from": "0x102",
+          "kind": "Indirect",
+          "to": null
+        }
+      ],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x101",
+          "id": 0,
+          "instruction_count": 2,
+          "name": "sub_100",
+          "origin": "heuristic",
+          "start": "0x100"
+        },
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x107",
+          "id": 1,
+          "instruction_count": 2,
+          "name": "sub_102",
+          "origin": "heuristic",
+          "start": "0x102"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "method:0x100",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Clr",
+        "mnemonic": "nop",
+        "size": 1
+      },
+      {
+        "address": "method:0x101",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "Clr",
+        "mnemonic": "ret",
+        "size": 1
+      },
+      {
+        "address": "method:0x102",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Metadata",
+            "value": "0x1"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "unknown"
+            }
+          }
+        },
+        "iset": "Clr",
+        "mnemonic": "call",
+        "size": 5
+      },
+      {
+        "address": "method:0x107",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "Clr",
+        "mnemonic": "ret",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "clr_nop_return_call",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "method:0x100",
+        "constants": []
+      },
+      {
+        "address": "method:0x101",
+        "constants": []
+      },
+      {
+        "address": "method:0x102",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Metadata",
+            "value": "0x1"
+          }
+        ]
+      },
+      {
+        "address": "method:0x107",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "jvm",
+    "categories": {
+      "Illegal": 1,
+      "Return": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "method:0x103",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            2
+          ],
+          "predecessors": [],
+          "start": "method:0x100",
+          "successors": []
+        },
+        {
+          "end": "method:0x104",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            2,
+            3
+          ],
+          "predecessors": [],
+          "start": "method:0x103",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x101",
+          "id": 0,
+          "instruction_count": 2,
+          "name": "sub_100",
+          "origin": "heuristic",
+          "start": "0x100"
+        },
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x103",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_103",
+          "origin": "heuristic",
+          "start": "0x103"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "method:0x100",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Jvm",
+        "mnemonic": "nop",
+        "size": 1
+      },
+      {
+        "address": "method:0x101",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "Jvm",
+        "mnemonic": "return",
+        "size": 2
+      },
+      {
+        "address": "method:0x103",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Jvm",
+        "mnemonic": ".byte",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "jvm_nop_return_call",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "method:0x100",
+        "constants": []
+      },
+      {
+        "address": "method:0x101",
+        "constants": []
+      },
+      {
+        "address": "method:0x103",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "wasm",
+    "categories": {
+      "Call": 1,
+      "Return": 2,
+      "Stack": 3
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "file:0x43",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            2
+          ],
+          "predecessors": [],
+          "start": "file:0x40",
+          "successors": []
+        },
+        {
+          "end": "file:0x48",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            2,
+            5
+          ],
+          "predecessors": [],
+          "start": "file:0x43",
+          "successors": []
+        }
+      ],
+      "calls": [
+        {
+          "address": "file:0x43",
+          "block": 1,
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "unknown"
+            }
+          },
+          "target_block": null
+        }
+      ],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [
+        {
+          "from": "0x43",
+          "kind": "Metadata",
+          "to": "0x0"
+        }
+      ],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x42",
+          "id": 0,
+          "instruction_count": 2,
+          "name": "sub_40",
+          "origin": "heuristic",
+          "start": "0x40"
+        },
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x47",
+          "id": 1,
+          "instruction_count": 3,
+          "name": "sub_43",
+          "origin": "heuristic",
+          "start": "0x43"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "file:0x40",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x2a"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": "i32.const",
+        "size": 2
+      },
+      {
+        "address": "file:0x42",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": "return",
+        "size": 1
+      },
+      {
+        "address": "file:0x43",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Metadata",
+            "value": "0x0"
+          }
+        ],
+        "flow": {
+          "kind": "call",
+          "target": {
+            "resolved": null,
+            "target": {
+              "kind": "unknown"
+            }
+          }
+        },
+        "iset": "Wasm",
+        "mnemonic": "call",
+        "size": 2
+      },
+      {
+        "address": "file:0x45",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x7"
+          }
+        ],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": "i32.const",
+        "size": 2
+      },
+      {
+        "address": "file:0x47",
+        "constants": [],
+        "flow": {
+          "kind": "return",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": "return",
+        "size": 1
+      }
+    ],
+    "malformed": false,
+    "name": "wasm_const_return_call",
+    "ok": true,
+    "stack_depth": null,
+    "targets": [
+      {
+        "address": "file:0x40",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x2a"
+          }
+        ]
+      },
+      {
+        "address": "file:0x42",
+        "constants": []
+      },
+      {
+        "address": "file:0x43",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Metadata",
+            "value": "0x0"
+          }
+        ]
+      },
+      {
+        "address": "file:0x45",
+        "constants": [
+          {
+            "operand_index": 0,
+            "signed": false,
+            "source": "Immediate",
+            "value": "0x7"
+          }
+        ]
+      },
+      {
+        "address": "file:0x47",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "x86_64",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1001",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1000",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "X86_64",
+        "mnemonic": "(bad)",
+        "size": 1
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_x86_64_truncated_prefix",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "arm",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1004",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1000",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Arm",
+        "mnemonic": "???",
+        "size": 4
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_arm_truncated_word",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "thumb",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1001",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1000",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Thumb",
+        "mnemonic": "???",
+        "size": 1
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_thumb_truncated_halfword",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "arm64",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "virtual:0x1004",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "virtual:0x1000",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x1000",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_1000",
+          "origin": "heuristic",
+          "start": "0x1000"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "virtual:0x1000",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "AArch64",
+        "mnemonic": "???",
+        "size": 4
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_arm64_truncated_word",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "virtual:0x1000",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "riscv32",
+    "categories": {},
+    "cfg": {
+      "blocks": [],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": []
+    },
+    "instructions": [],
+    "malformed": true,
+    "name": "malformed_riscv32_truncated_word",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": []
+  },
+  {
+    "arch": "clr",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "method:0x101",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "method:0x100",
+          "successors": []
+        },
+        {
+          "end": "method:0x102",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            1,
+            2
+          ],
+          "predecessors": [],
+          "start": "method:0x101",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x100",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_100",
+          "origin": "heuristic",
+          "start": "0x100"
+        },
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x101",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_101",
+          "origin": "heuristic",
+          "start": "0x101"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "method:0x100",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Clr",
+        "mnemonic": ".byte",
+        "size": 1
+      },
+      {
+        "address": "method:0x101",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Clr",
+        "mnemonic": "break",
+        "size": 1
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_clr_truncated_call_token",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "method:0x100",
+        "constants": []
+      },
+      {
+        "address": "method:0x101",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "jvm",
+    "categories": {
+      "Illegal": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "method:0x101",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "method:0x100",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x100",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_100",
+          "origin": "heuristic",
+          "start": "0x100"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "method:0x100",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Jvm",
+        "mnemonic": ".byte",
+        "size": 1
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_jvm_truncated_operand",
+    "ok": true,
+    "stack_depth": 0,
+    "targets": [
+      {
+        "address": "method:0x100",
+        "constants": []
+      }
+    ]
+  },
+  {
+    "arch": "wasm",
+    "categories": {
+      "Illegal": 1,
+      "Stack": 1,
+      "Trap": 1
+    },
+    "cfg": {
+      "blocks": [
+        {
+          "end": "file:0x41",
+          "id": 0,
+          "indirect_successor": false,
+          "instructions": [
+            0,
+            1
+          ],
+          "predecessors": [],
+          "start": "file:0x40",
+          "successors": []
+        },
+        {
+          "end": "file:0x42",
+          "id": 1,
+          "indirect_successor": false,
+          "instructions": [
+            1,
+            2
+          ],
+          "predecessors": [],
+          "start": "file:0x41",
+          "successors": []
+        }
+      ],
+      "calls": [],
+      "edges": []
+    },
+    "functions": {
+      "callees": [],
+      "callers": [],
+      "external_calls": [],
+      "functions": [
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x40",
+          "id": 0,
+          "instruction_count": 1,
+          "name": "sub_40",
+          "origin": "heuristic",
+          "start": "0x40"
+        },
+        {
+          "candidate_origins": [
+            "heuristic"
+          ],
+          "confidence": 40,
+          "end": "0x41",
+          "id": 1,
+          "instruction_count": 1,
+          "name": "sub_41",
+          "origin": "heuristic",
+          "start": "0x41"
+        }
+      ]
+    },
+    "instructions": [
+      {
+        "address": "file:0x40",
+        "constants": [],
+        "flow": {
+          "kind": "trap",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": ".byte",
+        "size": 1
+      },
+      {
+        "address": "file:0x41",
+        "constants": [],
+        "flow": {
+          "kind": "sequential",
+          "target": null
+        },
+        "iset": "Wasm",
+        "mnemonic": "i64.div_u",
+        "size": 1
+      }
+    ],
+    "malformed": true,
+    "name": "malformed_wasm_truncated_leb128",
+    "ok": true,
+    "stack_depth": null,
+    "targets": [
+      {
+        "address": "file:0x40",
+        "constants": []
+      },
+      {
+        "address": "file:0x41",
+        "constants": []
+      }
+    ]
+  }
+]
