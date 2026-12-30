@@ -108,6 +108,8 @@ pub enum MetadataKind {
     CallSite,
     Constant,
     LocalSignature,
+    Proto,
+    MethodHandle,
     Other(u16),
 }
 

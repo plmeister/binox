@@ -208,6 +208,8 @@ mod tests {
                 token_names: Default::default(),
             }),
             java: None,
+            dex: None,
+            apk: None,
             pdb: Some(PdbInfo {
                 kind: PdbKind::Portable,
                 documents: vec![crate::binary::pdb::SourceDocument {

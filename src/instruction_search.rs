@@ -1010,6 +1010,16 @@ mod tests {
             limits(),
         );
         assert_eq!(clr.hits.len(), 1, "{clr:#?}");
+
+        // DEX: const/16 v0, 42
+        let dex = search_bytes(
+            Arch::Dex,
+            &[0x13, 0x00, 0x2A, 0x00],
+            0x400,
+            &query("imm 42"),
+            limits(),
+        );
+        assert_eq!(dex.hits.len(), 1, "{dex:#?}");
     }
 
     #[test]

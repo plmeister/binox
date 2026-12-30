@@ -312,6 +312,49 @@ pub struct JvmExtension {
     pub constant_tag: Option<u8>,
 }
 
+/// Dalvik bytecode extension data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DexExtension {
+    /// Primary opcode byte.
+    pub opcode: u8,
+    /// Encoded instruction width in 16-bit code units (1-5, or full payload).
+    pub code_units: u8,
+    /// Metadata index space referenced by the instruction, when any.
+    pub index_kind: Option<DexIndexKind>,
+}
+
+/// DEX metadata index space referenced by an instruction operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DexIndexKind {
+    String,
+    Type,
+    Field,
+    Method,
+    Proto,
+    CallSite,
+    MethodHandle,
+}
+
+impl DexIndexKind {
+    /// High bits used to keep separate DEX index spaces distinct in common
+    /// `MetadataRef::token` values and analysis call edges.
+    pub const fn token_base(self) -> u32 {
+        match self {
+            Self::String => 0x0100_0000,
+            Self::Type => 0x0200_0000,
+            Self::Field => 0x0300_0000,
+            Self::Method => 0x0400_0000,
+            Self::Proto => 0x0500_0000,
+            Self::CallSite => 0x0600_0000,
+            Self::MethodHandle => 0x0700_0000,
+        }
+    }
+
+    pub const fn token(self, index: u32) -> u32 {
+        self.token_base() | (index & 0x00FF_FFFF)
+    }
+}
+
 /// WebAssembly instruction extension data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WasmExtension {
@@ -332,6 +375,7 @@ pub enum ArchExtension {
     RiscV(RiscVExtension),
     Clr(ClrExtension),
     Jvm(JvmExtension),
+    Dex(DexExtension),
     Wasm(WasmExtension),
     /// Open extension for future decoders/architectures without editing the
     /// shared enum. Payload is an opaque but inspectable byte blob.

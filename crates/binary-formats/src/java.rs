@@ -144,6 +144,8 @@ pub fn parse_file(
         imports: Vec::new(),
         clr: None,
         java: Some(info),
+        dex: None,
+        apk: None,
         pdb: None,
         wasm: None,
         dwarf: None,

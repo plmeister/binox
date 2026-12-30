@@ -82,8 +82,8 @@ you actually view or change, not to file size.
 - **Disassembly views** — click **Disasm** (or press `Ctrl+D`) to open a
   center-dock disassembly view for the active workspace; use **New
   Disassembly View** in the **File** menu for an independent second view.
-  ELF32/64, PE32/PE32+, Mach-O (32/64, thin/FAT), WASM, CLR and JVM class
-  metadata are parsed (random-access reads for ELF/PE, so huge files are not
+  ELF32/64, PE32/PE32+, Mach-O (32/64, thin/FAT), DEX/Android APK, WASM, CLR
+  and JVM class metadata are parsed (random-access reads for ELF/PE, so huge files are not
   loaded); executable sections are listed first. ELF program headers supply
   fallback executable `PT_LOAD` segments for stripped or sectionless binaries,
   skipping the ELF header so headers are never decoded as code, and map their
@@ -93,7 +93,7 @@ you actually view or change, not to file size.
   selected slice, switches compatible disassembly views to its architecture,
   and keeps section offsets relative to the original universal file. Pick a section and an
   architecture (`x86-16/32/64`, `ARM`, `Thumb`, `ARM64`, `RV32`, `RV64`, `CLR`,
-  `JVM`, `WASM`) to decode it through the common `inst-model` instruction
+  `JVM`, `DEX`, `WASM`) to decode it through the common `inst-model` instruction
   layer (`inst-decoders`, x86 in Intel syntax). ARM/Thumb renderer aliases are
   configurable: by default stack operations show as `push`/`pop`; switch
   **Disassembly → ARM push/pop aliases** off (or use `--arm-stm` / console
@@ -407,20 +407,20 @@ src/
   disasm/        — application dispatch over `inst-decoders` and listing
                    builder (`listing.rs`); architectures in `x86.rs`,
                    `arm.rs`, `arm64.rs`, `riscv.rs`, `clr.rs`, `jvm.rs`,
-                   `wasm.rs` (+ SIMD extension metadata)
+                   `dex.rs`, `wasm.rs` (+ SIMD extension metadata)
   console.rs     — text-mode REPL (`--console`) over the same model
   util.rs        — size/offset formatting, path resolution, pattern parsing
   theme.rs       — fixed dark palette for the hex grid and chrome
 crates/
   inst-model/    — common `Instruction`/`Operand`/`Address` model
   decoders/      — `inst-decoders`: x86, ARM/Thumb, AArch64, RISC-V, CLR,
-                   JVM and WASM decoders mapped into `inst-model`
+                   JVM, DEX/Dalvik and WASM decoders mapped into `inst-model`
   analysis/      — `inst-analysis`: effects, stack, CFG, references, dataflow,
                    call graph, classification, constants, compare, discovery
   binary-core/   — shared container/section/symbol/import model, demangling and
                    bounds-checked scalar readers
-  binary-formats/ — ELF, PE, Mach-O, WASM, CLR, JVM, DWARF, portable PDB and
-                   Go pclntab parsers behind a random-access reader
+  binary-formats/ — ELF, PE, Mach-O, DEX, APK, WASM, CLR, JVM, DWARF,
+                   portable PDB and Go pclntab parsers behind a random-access reader
                    (`parse_file`); symbols/imports and address-space helpers
                    (`BinaryInfo::describe_address*`)
 ```
@@ -682,14 +682,15 @@ malformed definitions safe.
 standalone `inst-decoders` crate. It covers `x86` (x86-16/32/64, Intel syntax;
 MMX/SSE/AVX/AVX-512/FMA), `arm` (ARM + Thumb, NEON/VFP), `arm64` (AArch64,
 NEON/SVE), `riscv` (RV32/RV64), `clr` (CIL bytecode), `jvm` (class-file
-bytecode) and `wasm` (core + 0xFC misc/bulk-memory, 0xFD SIMD, 0xFE atomics,
-0xFB GC families). Each architecture lists the SIMD/vector instruction sets it
+bytecode), `dex` (Android Dalvik bytecode) and `wasm` (core + 0xFC
+misc/bulk-memory, 0xFD SIMD, 0xFE atomics, 0xFB GC families). Each architecture lists the SIMD/vector instruction sets it
 decodes (`Arch::simd_extensions`), and scalar plus SIMD encodings are
 unit-tested.
 
 `crates/binary-formats/` parses ELF32/ELF64, PE32/PE32+, Mach-O 32/64 (thin and FAT),
-WASM modules, CLR metadata and JVM class files, attaching DWARF or portable PDB
-debug info and symbols/imports where present. Section tables are read through a
+DEX files and Android APK archives (stored or DEFLATE-compressed
+`classes*.dex` members), WASM modules, CLR metadata and JVM class files,
+attaching DWARF or portable PDB debug info and symbols/imports where present. Section tables are read through a
 random-access callback so large files need not be loaded; executable sections
 are offered first and each section is decoded linearly, capped at 8 MiB /
 50,000 instructions per listing. The Disassembly menu selects the architecture
@@ -741,8 +742,8 @@ Other timer/startup tabs (`--strings`, `--map`, `--entropy`) work the same way.
 - **Disassembly is section-linear at the top level** — the listing decodes a
   chosen section linearly (recursive-descent discovery, symbols, CFG and call
   graph refine function boundaries, but linear decoding still includes data
-  embedded in code). Only ELF, PE, Mach-O, WASM, CLR and JVM containers have
-  structured parsers; other files decode as a single raw section, and a
+  embedded in code). Only ELF, PE, Mach-O, DEX/APK, WASM, CLR and JVM
+  containers have structured parsers; other files decode as a single raw section, and a
   listing is a snapshot until **Reload** is pressed. **Find all sections** is
   synchronous and decodes each executable section once, so it can take a
   moment on large binaries. String↔code cross-references resolve operand

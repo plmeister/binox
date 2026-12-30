@@ -10,6 +10,7 @@
 //! - [`riscv`] — RISC-V RV32/RV64
 //! - [`clr`] — CLR / CIL bytecode
 //! - [`jvm`] — JVM bytecode
+//! - [`dex`] — Android DEX / Dalvik bytecode
 //! - [`wasm`] — WebAssembly bytecode
 //!
 //! Decoding lives in the standalone `inst-decoders` crate; this module is the
@@ -18,6 +19,7 @@
 pub mod arm;
 pub mod arm64;
 pub mod clr;
+pub mod dex;
 pub mod jvm;
 pub mod listing;
 pub mod riscv;
@@ -151,11 +153,12 @@ pub enum Arch {
     RiscV64,
     Clr,
     Jvm,
+    Dex,
     Wasm,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 11] = [
+    pub const ALL: [Arch; 12] = [
         Arch::X86_16,
         Arch::X86_32,
         Arch::X86_64,
@@ -166,6 +169,7 @@ impl Arch {
         Arch::RiscV64,
         Arch::Clr,
         Arch::Jvm,
+        Arch::Dex,
         Arch::Wasm,
     ];
 
@@ -182,6 +186,7 @@ impl Arch {
             Arch::RiscV64 => "RV64",
             Arch::Clr => "CLR",
             Arch::Jvm => "JVM",
+            Arch::Dex => "DEX",
             Arch::Wasm => "WASM",
         }
     }
@@ -200,6 +205,7 @@ impl Arch {
             Arch::RiscV64 => "RISC-V 64-bit (RV64), little-endian",
             Arch::Clr => "CLR / CIL bytecode, method offsets",
             Arch::Jvm => "JVM class-file bytecode, method offsets",
+            Arch::Dex => "Android DEX / Dalvik bytecode, method offsets",
             Arch::Wasm => "WebAssembly bytecode, file offsets",
         }
     }
@@ -214,6 +220,7 @@ impl Arch {
             Arch::RiscV32 | Arch::RiscV64 => riscv::SIMD_EXTENSIONS,
             Arch::Clr => clr::SIMD_EXTENSIONS,
             Arch::Jvm => jvm::SIMD_EXTENSIONS,
+            Arch::Dex => dex::SIMD_EXTENSIONS,
             Arch::Wasm => wasm::SIMD_EXTENSIONS,
         }
     }
@@ -231,6 +238,7 @@ impl Arch {
             "riscv64" | "rv64" | "riscv-64" => Some(Arch::RiscV64),
             "clr" | "cil" | "il" | "msil" | "dotnet" => Some(Arch::Clr),
             "jvm" | "java" | "class" | "bytecode" => Some(Arch::Jvm),
+            "dex" | "dalvik" | "android" => Some(Arch::Dex),
             "wasm" | "webassembly" | "wasm32" => Some(Arch::Wasm),
             _ => None,
         }
@@ -274,6 +282,7 @@ pub fn disassemble_with_options(
         Arch::RiscV32 | Arch::RiscV64 => riscv::disassemble(arch, bytes, address, max_instructions),
         Arch::Clr => clr::disassemble(bytes, address as u32, max_instructions),
         Arch::Jvm => jvm::disassemble(bytes, address as u32, max_instructions),
+        Arch::Dex => dex::disassemble(bytes, address as u32, max_instructions),
         Arch::Wasm => wasm::disassemble(bytes, address, max_instructions),
     }
 }
@@ -290,7 +299,7 @@ pub fn disassemble_with_state(
     options: DisasmOptions,
 ) -> Result<Vec<Instruction>, String> {
     let decoder = decoder_arch(arch);
-    let address = if matches!(arch, Arch::Clr | Arch::Jvm) {
+    let address = if matches!(arch, Arch::Clr | Arch::Jvm | Arch::Dex) {
         inst_model::Address::MethodOffset(address as u32)
     } else {
         inst_model::Address::Virtual(address)
@@ -317,6 +326,7 @@ fn decoder_arch(arch: Arch) -> inst_decoders::DecoderArch {
         Arch::RiscV64 => inst_decoders::DecoderArch::RiscV64,
         Arch::Clr => inst_decoders::DecoderArch::Clr,
         Arch::Jvm => inst_decoders::DecoderArch::Jvm,
+        Arch::Dex => inst_decoders::DecoderArch::Dex,
         Arch::Wasm => inst_decoders::DecoderArch::Wasm,
     }
 }
@@ -332,7 +342,7 @@ pub fn decode_with_state(
     options: DisasmOptions,
 ) -> Option<Instruction> {
     let decoder = decoder_arch(arch);
-    let address = if matches!(arch, Arch::Clr | Arch::Jvm) {
+    let address = if matches!(arch, Arch::Clr | Arch::Jvm | Arch::Dex) {
         inst_model::Address::MethodOffset(address as u32)
     } else {
         inst_model::Address::Virtual(address)
@@ -369,6 +379,9 @@ mod tests {
         assert_eq!(Arch::parse("rv64"), Some(Arch::RiscV64));
         assert_eq!(Arch::parse("clr"), Some(Arch::Clr));
         assert_eq!(Arch::parse("jvm"), Some(Arch::Jvm));
+        assert_eq!(Arch::parse("dex"), Some(Arch::Dex));
+        assert_eq!(Arch::parse("dalvik"), Some(Arch::Dex));
+        assert_eq!(Arch::parse("android"), Some(Arch::Dex));
         assert_eq!(Arch::parse("wasm"), Some(Arch::Wasm));
         assert_eq!(Arch::parse("webassembly"), Some(Arch::Wasm));
     }

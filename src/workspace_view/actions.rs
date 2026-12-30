@@ -16,6 +16,7 @@ impl Workspace {
         let dock_id = format!("binox-dock-{id}");
         let (dock_area, skin) = DockSkin::dock_area(dock_id, Some(DOCK_VERSION), window, cx);
         let doc = cx.new(|_| Document::new(id, buffer, path.clone()));
+        let workspace_type = crate::workspace_types::detect_workspace_type(doc.read(cx).binary_info.as_ref());
         let meta = doc.read(cx).meta();
         app.update(cx, |app, cx| {
             app.register_workspace(meta);
@@ -73,6 +74,7 @@ impl Workspace {
             id,
             doc,
             dock_area,
+            workspace_type,
             _skin: skin,
             app,
             host,

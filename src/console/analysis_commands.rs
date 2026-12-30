@@ -268,6 +268,142 @@ impl Console {
             return;
         }
 
+        // Android DEX / APK: decode each method's code_item instruction stream.
+        if arch == disasm::Arch::Dex {
+            let dexes: Vec<(Option<String>, &binary::dex::DexInfo)> = if let Some(dex) =
+                info.as_ref().and_then(|info| info.dex.as_ref())
+            {
+                vec![(None, dex)]
+            } else if let Some(apk) = info.as_ref().and_then(|info| info.apk.as_ref()) {
+                apk.dexes
+                    .iter()
+                    .map(|member| (Some(member.name.clone()), &member.dex))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if dexes.is_empty() {
+                self.emit_fail("analyze", "File is not a DEX or APK");
+                return;
+            }
+            let total_classes: usize = dexes.iter().map(|(_, dex)| dex.classes.len()).sum();
+            let total_methods: usize = dexes.iter().map(|(_, dex)| dex.methods.len()).sum();
+            let total_strings: usize = dexes.iter().map(|(_, dex)| dex.strings.len()).sum();
+            if !json_mode {
+                for (name, dex) in &dexes {
+                    match name {
+                        Some(name) => println!(
+                            "== APK member {name}: DEX {} · {} classes · {} methods ==",
+                            dex.version,
+                            dex.classes.len(),
+                            dex.methods.len()
+                        ),
+                        None => println!(
+                            "== DEX {}: {} classes · {} methods ==",
+                            dex.version,
+                            dex.classes.len(),
+                            dex.methods.len()
+                        ),
+                    }
+                }
+            }
+            let mut methods_json = Vec::new();
+            for (dex_name, dex) in &dexes {
+                for method in &dex.methods {
+                    if !method.has_code() {
+                        continue;
+                    }
+                    let mut instructions = match disasm::disassemble_with_options(
+                        disasm::Arch::Dex,
+                        &method.code,
+                        0,
+                        max_instructions,
+                        self.options,
+                    ) {
+                        Ok(instructions) => instructions,
+                        Err(err) => {
+                            if json_mode {
+                                methods_json.push(json!({
+                                    "name": method.name,
+                                    "dex": dex_name,
+                                    "code_offset": method.code_offset,
+                                    "error": err,
+                                }));
+                            } else {
+                                println!(
+                                    "== {} @ {:#x}: disassembly failed: {err} ==",
+                                    method.name, method.code_offset
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    if instructions.is_empty() {
+                        continue;
+                    }
+                    resolve_tokens(&mut instructions, &dex.token_names);
+                    let mut names = BTreeMap::new();
+                    names.insert(0u64, method.name.clone());
+                    let title = match dex_name {
+                        Some(name) => format!(
+                            "{} [{} file {:#x}]",
+                            method.name, name, method.code_offset
+                        ),
+                        None => format!("{} [file {:#x}]", method.name, method.code_offset),
+                    };
+                    if json_mode {
+                        let mut value = analysis_json(
+                            &title,
+                            0,
+                            method.code.len(),
+                            &instructions,
+                            focus,
+                            &names,
+                            None,
+                            None,
+                            None,
+                        );
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("method_name".into(), json!(method.name));
+                            object.insert("short_name".into(), json!(method.short_name));
+                            object.insert("class_name".into(), json!(method.class_name));
+                            object.insert("descriptor".into(), json!(method.descriptor));
+                            object.insert("code_offset".into(), json!(method.code_offset));
+                            object.insert("code_size".into(), json!(method.code.len()));
+                            object.insert("dex".into(), json!(dex_name));
+                        }
+                        methods_json.push(value);
+                    } else {
+                        print_analysis(
+                            &title,
+                            0,
+                            method.code.len(),
+                            &instructions,
+                            focus,
+                            &names,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            if json_mode {
+                emit_json(json!({
+                    "command": "analyze",
+                    "kind": "dex",
+                    "arch": arch.label(),
+                    "format": format_label,
+                    "dex_count": dexes.len(),
+                    "classes": total_classes,
+                    "method_count": total_methods,
+                    "string_count": total_strings,
+                    "methods": methods_json,
+                }));
+            }
+            return;
+        }
+
         // WebAssembly modules: decode each defined function body.
         if arch == disasm::Arch::Wasm {
             let Some(wasm) = info.as_ref().and_then(|info| info.wasm.as_ref()) else {

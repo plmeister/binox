@@ -163,6 +163,47 @@ pub fn collect_nav_entries(info: &BinaryInfo, tab: NavTab) -> Vec<NavEntry> {
                     );
                 }
             }
+            if let Some(dex) = &info.dex {
+                for method in &dex.methods {
+                    push_unique(
+                        &mut entries,
+                        NavEntry {
+                            name: method.name.clone(),
+                            detail: format!(
+                                "DEX · {} · {} bytes",
+                                hex_offset(method.code_offset),
+                                method.code.len()
+                            ),
+                            address: method.has_code().then_some(method.code_offset),
+                        },
+                    );
+                }
+            }
+            if let Some(apk) = &info.apk {
+                for member in &apk.dexes {
+                    for method in &member.dex.methods {
+                        let detail = if member.stored {
+                            format!(
+                                "DEX {} · {} · {} bytes",
+                                member.name,
+                                hex_offset(method.code_offset),
+                                method.code.len()
+                            )
+                        } else {
+                            format!("DEX {} · {} bytes", member.name, method.code.len())
+                        };
+                        push_unique(
+                            &mut entries,
+                            NavEntry {
+                                name: method.name.clone(),
+                                detail,
+                                address: (member.stored && method.has_code())
+                                    .then_some(method.code_offset),
+                            },
+                        );
+                    }
+                }
+            }
             for import in &info.imports {
                 if import.kind != SymbolKind::Function {
                     continue;
@@ -469,6 +510,8 @@ mod tests {
             }],
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: Some(DwarfInfo {
@@ -510,6 +553,86 @@ mod tests {
         let symbols = collect_nav_entries(&info(), NavTab::Symbols);
         let names: Vec<&str> = symbols.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["main", "counter"]);
+    }
+
+    #[test]
+    fn functions_tab_lists_dex_and_apk_methods() {
+        use crate::binary::apk::{ApkDex, ApkInfo};
+        use crate::binary::dex::{DexInfo, DexMethod};
+
+        let method = |name: &str, offset: u64| DexMethod {
+            name: name.into(),
+            class_name: "Lcom/example/Hello;".into(),
+            short_name: name.rsplit("->").next().unwrap_or(name).to_string(),
+            descriptor: "()V".into(),
+            access_flags: 0,
+            code_offset: offset,
+            code: vec![0x0e, 0x00],
+            registers_size: 1,
+            ins_size: 0,
+            outs_size: 0,
+            parameters: Vec::new(),
+            return_type: "V".into(),
+        };
+
+        let mut info = info();
+        info.symbols.clear();
+        info.entry = None;
+        info.imports.clear();
+        info.dwarf = None;
+        info.dex = Some(DexInfo {
+            version: "035".into(),
+            methods: vec![method("Lcom/example/Hello;->run()V", 0x180)],
+            ..DexInfo::default()
+        });
+        let functions = collect_nav_entries(&info, NavTab::Functions);
+        assert_eq!(functions.len(), 1);
+        assert_eq!(functions[0].name, "Lcom/example/Hello;->run()V");
+        assert_eq!(functions[0].address, Some(0x180));
+        assert!(functions[0].detail.contains("DEX"));
+
+        let mut apk_info = info;
+        apk_info.dex = None;
+        apk_info.symbols.clear();
+        apk_info.apk = Some(ApkInfo {
+            entries: Vec::new(),
+            dexes: vec![
+                ApkDex {
+                    name: "classes.dex".into(),
+                    stored: true,
+                    data_offset: Some(0x100),
+                    dex: DexInfo {
+                        version: "039".into(),
+                        methods: vec![method("Lcom/example/Hello;->stored()V", 0x1c0)],
+                        ..DexInfo::default()
+                    },
+                },
+                ApkDex {
+                    name: "classes2.dex".into(),
+                    stored: false,
+                    data_offset: None,
+                    dex: DexInfo {
+                        version: "039".into(),
+                        methods: vec![method("Lcom/example/Hello;->packed()V", 0x240)],
+                        ..DexInfo::default()
+                    },
+                },
+            ],
+        });
+        let functions = collect_nav_entries(&apk_info, NavTab::Functions);
+        assert_eq!(functions.len(), 2);
+        let stored = functions
+            .iter()
+            .find(|entry| entry.name.ends_with("stored()V"))
+            .expect("stored method");
+        assert_eq!(stored.address, Some(0x1c0));
+        assert!(stored.detail.contains("classes.dex"));
+        let packed = functions
+            .iter()
+            .find(|entry| entry.name.ends_with("packed()V"))
+            .expect("packed method");
+        assert_eq!(packed.address, None);
+        assert!(packed.detail.contains("classes2.dex"));
     }
 
     #[test]

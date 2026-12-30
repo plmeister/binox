@@ -690,6 +690,7 @@ dependencies = [
  "binary-core",
  "flate2",
  "gimli",
+ "inst-model",
 ]
 
 [[package]]

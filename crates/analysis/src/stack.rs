@@ -80,6 +80,7 @@ fn stack_pointer_bytes(instruction: &Instruction) -> Option<u32> {
         | InstructionSet::Arm
         | InstructionSet::Thumb
         | InstructionSet::RiscV32
+        | InstructionSet::Dex
         | InstructionSet::Custom(_) => Some(4),
     }
 }
