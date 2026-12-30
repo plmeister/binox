@@ -1,4 +1,4 @@
-use super::{analyze_rows, index_refs};
+use super::analysis::{analyze_rows, index_refs};
 use crate::source_map::SourceMap;
 use crate::binary::raw_section;
 use crate::disasm::listing::ListingRow;
