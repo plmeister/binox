@@ -21,6 +21,8 @@ pub enum BinaryFormat {
     Wasm,
     PortablePdb,
     NativePdb,
+    CoffObj,
+    ArArchive,
 }
 
 /// Result of trying to detect and parse a container format.
@@ -76,6 +78,8 @@ impl BinaryFormat {
             BinaryFormat::Wasm => "WebAssembly",
             BinaryFormat::PortablePdb => "Portable PDB",
             BinaryFormat::NativePdb => "Windows PDB",
+            BinaryFormat::CoffObj => "COFF object",
+            BinaryFormat::ArArchive => "Unix archive",
         }
     }
 }

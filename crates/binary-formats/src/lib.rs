@@ -12,7 +12,9 @@ use binary_core::{
 };
 
 pub mod apk;
+pub mod ar;
 pub mod clr;
+pub mod coff;
 pub mod dex;
 pub mod dwarf;
 pub mod elf;
@@ -295,6 +297,12 @@ pub fn parse_file_with_macho_slice(
     }
     if dex::looks_like_dex_prefix(&head) {
         return dex::parse_file(len, read);
+    }
+    if coff::looks_like_coff(&head) {
+        return coff::parse_file(len, read);
+    }
+    if ar::looks_like_ar(&head) {
+        return ar::parse_file(len, read);
     }
     if apk::looks_like_zip(&head) {
         return apk::parse_file(len, read);
