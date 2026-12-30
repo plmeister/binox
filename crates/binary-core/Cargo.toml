@@ -1,0 +1,11 @@
+[package]
+name = "binary-core"
+version = "0.1.0"
+edition = "2024"
+description = "Shared binary container model, address types and symbol demangling"
+license = "MIT"
+
+[dependencies]
+cpp_demangle = "0.6"
+rustc-demangle = "0.1"
+msvc-demangler = "0.11"

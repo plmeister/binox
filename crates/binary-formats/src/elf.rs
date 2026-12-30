@@ -793,7 +793,7 @@ fn parse_header(table: &[u8], at: usize, is_64: bool, le: bool) -> Option<RawSec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryInfo;
+    use crate::BinaryInfo;
 
     /// Build a minimal little-endian ELF64 with `.text`, `.data`, `.strtab`,
     /// `.symtab`, and `.shstrtab` sections.

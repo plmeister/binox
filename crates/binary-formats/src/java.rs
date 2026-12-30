@@ -323,7 +323,7 @@ fn parse_class(bytes: &[u8]) -> Result<JavaInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryInfo;
+    use crate::BinaryInfo;
 
     fn push_u16(bytes: &mut Vec<u8>, value: u16) {
         bytes.extend_from_slice(&value.to_be_bytes());

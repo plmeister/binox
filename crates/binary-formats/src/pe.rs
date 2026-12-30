@@ -620,7 +620,7 @@ fn sort_dedupe_symbols(symbols: &mut Vec<Symbol>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryInfo;
+    use crate::BinaryInfo;
 
     /// Build a minimal PE32 with `.text` (code) and `.data` sections.
     fn pe_fixture() -> Vec<u8> {
