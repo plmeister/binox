@@ -103,7 +103,7 @@ pub fn discover_with_options_and_user_functions(
     options: DisasmOptions,
     user_functions: &[u64],
 ) -> Option<DiscoveryResult> {
-    if max_instructions == 0 || matches!(arch, Arch::Clr | Arch::Jvm | Arch::Wasm) {
+    if max_instructions == 0 || matches!(arch, Arch::Clr | Arch::Jvm | Arch::Dex | Arch::Wasm) {
         return None;
     }
     let sections = executable_sections(info, buffer.len());
@@ -302,6 +302,7 @@ mod tests {
         let buffer = buffer_with(&[0x01, 0x41, 0x00, 0x0B]);
         assert!(discover(Arch::Clr, None, &buffer, 100).is_none());
         assert!(discover(Arch::Jvm, None, &buffer, 100).is_none());
+        assert!(discover(Arch::Dex, None, &buffer, 100).is_none());
         assert!(discover(Arch::Wasm, None, &buffer, 100).is_none());
     }
 
@@ -392,6 +393,8 @@ mod tests {
             imports: Vec::new(),
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: None,

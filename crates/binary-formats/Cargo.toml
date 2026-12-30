@@ -7,5 +7,6 @@ license = "MIT"
 
 [dependencies]
 binary-core = { path = "../binary-core" }
+inst-model = { path = "../inst-model" }
 flate2 = "1"
 gimli = { version = "0.34", default-features = false, features = ["read"] }

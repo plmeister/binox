@@ -358,6 +358,8 @@ mod tests {
             imports: Vec::new(),
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: None,

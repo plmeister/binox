@@ -32,6 +32,7 @@ mod theme;
 mod trace;
 mod util;
 mod workspace;
+mod workspace_types;
 mod workspace_view;
 mod xrefs;
 

@@ -77,6 +77,117 @@ pub(super) fn pdb_summary_json(pdb: &binary::pdb::PdbInfo) -> Value {
     })
 }
 
+pub(super) fn dex_summary_json(dex: &binary::dex::DexInfo) -> Value {
+    json!({
+        "version": dex.version,
+        "classes": dex.classes.len(),
+        "methods": dex.methods.len(),
+        "strings": dex.strings.len(),
+        "types": dex.types.len(),
+        "fields": dex.fields.len(),
+        "protos": dex.protos.len(),
+        "method_references": dex.method_references.len(),
+        "class_names": dex.classes.iter().map(|class| class.name.clone()).collect::<Vec<_>>(),
+        "method_names": dex.methods.iter().map(|method| method.name.clone()).collect::<Vec<_>>(),
+    })
+}
+
+pub(super) fn apk_summary_json(apk: &binary::apk::ApkInfo) -> Value {
+    json!({
+        "entries": apk.entries.len(),
+        "dex_entries": apk.dexes.len(),
+        "methods": apk.total_methods(),
+        "entry_list": apk.entries.iter().map(|entry| json!({
+            "name": entry.name,
+            "compression": if entry.compression == 0 { "stored" } else { "deflate" },
+            "compressed_size": entry.compressed_size,
+            "uncompressed_size": entry.uncompressed_size,
+            "dex": entry.is_dex(),
+            "manifest": entry.is_manifest(),
+            "directory": entry.is_directory,
+        })).collect::<Vec<_>>(),
+        "dexes": apk.dexes.iter().map(|member| {
+            let mut value = dex_summary_json(&member.dex);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("name".into(), json!(member.name));
+                object.insert("stored".into(), json!(member.stored));
+                object.insert("data_offset".into(), json!(member.data_offset));
+            }
+            value
+        }).collect::<Vec<_>>(),
+    })
+}
+
+pub(super) fn print_dex_summary(dex: &binary::dex::DexInfo) {
+    println!(
+        "dex: version {} · {} classes · {} methods · {} strings · {} types · {} fields",
+        dex.version,
+        dex.classes.len(),
+        dex.methods.len(),
+        dex.strings.len(),
+        dex.types.len(),
+        dex.fields.len(),
+    );
+    for class in dex.classes.iter().take(24) {
+        println!("  class {} ({} methods)", class.name, class.methods.len());
+    }
+    if dex.classes.len() > 24 {
+        println!("  … {} more classes", dex.classes.len() - 24);
+    }
+    for method in dex.methods.iter().take(32) {
+        if method.has_code() {
+            println!(
+                "  method {} @ {:#x} ({} bytes)",
+                method.name,
+                method.code_offset,
+                method.code.len()
+            );
+        } else {
+            println!("  method {} (no code)", method.name);
+        }
+    }
+    if dex.methods.len() > 32 {
+        println!("  … {} more methods", dex.methods.len() - 32);
+    }
+}
+
+pub(super) fn print_apk_summary(apk: &binary::apk::ApkInfo) {
+    println!(
+        "apk: {} entries · {} DEX members · {} methods",
+        apk.entries.len(),
+        apk.dexes.len(),
+        apk.total_methods(),
+    );
+    for entry in apk.entries.iter().take(32) {
+        let kind = if entry.is_manifest() {
+            "manifest"
+        } else if entry.is_dex() {
+            "dex"
+        } else if entry.is_directory {
+            "dir"
+        } else {
+            "file"
+        };
+        let compression = if entry.compression == 0 { "stored" } else { "deflate" };
+        println!(
+            "  entry {:<8} {:<8} {:>9} bytes  {}",
+            kind, compression, entry.uncompressed_size, entry.name
+        );
+    }
+    if apk.entries.len() > 32 {
+        println!("  … {} more entries", apk.entries.len() - 32);
+    }
+    for member in &apk.dexes {
+        println!(
+            "  dex {} ({}, {} classes, {} methods)",
+            member.name,
+            if member.stored { "stored" } else { "deflate" },
+            member.dex.classes.len(),
+            member.dex.methods.len()
+        );
+    }
+}
+
 pub(super) fn wasm_summary_json(wasm: &binary::wasm::WasmInfo) -> Value {
     let functions: Vec<Value> = wasm
         .functions
@@ -1171,5 +1282,68 @@ pub(super) fn print_analysis(
     }
     if memory_refs.len() > 16 {
         println!("  … {} more memory references", memory_refs.len() - 16);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dex_and_apk_summaries_expose_classes_methods_and_entries() {
+        use crate::binary::apk::{ApkDex, ApkEntry, ApkInfo};
+        use crate::binary::dex::{DexClass, DexInfo, DexMethod};
+
+        let dex = DexInfo {
+            version: "035".into(),
+            classes: vec![DexClass {
+                name: "Lcom/example/Hello;".into(),
+                methods: vec![0],
+                ..DexClass::default()
+            }],
+            methods: vec![DexMethod {
+                name: "Lcom/example/Hello;->run()V".into(),
+                short_name: "run".into(),
+                code_offset: 0x180,
+                code: vec![0x0e, 0x00],
+                ..DexMethod::default()
+            }],
+            strings: vec!["Hello".into()],
+            ..DexInfo::default()
+        };
+        let summary = dex_summary_json(&dex);
+        assert_eq!(summary["version"], "035");
+        assert_eq!(summary["classes"], 1);
+        assert_eq!(summary["methods"], 1);
+        assert_eq!(summary["strings"], 1);
+        assert_eq!(summary["class_names"][0], "Lcom/example/Hello;");
+        assert_eq!(summary["method_names"][0], "Lcom/example/Hello;->run()V");
+
+        let apk = ApkInfo {
+            entries: vec![ApkEntry {
+                name: "classes.dex".into(),
+                compression: 0,
+                crc32: 0,
+                compressed_size: 0x200,
+                uncompressed_size: 0x200,
+                local_header_offset: 0,
+                data_offset: Some(0x80),
+                is_directory: false,
+            }],
+            dexes: vec![ApkDex {
+                name: "classes.dex".into(),
+                stored: true,
+                data_offset: Some(0x80),
+                dex,
+            }],
+        };
+        let summary = apk_summary_json(&apk);
+        assert_eq!(summary["entries"], 1);
+        assert_eq!(summary["dex_entries"], 1);
+        assert_eq!(summary["methods"], 1);
+        assert_eq!(summary["entry_list"][0]["name"], "classes.dex");
+        assert_eq!(summary["entry_list"][0]["dex"], true);
+        assert_eq!(summary["dexes"][0]["name"], "classes.dex");
+        assert_eq!(summary["dexes"][0]["methods"], 1);
     }
 }

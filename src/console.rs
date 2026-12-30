@@ -9,7 +9,7 @@
 //! - `disasm <arch> [offset] [count]` — disassemble using inst-decoders
 //! - `analyze <arch> [max] [focus]` — recursively discover reachable code in
 //!   executable sections and run inst-analysis (classification, functions,
-//!   call graph, constants, CFG, xrefs, jump tables); CLR/JVM methods and WASM
+//!   call graph, constants, CFG, xrefs, jump tables); CLR/JVM/DEX methods and WASM
 //!   module bodies decode from their metadata; PDB files print documents/
 //!   sequence points or native symbols
 //! - `discover <arch> [max]` — recursively discover functions and jump tables

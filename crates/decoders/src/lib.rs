@@ -12,6 +12,7 @@ use inst_model::{ArchExtension, Instruction};
 pub mod arm;
 pub mod arm64;
 pub mod clr;
+pub mod dex;
 pub mod jvm;
 pub mod riscv;
 pub mod wasm;
@@ -30,6 +31,7 @@ pub enum DecoderArch {
     RiscV64,
     Clr,
     Jvm,
+    Dex,
     Wasm,
 }
 
@@ -104,6 +106,7 @@ pub fn disassemble_with_options(
         DecoderArch::RiscV64 => riscv::disassemble(true, bytes, address, max_instructions),
         DecoderArch::Clr => clr::disassemble(bytes, address, max_instructions),
         DecoderArch::Jvm => jvm::disassemble(bytes, address, max_instructions),
+        DecoderArch::Dex => dex::disassemble(bytes, address, max_instructions),
         DecoderArch::Wasm => wasm::disassemble(bytes, address, max_instructions),
     }
 }

@@ -650,6 +650,8 @@ fn parse_thin(
         imports,
         clr: None,
         java: None,
+        dex: None,
+        apk: None,
         pdb: None,
         wasm: None,
         dwarf,

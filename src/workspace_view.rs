@@ -33,6 +33,7 @@ use crate::panels::{
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
+use crate::workspace_types::WorkspaceType;
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
     OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch,
@@ -51,6 +52,7 @@ pub struct Workspace {
     pub id: u64,
     pub doc: Entity<Document>,
     pub dock_area: Entity<DockArea>,
+    pub workspace_type: WorkspaceType,
     _skin: Rc<DockSkin>,
     app: Entity<AppModel>,
     host: WeakEntity<Binox>,

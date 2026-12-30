@@ -487,6 +487,8 @@ impl Console {
                 "symbols": info.symbols.len(),
                 "imports": info.imports.len(),
                 "pdb": info.pdb.as_ref().map(pdb_summary_json),
+                "dex": info.dex.as_ref().map(dex_summary_json),
+                "apk": info.apk.as_ref().map(apk_summary_json),
                 "wasm": info.wasm.as_ref().map(wasm_summary_json),
                 "dwarf": info.dwarf.as_ref().map(dwarf_summary_json),
                 "go_pclntab": info.go_pclntab.as_ref().map(gopclntab_summary_json),
@@ -533,6 +535,12 @@ impl Console {
                     println!("pdb: native ({} sections)", pdb.sections.len())
                 }
             }
+        }
+        if let Some(dex) = &info.dex {
+            print_dex_summary(dex);
+        }
+        if let Some(apk) = &info.apk {
+            print_apk_summary(apk);
         }
         if let Some(wasm) = &info.wasm {
             println!(

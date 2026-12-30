@@ -505,6 +505,32 @@ pub(super) fn resolve_code_name(
             names.push((method.name.clone(), method.code_offset));
         }
     }
+    if let Some(dex) = info.dex.as_ref() {
+        for method in &dex.methods {
+            if method.has_code() {
+                names.push((method.name.clone(), method.code_offset));
+                if !method.short_name.is_empty() {
+                    names.push((method.short_name.clone(), method.code_offset));
+                }
+            }
+        }
+    }
+    if let Some(apk) = info.apk.as_ref() {
+        for member in &apk.dexes {
+            if !member.stored {
+                continue;
+            }
+            for method in &member.dex.methods {
+                if !method.has_code() {
+                    continue;
+                }
+                names.push((method.name.clone(), method.code_offset));
+                if !method.short_name.is_empty() {
+                    names.push((method.short_name.clone(), method.code_offset));
+                }
+            }
+        }
+    }
 
     let collect = |exact: bool| -> Vec<u64> {
         let mut offsets: Vec<u64> = names
@@ -540,5 +566,76 @@ pub(super) fn resolve_code_name(
         count => Err(format!(
             "{count} entries match '{needle}'; refine the name"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_code_name;
+    use crate::binary::dex::{DexInfo, DexMethod};
+    use crate::binary::{BinaryFormat, BinaryInfo};
+
+    fn dex_info() -> BinaryInfo {
+        BinaryInfo {
+            format: BinaryFormat::Dex,
+            sections: Vec::new(),
+            image_base: 0,
+            entry: None,
+            little_endian: true,
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            clr: None,
+            java: None,
+            dex: Some(DexInfo {
+                version: "035".into(),
+                methods: vec![
+                    DexMethod {
+                        name: "Lcom/example/Hello;->add(II)I".into(),
+                        class_name: "Lcom/example/Hello;".into(),
+                        short_name: "add".into(),
+                        descriptor: "(II)I".into(),
+                        access_flags: 0,
+                        code_offset: 0x180,
+                        code: vec![0x0f, 0x00],
+                        registers_size: 3,
+                        ins_size: 2,
+                        outs_size: 0,
+                        parameters: vec!["I".into(), "I".into()],
+                        return_type: "I".into(),
+                    },
+                    DexMethod {
+                        name: "Lcom/example/Hello;->nativeCall()V".into(),
+                        class_name: "Lcom/example/Hello;".into(),
+                        short_name: "nativeCall".into(),
+                        descriptor: "()V".into(),
+                        access_flags: 0x0101,
+                        code_offset: 0,
+                        code: Vec::new(),
+                        registers_size: 0,
+                        ins_size: 0,
+                        outs_size: 0,
+                        parameters: Vec::new(),
+                        return_type: "V".into(),
+                    },
+                ],
+                ..DexInfo::default()
+            }),
+            apk: None,
+            pdb: None,
+            wasm: None,
+            dwarf: None,
+            go_pclntab: None,
+        }
+    }
+
+    #[test]
+    fn resolves_dex_methods_by_full_reference_and_short_name() {
+        let info = dex_info();
+        assert_eq!(
+            resolve_code_name(&info, "Lcom/example/Hello;->add(II)I", true).unwrap(),
+            Some(0x180)
+        );
+        assert_eq!(resolve_code_name(&info, "add", true).unwrap(), Some(0x180));
+        assert_eq!(resolve_code_name(&info, "nativeCall", true).unwrap(), None);
     }
 }

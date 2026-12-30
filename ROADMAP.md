@@ -88,7 +88,7 @@ independent of any particular architecture or view.
 ### Plan notes (common model only)
 - Every feature consumes `inst-model` facts (`Instruction`, `Operand`, `InstructionFlags`, `ControlFlow`, `Target`, `Address`) and never architecture-specific types.
 - New analysis modules live in `crates/analysis` (`inst-analysis`) so binox UI, listing, xrefs, heatmap and console share one implementation.
-- Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM, WASM; managed bytecode addresses (`MethodOffset`), WASM module file offsets (`FileOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
+- Architecture coverage: x86/x86-64, ARM/Thumb, AArch64, RISC-V, CLR, JVM, DEX, WASM; managed bytecode addresses (`MethodOffset`), WASM module file offsets (`FileOffset`) and native addresses (`Virtual`/`FileOffset`) are resolved through the existing `address_value`/`references` helpers.
 
 ## Phase 6: General-Purpose Reverse-Engineering Toolkit
 
@@ -114,7 +114,7 @@ independent of any particular architecture or view.
 - [x] **DWARF parser** (`gimli`): functions, inlines and line tables for ELF `.debug_*` and Mach-O `__DWARF` sections; DWARF names enrich stripped symbols, `dwarf`/`info`/`analyze`/JSON surface files/functions/inlines/lines, and the disassembly listing shows source file:line (`crates/binary-formats/src/dwarf.rs`).
 - [x] **Recursive-descent function discovery**: follow call/jump targets, resolve switch/jump tables, skip unreachable data and seed from entry/symbols/DWARF/imports; `analyze` and `discover` consume the hints, and JSON reports roots/jump tables (`crates/analysis/src/discovery.rs`, `src/discovery.rs`).
 - [x] **Go `pclntab`**: recover function names and source lines on stripped Go binaries (`crates/binary-formats/src/gopclntab.rs`; Go 1.2/1.16/1.18/1.20+ layouts, named or embedded `.gopclntab` sections, function/line tables consumed by `info`, `symbols`, `addr` and source-map lookups).
-- [ ] **DEX/APK support**: DEX header, classes/methods/strings, method bytecode via JVM-like decoder contract.
+- [x] **DEX/APK support**: DEX header/tables (strings, types, protos, fields, methods, class defs/data, `code_item` instruction arrays, MUTF-8), Android APK ZIP central-directory parsing with stored/DEFLATE `classes*.dex` extraction and multidex merge, plus a hand-written Dalvik bytecode decoder with metadata token spaces, branches/calls/returns/traps and switch/array payloads (`crates/binary-formats/src/dex.rs`, `apk.rs`; `crates/decoders/src/dex.rs`, `src/disasm/dex.rs`); `dex`/`dalvik`/`android` arch aliases, per-method `analyze dex` text/JSON, `info` summaries and Navigator/goto entries.
 - [ ] **COFF `.obj` and `ar` archives**: object file sections/symbols/relocs and archive member browsing.
 - [ ] **Call graph / CFG / xref GUI panels** backed by existing `inst-analysis` indexes.
 - [x] **Stack frame and signature summaries**: argument/local recovery from calling conventions and stack effects (tracked in `crates/analysis/src/stack.rs`).

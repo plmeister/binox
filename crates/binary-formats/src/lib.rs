@@ -1,5 +1,5 @@
 //! Binary container parsing: detect and parse ELF, PE, Mach-O, Java class,
-//! WebAssembly, CLR, PDB and debug metadata files.
+//! DEX/APK, WebAssembly, CLR, PDB and debug metadata files.
 //!
 //! Parsing is intentionally read-only and bounds-checked; malformed headers
 //! return an error instead of panicking.
@@ -11,7 +11,9 @@ use binary_core::{
     BinaryFormat, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64,
 };
 
+pub mod apk;
 pub mod clr;
+pub mod dex;
 pub mod dwarf;
 pub mod elf;
 pub mod gopclntab;
@@ -42,6 +44,10 @@ pub struct BinaryInfo {
     pub clr: Option<clr::ClrInfo>,
     /// Parsed Java class metadata and method bytecode, when the file is a class.
     pub java: Option<java::JavaInfo>,
+    /// Parsed DEX metadata and method bytecode, when the file is a standalone DEX.
+    pub dex: Option<dex::DexInfo>,
+    /// Parsed Android APK entry list and embedded DEX metadata.
+    pub apk: Option<apk::ApkInfo>,
     /// Parsed debug metadata when the file is a portable or native PDB.
     pub pdb: Option<pdb::PdbInfo>,
     /// Parsed WebAssembly module details when the file is a wasm module.
@@ -287,6 +293,12 @@ pub fn parse_file_with_macho_slice(
     if java::looks_like_class(&head) {
         return java::parse_file(len, read);
     }
+    if dex::looks_like_dex_prefix(&head) {
+        return dex::parse_file(len, read);
+    }
+    if apk::looks_like_zip(&head) {
+        return apk::parse_file(len, read);
+    }
     if wasm::looks_like_wasm(&head) {
         return wasm::parse_file(len, read);
     }
@@ -442,6 +454,8 @@ mod tests {
             imports: Vec::new(),
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: None,
@@ -480,6 +494,8 @@ mod tests {
             imports: Vec::new(),
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: None,
@@ -511,6 +527,8 @@ mod tests {
             imports: Vec::new(),
             clr: None,
             java: None,
+            dex: None,
+            apk: None,
             pdb: None,
             wasm: None,
             dwarf: None,

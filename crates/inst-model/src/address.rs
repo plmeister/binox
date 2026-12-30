@@ -6,7 +6,7 @@ pub enum Address {
     FileOffset(u64),
     /// Virtual address in the process address space.
     Virtual(u64),
-    /// Byte offset inside a managed method body (CLR / JVM).
+    /// Byte offset inside a managed bytecode method body (CLR / JVM / DEX).
     MethodOffset(u32),
 }
 
@@ -43,6 +43,8 @@ pub enum InstructionSet {
     Clr,
     Jvm,
     Wasm,
+    /// Dalvik bytecode from Android DEX / APK files.
+    Dex,
     /// Decoder-defined instruction set identity.
     Custom(u16),
 }
@@ -53,6 +55,7 @@ impl InstructionSet {
     pub const fn execution_model(self) -> ExecutionModel {
         match self {
             Self::Clr | Self::Jvm | Self::Wasm => ExecutionModel::StackBased,
+            Self::Dex => ExecutionModel::Hybrid,
             Self::X86
             | Self::X86_64
             | Self::Arm
