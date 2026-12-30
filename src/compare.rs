@@ -361,6 +361,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
         }
     }
 

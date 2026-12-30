@@ -148,6 +148,7 @@ fn parse_portable(
         pdb: Some(info),
         wasm: None,
         dwarf: None,
+            go_pclntab: None,
     }))
 }
 
@@ -869,6 +870,7 @@ fn parse_native(
         pdb: Some(pdb),
         wasm: None,
         dwarf: None,
+            go_pclntab: None,
     }))
 }
 

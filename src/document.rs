@@ -600,6 +600,7 @@ use crate::binary::DetectionStatus;
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
         });
 
         let before = doc.selection_revision;

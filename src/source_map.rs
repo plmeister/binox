@@ -4,6 +4,7 @@
 //! CLR method bodies so the listing can show and jump to source lines.
 
 use crate::binary::dwarf::{DwarfFunction, DwarfInfo, SourceLocation};
+use crate::binary::gopclntab::GoPclntabInfo;
 use crate::binary::pdb::{PdbInfo, SequencePoint};
 use crate::binary::BinaryInfo;
 
@@ -21,6 +22,7 @@ struct PdbMethodRange {
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     dwarf: Option<DwarfInfo>,
+    go: Option<GoPclntabInfo>,
     pdb: Option<PdbInfo>,
     ranges: Vec<PdbMethodRange>,
 }
@@ -29,6 +31,7 @@ impl SourceMap {
     pub fn from_dwarf(dwarf: &DwarfInfo) -> Self {
         Self {
             dwarf: Some(dwarf.clone()),
+            go: None,
             pdb: None,
             ranges: Vec::new(),
         }
@@ -74,6 +77,7 @@ impl SourceMap {
         }
         Self {
             dwarf: info.dwarf.clone(),
+            go: info.go_pclntab.clone(),
             pdb: info.pdb.clone(),
             ranges,
         }
@@ -85,12 +89,36 @@ impl SourceMap {
             .and_then(|dwarf| dwarf.function_for(address))
     }
 
-    /// Source location covering `address`, preferring DWARF then PDB lines.
+    /// Function name covering `address`, preferring DWARF then Go pclntab.
+    pub fn function_name(&self, address: u64) -> Option<&str> {
+        if let Some(function) = self.function_for(address) {
+            return function
+                .linkage_name
+                .as_deref()
+                .or(Some(function.name.as_str()));
+        }
+        self.go
+            .as_ref()
+            .and_then(|go| go.function_for(address))
+            .map(|function| function.name.as_str())
+    }
+
+    /// Source location covering `address`, preferring DWARF, Go pclntab then
+    /// PDB lines.
     pub fn line_for(&self, address: u64) -> Option<SourceLocation> {
         if let Some(dwarf) = &self.dwarf
             && let Some(line) = dwarf.line_for(address)
         {
             return Some(line.location());
+        }
+        if let Some(go) = &self.go
+            && let Some(line) = go.line_for(address)
+        {
+            return Some(SourceLocation {
+                file: line.file.clone(),
+                line: line.line,
+                column: 0,
+            });
         }
         let pdb = self.pdb.as_ref()?;
         let range = self
@@ -216,6 +244,7 @@ mod tests {
             }),
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
         }
     }
 
@@ -230,6 +259,36 @@ mod tests {
         let second = map.line_for(0x2025).expect("fifth IL byte maps");
         assert_eq!(second.line, 11);
         assert!(map.line_for(0x2010).is_none());
+    }
+
+    #[test]
+    fn maps_go_pclntab_functions_and_lines() {
+        use crate::binary::gopclntab::{GoFunction, GoLine, GoPclntabInfo, GoVersion};
+        let mut info = info_with_pdb();
+        info.pdb = None;
+        info.go_pclntab = Some(GoPclntabInfo {
+            version: GoVersion::Go120,
+            text_start: 0x401000,
+            files: vec!["src/main.go".into()],
+            functions: vec![GoFunction {
+                name: "main.main".into(),
+                entry: 0x401000,
+                end: 0x401020,
+                file: Some("src/main.go".into()),
+                line: Some(30),
+            }],
+            lines: vec![GoLine {
+                address: 0x401000,
+                end: 0x401010,
+                file: "src/main.go".into(),
+                line: 30,
+            }],
+        });
+        let map = SourceMap::from_binary(&info);
+        assert_eq!(map.function_name(0x401004), Some("main.main"));
+        let line = map.line_for(0x401004).expect("go line");
+        assert_eq!(line.file, "src/main.go");
+        assert_eq!(line.line, 30);
     }
 
     #[test]

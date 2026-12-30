@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use super::{
-    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, read_u16,
+    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab, read_u16,
     read_u32, read_u64,
 };
 
@@ -610,6 +610,21 @@ fn parse_thin(
         dwarf
     };
 
+    let sections: Vec<Section> = all_sections
+        .into_iter()
+        .filter(|section| !section.zerofill && section.size > 0)
+        .map(|section| Section {
+            name: section.name,
+            offset: section.offset,
+            size: section.size,
+            address: section.address,
+            executable: section.executable,
+        })
+        .collect();
+    let go_pclntab = gopclntab::parse_in_sections(&sections, read);
+    if let Some(info) = go_pclntab.as_ref() {
+        gopclntab::apply_symbols(info, &mut symbols);
+    }
     symbols.sort_by(|a, b| {
         a.address
             .cmp(&b.address)
@@ -625,18 +640,6 @@ fn parse_thin(
     });
     imports.dedup_by(|a, b| a.name == b.name && a.slot == b.slot && a.stub == b.stub);
 
-    let sections = all_sections
-        .into_iter()
-        .filter(|section| !section.zerofill && section.size > 0)
-        .map(|section| Section {
-            name: section.name,
-            offset: section.offset,
-            size: section.size,
-            address: section.address,
-            executable: section.executable,
-        })
-        .collect();
-
     Ok(Some(BinaryInfo {
         format,
         sections,
@@ -650,6 +653,7 @@ fn parse_thin(
         pdb: None,
         wasm: None,
         dwarf,
+        go_pclntab,
     }))
 }
 

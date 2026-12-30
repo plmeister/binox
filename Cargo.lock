@@ -675,20 +675,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "binox"
+name = "binary-core"
 version = "0.1.0"
 dependencies = [
  "cpp_demangle",
+ "msvc-demangler",
+ "rustc-demangle",
+]
+
+[[package]]
+name = "binary-formats"
+version = "0.1.0"
+dependencies = [
+ "binary-core",
  "flate2",
  "gimli",
+]
+
+[[package]]
+name = "binox"
+version = "0.1.0"
+dependencies = [
+ "binary-core",
+ "binary-formats",
  "gpui-kit",
  "image",
  "inst-analysis",
  "inst-decoders",
  "inst-model",
  "memmap2",
- "msvc-demangler",
- "rustc-demangle",
  "serde",
  "serde_json",
 ]

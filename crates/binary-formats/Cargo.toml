@@ -1,0 +1,11 @@
+[package]
+name = "binary-formats"
+version = "0.1.0"
+edition = "2024"
+description = "Binary container parsers and dispatch for ELF, PE, Mach-O, PDB, DWARF, WASM, CLR, Java and Go pclntab"
+license = "MIT"
+
+[dependencies]
+binary-core = { path = "../binary-core" }
+flate2 = "1"
+gimli = { version = "0.34", default-features = false, features = ["read"] }

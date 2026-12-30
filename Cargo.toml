@@ -10,15 +10,12 @@ gpui-kit = "1.0.0"
 inst-model = { path = "crates/inst-model" }
 inst-decoders = { path = "crates/decoders" }
 inst-analysis = { path = "crates/analysis" }
+binary-core = { path = "crates/binary-core" }
+binary-formats = { path = "crates/binary-formats" }
 image = { version = "0.25", default-features = false }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-flate2 = "1"
-cpp_demangle = "0.6"
-rustc-demangle = "0.1"
-msvc-demangler = "0.11"
-gimli = { version = "0.34", default-features = false, features = ["read"] }
 
 # Keep GPUI and the component library optimized in debug builds so the UI
 # stays responsive while the application crate itself keeps fast rebuilds.
@@ -37,4 +34,6 @@ members = [
     "crates/inst-model",
     "crates/analysis",
     "crates/decoders",
+    "crates/binary-core",
+    "crates/binary-formats",
 ]

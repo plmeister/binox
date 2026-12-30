@@ -1,6 +1,6 @@
 //! PE/COFF section parser (PE32 and PE32+).
 
-use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, gopclntab, read_u16, read_u32, read_u64};
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -127,6 +127,10 @@ pub fn parse_file(
         );
         parse_pdata(len, read, &optional, magic, &sections, &mut symbols);
     }
+    let go_pclntab = gopclntab::parse_in_sections(&sections, read);
+    if let Some(info) = go_pclntab.as_ref() {
+        gopclntab::apply_symbols(info, &mut symbols);
+    }
     sort_dedupe_symbols(&mut symbols);
     Ok(Some(BinaryInfo {
         format,
@@ -141,6 +145,7 @@ pub fn parse_file(
         pdb: None,
         wasm: None,
         dwarf: None,
+        go_pclntab,
     }))
 }
 
@@ -615,7 +620,7 @@ fn sort_dedupe_symbols(symbols: &mut Vec<Symbol>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryInfo;
+    use crate::BinaryInfo;
 
     /// Build a minimal PE32 with `.text` (code) and `.data` sections.
     fn pe_fixture() -> Vec<u8> {

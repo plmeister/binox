@@ -1,6 +1,6 @@
 //! ELF section-table parser (32- and 64-bit, little- and big-endian).
 
-use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, read_u16, read_u32, read_u64};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab, read_u16, read_u32, read_u64};
 
 const SHF_EXECINSTR: u64 = 0x4;
 const PT_LOAD: u32 = 1;
@@ -111,6 +111,7 @@ pub fn parse_file(
             pdb: None,
             wasm: None,
             dwarf: None,
+            go_pclntab: None,
         }));
     }
     if shnum > MAX_SECTIONS {
@@ -206,6 +207,10 @@ pub fn parse_file(
         }
         dwarf
     };
+    let go_pclntab = gopclntab::parse_in_sections(&sections, read);
+    if let Some(info) = go_pclntab.as_ref() {
+        gopclntab::apply_symbols(info, &mut symbols);
+    }
     sort_symbols(&mut symbols);
 
     Ok(Some(BinaryInfo {
@@ -221,6 +226,7 @@ pub fn parse_file(
         pdb: None,
         wasm: None,
         dwarf,
+        go_pclntab,
     }))
 }
 
@@ -787,7 +793,7 @@ fn parse_header(table: &[u8], at: usize, is_64: bool, le: bool) -> Option<RawSec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryInfo;
+    use crate::BinaryInfo;
 
     /// Build a minimal little-endian ELF64 with `.text`, `.data`, `.strtab`,
     /// `.symtab`, and `.shstrtab` sections.
