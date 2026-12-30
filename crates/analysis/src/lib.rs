@@ -7,14 +7,16 @@
 //! Modules:
 //! - [`effects`]: per-instruction and sequence register/memory access tracking.
 //! - [`stack`]: stack pointer effects and cumulative depth state.
-//! - [`cfg`]: basic blocks, control-flow edges and call sites.
-//! - [`references`]: address references and cross-reference indexing.
+//! - [`mod@cfg`]: basic blocks, control-flow edges and call sites.
+//! - [`mod@references`]: address references and cross-reference indexing.
 //! - [`dataflow`]: register def-use chains and reaching definitions over the CFG.
 //! - [`classification`]: instruction categories and density summaries.
 //! - [`functions`]: function identification and call graphs.
 //! - [`constants`]: resolved immediates, addresses and branch targets.
 //! - [`memory`]: pointer values, stack/global references and structure hints.
 //! - [`compare`]: architecture-independent sequence comparison.
+//! - [`discovery`]: recursive-descent function discovery and jump tables.
+//! - [`diff`]: byte-range comparison and offset translation.
 //! - [`execution`]: ARM/Thumb execution-state and IT-state helpers.
 //! - [`trace`]: execution-trace coverage over instruction and basic-block counts.
 //! - [`summary`]: combined sequence-level analysis results.

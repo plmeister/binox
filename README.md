@@ -395,11 +395,8 @@ src/
   panels/symbols_panel.rs — optional Navigator (Functions/Imports/Symbols)
   panels/tools_panel.rs — Tools panel (goto, find, edit, save actions)
   panels/cursor_data_panel.rs — closable Data at cursor decode table panel
-  binary/        — ELF (`elf.rs`), PE (`pe.rs`), Mach-O (`macho.rs`), WASM
-                   (`wasm.rs`), CLR (`clr.rs`), JVM (`java.rs`), DWARF
-                   (`dwarf.rs`) and portable PDB (`pdb.rs`) parsers behind a
-                   random-access reader (`parse_file`); symbols/imports,
-                   address-space helpers (`BinaryInfo::describe_address*`)
+  binary/        — compatibility facade re-exporting `binary-core` and
+                   `binary-formats`
   annotations.rs — label/note/tag store keyed by Location (virtual address or
                    file offset); loads/saves the `<file>.binox.json`
                    sidecar atomically
@@ -420,6 +417,12 @@ crates/
                    JVM and WASM decoders mapped into `inst-model`
   analysis/      — `inst-analysis`: effects, stack, CFG, references, dataflow,
                    call graph, classification, constants, compare, discovery
+  binary-core/   — shared container/section/symbol/import model, demangling and
+                   bounds-checked scalar readers
+  binary-formats/ — ELF, PE, Mach-O, WASM, CLR, JVM, DWARF, portable PDB and
+                   Go pclntab parsers behind a random-access reader
+                   (`parse_file`); symbols/imports and address-space helpers
+                   (`BinaryInfo::describe_address*`)
 ```
 
 Model and view are separate: `buffer.rs`/`buffer/pieces.rs`, `document.rs`,
@@ -684,7 +687,7 @@ bytecode) and `wasm` (core + 0xFC misc/bulk-memory, 0xFD SIMD, 0xFE atomics,
 decodes (`Arch::simd_extensions`), and scalar plus SIMD encodings are
 unit-tested.
 
-`src/binary/` parses ELF32/ELF64, PE32/PE32+, Mach-O 32/64 (thin and FAT),
+`crates/binary-formats/` parses ELF32/ELF64, PE32/PE32+, Mach-O 32/64 (thin and FAT),
 WASM modules, CLR metadata and JVM class files, attaching DWARF or portable PDB
 debug info and symbols/imports where present. Section tables are read through a
 random-access callback so large files need not be loaded; executable sections
