@@ -1,6 +1,26 @@
 use super::*;
 use super::rendering::kind_heading;
 
+fn dock_placement(slot: SiteSlot) -> DockPlacement {
+    match slot {
+        // The docking backend exposes left/right/bottom edges. A logical "top"
+        // site is laid out on the nearest supported edge (right) rather than
+        // becoming a special case in the panel-routing code.
+        SiteSlot::Top => DockPlacement::Right,
+        SiteSlot::Left => DockPlacement::Left,
+        SiteSlot::Right => DockPlacement::Right,
+        SiteSlot::Bottom => DockPlacement::Bottom,
+    }
+}
+
+fn default_site_size(placement: DockPlacement) -> Pixels {
+    match placement {
+        DockPlacement::Left | DockPlacement::Right => px(270.0),
+        DockPlacement::Bottom => px(210.0),
+        DockPlacement::Center => px(200.0),
+    }
+}
+
 impl Workspace {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -13,10 +33,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let dock_id = format!("binox-dock-{id}");
-        let (dock_area, skin) = DockSkin::dock_area(dock_id, Some(DOCK_VERSION), window, cx);
         let doc = cx.new(|_| Document::new(id, buffer, path.clone()));
-        let workspace_type = crate::workspace_types::detect_workspace_type(doc.read(cx).binary_info.as_ref());
+        let workspace_type = crate::workspace_types::detect_workspace_type(
+            doc.read(cx).binary_info.as_ref(),
+        );
         let meta = doc.read(cx).meta();
         app.update(cx, |app, cx| {
             app.register_workspace(meta);
@@ -43,22 +63,7 @@ impl Workspace {
             InputState::new(window, cx)
                 .placeholder("Find: DE AD BE EF · text:hi · utf16:ok · imm:0x1234")
         });
-        let root = cx.entity().downgrade();
         let layout = HexLayout::default();
-        let hex_panel = cx.new(|cx| {
-            FilePanel::new(id, doc.clone(), layout, app.downgrade(), root.clone(), cx)
-        });
-        let tools = cx.new(|cx| {
-            ToolsPanel::new(
-                app.clone(),
-                doc.clone(),
-                root.clone(),
-                goto_input.clone(),
-                find_input.clone(),
-                cx,
-            )
-        });
-        let cursor_panel = cx.new(|cx| CursorDataPanel::new(app.clone(), root.clone(), cx));
 
         let initial_status: SharedString = if let Some(path) = &path {
             let notice = doc.read(cx).detection().message();
@@ -73,9 +78,10 @@ impl Workspace {
         let mut this = Self {
             id,
             doc,
-            dock_area,
             workspace_type,
-            _skin: skin,
+            environments: Vec::new(),
+            active_env: 0,
+            next_env_id: 1,
             app,
             host,
             path_input,
@@ -83,38 +89,16 @@ impl Workspace {
             find_input,
             layout,
             status: initial_status,
-            hex_tabs: vec![hex_panel.downgrade()],
+            hex_tabs: Vec::new(),
             disasm_tabs: Vec::new(),
             strings_tabs: Vec::new(),
             map_tabs: Vec::new(),
-            navigator: None,
-            cursor_panel: Some(cursor_panel.downgrade()),
-            structures_panel: None,
-            instruction_search_panel: None,
-            dependency_panel: None,
-            compare_panel: None,
             _subscriptions: Vec::new(),
         };
 
-        let center = DockLayout::tabs().panel(hex_panel.clone());
-        let bottom = DockLayout::tabs()
-            .panel(tools.clone())
-            .panel(cursor_panel.clone());
-        this.dock_area.update(cx, |area, cx| {
-            area.set_center(center, window, cx);
-            area.set_dock(DockPlacement::Bottom, bottom, window, cx);
-            area.set_dock_size(DockPlacement::Bottom, px(200.0), window, cx);
-            area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-        });
-        window.focus(&hex_panel.read(cx).focus_handle(cx), cx);
+        let initial = this.create_environment(EnvironmentKind::Hex, window, cx);
+        this.activate_environment(initial, window, cx);
 
-        let dock_sub = cx.subscribe_in(
-            &this.dock_area,
-            window,
-            |_this, _area, _ev: &DockEvent, _window, cx| {
-                cx.notify();
-            },
-        );
         let path_sub = cx.subscribe_in(
             &this.path_input,
             window,
@@ -136,7 +120,7 @@ impl Workspace {
             });
             cx.notify();
         });
-        this._subscriptions = vec![dock_sub, path_sub, app_sub, doc_sub];
+        this._subscriptions = vec![path_sub, app_sub, doc_sub];
 
         // Poll the backing file so external modification/truncation/replacement
         // is reported promptly without ever touching invalid mapped pages.
@@ -168,6 +152,243 @@ impl Workspace {
         this
     }
 
+    pub(super) fn active_dock_area(&self) -> Entity<DockArea> {
+        self.environments[self.active_env].dock_area.clone()
+    }
+
+    pub(super) fn active_site_placement(&self, site: DockSite) -> Option<DockPlacement> {
+        let kind = self.environments.get(self.active_env)?.kind;
+        let definition = WorkspaceDefinition::for_type(kind.workspace_type());
+        definition.site_slot(site).map(dock_placement)
+    }
+
+    pub(super) fn environment_index_for_panel(&self, panel_id: PanelId, cx: &App) -> Option<usize> {
+        self.environments.iter().position(|env| {
+            env.primary == panel_id || env.dock_area.read(cx).panel(panel_id).is_some()
+        })
+    }
+
+    pub(super) fn activate_environment(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.environments.len() {
+            return;
+        }
+        self.active_env = index;
+        let kind = self.environments[index].kind;
+        let primary = self.environments[index].primary;
+        let dock_area = self.environments[index].dock_area.clone();
+        let workspace_id = self.id;
+        let slot = kind.panel_slot();
+        self.app.update(cx, |app, cx| {
+            match slot {
+                Some(slot) => app.set_active_panel(workspace_id, slot, primary),
+                None => app.clear_active_panels(workspace_id),
+            }
+            cx.notify();
+        });
+        if let Some(view) = dock_area.read(cx).panel(primary) {
+            let focus = view.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn install_environment(
+        &mut self,
+        kind: EnvironmentKind,
+        primary: PrimaryPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let env_id = self.next_env_id;
+        self.next_env_id += 1;
+        let dock_id = format!("binox-dock-{}-{}", self.id, env_id);
+        let (dock_area, skin) = DockSkin::dock_area(dock_id, Some(DOCK_VERSION), window, cx);
+        let definition = WorkspaceDefinition::for_type(kind.workspace_type());
+        let primary_id = primary.panel_id();
+        let primary_handle = primary.handle();
+
+        let app = self.app.clone();
+        let doc = self.doc.clone();
+        let root = cx.entity().downgrade();
+        let goto_input = self.goto_input.clone();
+        let find_input = self.find_input.clone();
+
+        let mut navigator = None;
+        let mut cursor_panel = None;
+        let mut structures_panel = None;
+        let mut instruction_search_panel = None;
+        let mut dependency_panel = None;
+        let mut defaults: Vec<(DockSite, Arc<dyn BasePanelView>)> = Vec::new();
+
+        if kind.uses_default_panels() {
+            for site in [
+                DockSite::Navigator,
+                DockSite::Output,
+                DockSite::Inspector,
+                DockSite::Analysis,
+            ] {
+                let Some(name) = definition.default_panel(site) else {
+                    continue;
+                };
+                match name {
+                    "SymbolsPanel" => {
+                        let panel = cx.new(|cx| {
+                            SymbolsPanel::new(doc.clone(), root.clone(), window, cx)
+                        });
+                        navigator = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "CursorDataPanel" => {
+                        let panel = cx.new(|cx| {
+                            CursorDataPanel::new(app.clone(), root.clone(), cx)
+                        });
+                        cursor_panel = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "InstructionSearchPanel" => {
+                        let panel = cx.new(|cx| {
+                            InstructionSearchPanel::new(
+                                doc.clone(),
+                                app.clone(),
+                                root.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        instruction_search_panel = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "DependencyPanel" => {
+                        let panel = cx.new(|cx| {
+                            DependencyPanel::new(
+                                doc.clone(),
+                                app.clone(),
+                                root.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        dependency_panel = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "ToolsPanel" => {
+                        let panel = cx.new(|cx| {
+                            ToolsPanel::new(
+                                app.clone(),
+                                doc.clone(),
+                                root.clone(),
+                                goto_input.clone(),
+                                find_input.clone(),
+                                cx,
+                            )
+                        });
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let def_for_dock = definition.clone();
+        dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::tabs().panel_view(primary_handle, cx),
+                window,
+                cx,
+            );
+            for (site, handle) in defaults {
+                let Some(slot) = def_for_dock.site_slot(site) else {
+                    continue;
+                };
+                let placement = dock_placement(slot);
+                area.add_panel_view(handle, placement, Some(default_site_size(placement)), window, cx);
+                area.set_dock_collapsible(placement, true, window, cx);
+                if !area.is_dock_open(placement) {
+                    area.toggle_dock(placement, window, cx);
+                }
+            }
+        });
+
+        let dock_sub = cx.subscribe_in(
+            &dock_area,
+            window,
+            |_this, _area, _ev: &DockEvent, _window, cx| {
+                cx.notify();
+            },
+        );
+        let env = DockEnvironment {
+            kind,
+            dock_area,
+            primary: primary_id,
+            _skin: skin,
+            navigator,
+            cursor_panel,
+            structures_panel,
+            instruction_search_panel,
+            dependency_panel,
+            _subscriptions: vec![dock_sub],
+        };
+        self.environments.push(env);
+        self.environments.len() - 1
+    }
+
+    fn create_environment(
+        &mut self,
+        kind: EnvironmentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let app = self.app.clone();
+        let doc = self.doc.clone();
+        let host = self.host.clone();
+        let root = cx.entity().downgrade();
+        let primary = match kind {
+            EnvironmentKind::Hex => {
+                let id = self.id;
+                let layout = self.layout;
+                let panel = cx.new(|cx| {
+                    FilePanel::new(id, doc, layout, app.downgrade(), root, cx)
+                });
+                self.hex_tabs.retain(|weak| weak.upgrade().is_some());
+                self.hex_tabs.push(panel.downgrade());
+                PrimaryPanel::Hex(panel)
+            }
+            EnvironmentKind::Disassembly => {
+                let panel = cx.new(|cx| DisasmPanel::new(doc, app, root, window, cx));
+                self.disasm_tabs.retain(|weak| weak.upgrade().is_some());
+                self.disasm_tabs.push(panel.downgrade());
+                PrimaryPanel::Disasm(panel)
+            }
+            EnvironmentKind::Strings => {
+                let panel = cx.new(|cx| StringsPanel::new(doc, app, root, window, cx));
+                self.strings_tabs.retain(|weak| weak.upgrade().is_some());
+                self.strings_tabs.push(panel.downgrade());
+                PrimaryPanel::Strings(panel)
+            }
+            EnvironmentKind::ByteMap | EnvironmentKind::Entropy => {
+                let map_kind = if kind == EnvironmentKind::Entropy {
+                    MapKind::Entropy
+                } else {
+                    MapKind::ByteMap
+                };
+                let panel = cx.new(|cx| MapPanel::new(map_kind, doc, app, root, cx));
+                self.map_tabs.retain(|weak| weak.upgrade().is_some());
+                self.map_tabs.push(panel.downgrade());
+                PrimaryPanel::Map(panel)
+            }
+            EnvironmentKind::Comparison => {
+                let panel = cx.new(|cx| ComparePanel::new(doc, root, host, window, cx));
+                PrimaryPanel::Compare(panel)
+            }
+        };
+        self.install_environment(kind, primary, window, cx)
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -191,10 +412,10 @@ impl Workspace {
     }
 
     pub(super) fn dock_holds<T: Panel + 'static>(&self, entity: &Entity<T>, cx: &App) -> bool {
-        self.dock_area
-            .read(cx)
-            .panel(PanelId::from(entity.entity_id()))
-            .is_some()
+        let id = PanelId::from(entity.entity_id());
+        self.environments
+            .iter()
+            .any(|env| env.dock_area.read(cx).panel(id).is_some())
     }
 
     pub(super) fn weak_in_dock<T: Panel + 'static>(
@@ -233,22 +454,15 @@ impl Workspace {
     }
 
     pub(crate) fn current_hex_panel(&self, cx: &App) -> Option<Entity<FilePanel>> {
-        let active = self
-            .app
-            .read(cx)
-            .workspace(self.id)
-            .and_then(|entry| entry.active_hex);
-        if let Some(panel_id) = active
-            && let Some(panel) = self.hex_tabs.iter().find_map(|weak| {
-                let entity = self.weak_in_dock(weak, cx)?;
-                (PanelId::from(entity.entity_id()) == panel_id).then_some(entity)
-            })
-        {
-            return Some(panel);
+        let env = self.environments.get(self.active_env)?;
+        if env.kind != EnvironmentKind::Hex {
+            return None;
         }
-        self.hex_tabs
-            .iter()
-            .find_map(|weak| self.weak_in_dock(weak, cx))
+        let primary = env.primary;
+        self.hex_tabs.iter().find_map(|weak| {
+            let entity = self.weak_in_dock(weak, cx)?;
+            (PanelId::from(entity.entity_id()) == primary).then_some(entity)
+        })
     }
 
     pub fn active_hex_snapshot(&self, cx: &App) -> Option<(Vec<u8>, u64)> {
@@ -285,16 +499,16 @@ impl Workspace {
         Some((snapshot, section_offset, section_name))
     }
 
-    /// The disassembly panel currently selected in the center dock, if any.
+    /// The disassembly panel currently selected in the active workspace tab.
     pub(super) fn active_disasm_panel(&self, cx: &App) -> Option<Entity<DisasmPanel>> {
-        let panel_id = self
-            .app
-            .read(cx)
-            .workspace(self.id)
-            .and_then(|entry| entry.active_disasm)?;
+        let env = self.environments.get(self.active_env)?;
+        if env.kind != EnvironmentKind::Disassembly {
+            return None;
+        }
+        let primary = env.primary;
         self.disasm_tabs.iter().find_map(|weak| {
             let tab = self.weak_in_dock(weak, cx)?;
-            (PanelId::from(tab.entity_id()) == panel_id).then_some(tab)
+            (PanelId::from(tab.entity_id()) == primary).then_some(tab)
         })
     }
 
@@ -327,15 +541,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<DisasmPanel> {
         if reuse
-            && let Some(tab) = self.disasm_tabs.iter().find_map(|weak| {
-                let tab = self.weak_in_dock(weak, cx)?;
-                (!tab.read(cx).is_graph()).then_some(tab)
+            && let Some((env_ix, tab)) = self.environments.iter().enumerate().find_map(|(ix, env)| {
+                if env.kind != EnvironmentKind::Disassembly {
+                    return None;
+                }
+                let panel = self.disasm_tabs.iter().find_map(|weak| {
+                    let tab = self.weak_in_dock(weak, cx)?;
+                    (PanelId::from(tab.entity_id()) == env.primary
+                        && !tab.read(cx).is_graph())
+                    .then_some(tab)
+                })?;
+                Some((ix, panel))
             })
         {
-            let panel_id = PanelId::from(tab.entity_id());
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(panel_id, window, cx);
-            });
+            self.activate_environment(env_ix, window, cx);
             return tab;
         }
 
@@ -343,14 +562,15 @@ impl Workspace {
         let doc = self.doc.clone();
         let root = cx.entity().downgrade();
         let tab = cx.new(|cx| DisasmPanel::new(doc, app, root, window, cx));
-        let panel_id = PanelId::from(tab.entity_id());
-        let handle = panel_handle(tab.clone());
         self.disasm_tabs.retain(|weak| weak.upgrade().is_some());
         self.disasm_tabs.push(tab.downgrade());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            area.select_panel(panel_id, window, cx);
-        });
+        let env_ix = self.install_environment(
+            EnvironmentKind::Disassembly,
+            PrimaryPanel::Disasm(tab.clone()),
+            window,
+            cx,
+        );
+        self.activate_environment(env_ix, window, cx);
         tab
     }
 
@@ -378,8 +598,13 @@ impl Workspace {
             let listing = listing.read(cx);
             Some((listing.selected_section_ref()?, listing.selected_address()?))
         };
-        if let Some(tab) = self.graph_panel(cx) {
-            let panel_id = PanelId::from(tab.entity_id());
+        if let Some((env_ix, tab)) = self.environments.iter().enumerate().find_map(|(ix, env)| {
+            if env.kind != EnvironmentKind::Disassembly {
+                return None;
+            }
+            let panel = self.graph_panel(cx)?;
+            (PanelId::from(panel.entity_id()) == env.primary).then_some((ix, panel))
+        }) {
             let should_sync = self
                 .active_disasm_panel(cx)
                 .is_some_and(|active| !active.read(cx).is_graph());
@@ -390,9 +615,7 @@ impl Workspace {
                     tab.goto_location(section_offset, &section_name, address, window, cx);
                 });
             }
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(panel_id, window, cx);
-            });
+            self.activate_environment(env_ix, window, cx);
             return tab;
         }
         let sync = listing_sync(cx);
@@ -400,14 +623,15 @@ impl Workspace {
         let doc = self.doc.clone();
         let root = cx.entity().downgrade();
         let tab = cx.new(|cx| DisasmPanel::new_graph(doc, app, root, window, cx));
-        let panel_id = PanelId::from(tab.entity_id());
-        let handle = panel_handle(tab.clone());
         self.disasm_tabs.retain(|weak| weak.upgrade().is_some());
         self.disasm_tabs.push(tab.downgrade());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            area.select_panel(panel_id, window, cx);
-        });
+        let env_ix = self.install_environment(
+            EnvironmentKind::Disassembly,
+            PrimaryPanel::Disasm(tab.clone()),
+            window,
+            cx,
+        );
+        self.activate_environment(env_ix, window, cx);
         if let Some(((section_offset, section_name), address)) = sync {
             tab.update(cx, |tab, cx| {
                 tab.goto_location(section_offset, &section_name, address, window, cx);
@@ -488,35 +712,25 @@ impl Workspace {
     }
 
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (has_map, has_strings, has_disasm) = {
-            let app = self.app.read(cx);
-            let Some(entry) = app.workspace(self.id) else {
-                return;
-            };
-            (
-                entry.active_map.is_some(),
-                entry.active_strings.is_some(),
-                entry.active_disasm.is_some(),
-            )
-        };
-        if has_map {
-            self.close_active_map(window, cx);
-            return;
-        }
-        if has_strings {
-            self.close_active_strings(window, cx);
-            return;
-        }
-        if has_disasm {
-            self.close_active_disasm(window, cx);
-            return;
-        }
-        if self.center_tab_count(cx) > 1
-            && let Some(panel) = self.current_hex_panel(cx)
-        {
-            self.dock_area.update(cx, |area, cx| {
-                area.remove_panel(panel, window, cx);
-            });
+        if self.environments.len() > 1 {
+            let index = self.active_env.min(self.environments.len() - 1);
+            let env = self.environments.remove(index);
+            let id = self.id;
+            if let Some(slot) = env.kind.panel_slot() {
+                let primary = env.primary;
+                self.app.update(cx, |app, cx| {
+                    app.clear_active_panel(id, slot, primary);
+                    cx.notify();
+                });
+            } else {
+                self.app.update(cx, |app, cx| {
+                    app.clear_active_panels(id);
+                    cx.notify();
+                });
+            }
+            self.active_env = index.min(self.environments.len() - 1);
+            self.activate_environment(self.active_env, window, cx);
+            self.set_status(format!("Closed {} view", env.kind.title()), cx);
             return;
         }
         let id = self.id;
@@ -614,54 +828,12 @@ impl Workspace {
         self.set_status(format!("New disassembly view: {doc_name}"), cx);
     }
 
-    /// Open an additional hex view in this workspace sharing the document.
+    /// Open an additional hex view in its own dock environment.
     pub fn new_hex_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.app.clone();
-        let doc = self.doc.clone();
-        let root = cx.entity().downgrade();
-        let id = self.id;
-        let layout = self.layout;
-        let panel = cx.new(|cx| {
-            FilePanel::new(id, doc, layout, app.downgrade(), root, cx)
-        });
-        let panel_id = PanelId::from(panel.entity_id());
-        let handle = panel_handle(panel.clone());
-        self.hex_tabs.retain(|weak| weak.upgrade().is_some());
-        self.hex_tabs.push(panel.downgrade());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&panel.read(cx).focus_handle(cx), cx);
+        let env_ix = self.create_environment(EnvironmentKind::Hex, window, cx);
+        self.activate_environment(env_ix, window, cx);
         let name = self.doc.read(cx).name.clone();
         self.set_status(format!("New hex view: {name}"), cx);
-    }
-
-    pub(super) fn close_active_disasm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel_id) = self
-            .app
-            .read(cx)
-            .workspace(self.id)
-            .and_then(|entry| entry.active_disasm)
-        else {
-            return;
-        };
-        let tab = self.disasm_tabs.iter().find_map(|weak| {
-            let tab = self.weak_in_dock(weak, cx)?;
-            (PanelId::from(tab.entity_id()) == panel_id).then_some(tab)
-        });
-        if let Some(tab) = tab {
-            let name = tab.read(cx).doc_name().to_string();
-            self.dock_area.update(cx, |area, cx| {
-                area.remove_panel(tab, window, cx);
-            });
-            let id = self.id;
-            self.app.update(cx, |app, cx| {
-                app.clear_active_panel(id, PanelSlot::Disasm, panel_id);
-                cx.notify();
-            });
-            self.set_status(format!("Closed disassembly view for {name}"), cx);
-        }
     }
 
     pub(super) fn on_disassemble(&mut self, _: &Disassemble, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,60 +843,24 @@ impl Workspace {
     /// Open (or focus) the Strings explorer view for this workspace.
     pub fn open_strings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc_name = self.doc.read(cx).name.clone();
-        let existing = self
-            .strings_tabs
-            .iter()
-            .find_map(|weak| self.weak_in_dock(weak, cx));
-        if let Some(tab) = existing {
-            let panel_id = PanelId::from(tab.entity_id());
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(panel_id, window, cx);
-            });
+        if let Some((env_ix, tab)) = self.environments.iter().enumerate().find_map(|(ix, env)| {
+            if env.kind != EnvironmentKind::Strings {
+                return None;
+            }
+            let tab = self.strings_tabs.iter().find_map(|weak| {
+                let tab = self.weak_in_dock(weak, cx)?;
+                (PanelId::from(tab.entity_id()) == env.primary).then_some(tab)
+            })?;
+            Some((ix, tab))
+        }) {
+            self.activate_environment(env_ix, window, cx);
             window.focus(&tab.read(cx).focus_handle(cx), cx);
             self.set_status(format!("Strings: {doc_name}"), cx);
             return;
         }
-        let app = self.app.clone();
-        let doc = self.doc.clone();
-        let root = cx.entity().downgrade();
-        let tab = cx.new(|cx| StringsPanel::new(doc, app, root, window, cx));
-        let panel_id = PanelId::from(tab.entity_id());
-        let handle = panel_handle(tab.clone());
-        self.strings_tabs.retain(|weak| weak.upgrade().is_some());
-        self.strings_tabs.push(tab.downgrade());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        let env_ix = self.create_environment(EnvironmentKind::Strings, window, cx);
+        self.activate_environment(env_ix, window, cx);
         self.set_status(format!("Strings: {doc_name}"), cx);
-    }
-
-    pub(super) fn close_active_strings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel_id) = self
-            .app
-            .read(cx)
-            .workspace(self.id)
-            .and_then(|entry| entry.active_strings)
-        else {
-            return;
-        };
-        let tab = self.strings_tabs.iter().find_map(|weak| {
-            let tab = self.weak_in_dock(weak, cx)?;
-            (PanelId::from(tab.entity_id()) == panel_id).then_some(tab)
-        });
-        if let Some(tab) = tab {
-            let name = tab.read(cx).doc_name().to_string();
-            self.dock_area.update(cx, |area, cx| {
-                area.remove_panel(tab, window, cx);
-            });
-            let id = self.id;
-            self.app.update(cx, |app, cx| {
-                app.clear_active_panel(id, PanelSlot::Strings, panel_id);
-                cx.notify();
-            });
-            self.set_status(format!("Closed strings view for {name}"), cx);
-        }
     }
 
     /// Open (or focus) a Byte Map / Entropy view for this workspace.
@@ -735,60 +871,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let doc_name = self.doc.read(cx).name.clone();
-        let existing = self.map_tabs.iter().find_map(|weak| {
-            let tab = self.weak_in_dock(weak, cx)?;
-            (tab.read(cx).kind() == kind).then_some(tab)
-        });
-        if let Some(tab) = existing {
-            let panel_id = PanelId::from(tab.entity_id());
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(panel_id, window, cx);
-            });
+        let env_kind = match kind {
+            MapKind::ByteMap => EnvironmentKind::ByteMap,
+            MapKind::Entropy => EnvironmentKind::Entropy,
+        };
+        if let Some((env_ix, tab)) = self.environments.iter().enumerate().find_map(|(ix, env)| {
+            if env.kind != env_kind {
+                return None;
+            }
+            let tab = self.map_tabs.iter().find_map(|weak| {
+                let tab = self.weak_in_dock(weak, cx)?;
+                (PanelId::from(tab.entity_id()) == env.primary).then_some(tab)
+            })?;
+            Some((ix, tab))
+        }) {
+            self.activate_environment(env_ix, window, cx);
             window.focus(&tab.read(cx).focus_handle(cx), cx);
             self.set_status(format!("{}: {doc_name}", kind_heading(kind)), cx);
             return;
         }
-        let app = self.app.clone();
-        let doc = self.doc.clone();
-        let root = cx.entity().downgrade();
-        let tab = cx.new(|cx| MapPanel::new(kind, doc, app, root, cx));
-        let panel_id = PanelId::from(tab.entity_id());
-        let handle = panel_handle(tab.clone());
-        self.map_tabs.retain(|weak| weak.upgrade().is_some());
-        self.map_tabs.push(tab.downgrade());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        let env_ix = self.create_environment(env_kind, window, cx);
+        self.activate_environment(env_ix, window, cx);
         self.set_status(format!("{}: {doc_name}", kind_heading(kind)), cx);
-    }
-
-    pub(super) fn close_active_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel_id) = self
-            .app
-            .read(cx)
-            .workspace(self.id)
-            .and_then(|entry| entry.active_map)
-        else {
-            return;
-        };
-        let tab = self.map_tabs.iter().find_map(|weak| {
-            let tab = self.weak_in_dock(weak, cx)?;
-            (PanelId::from(tab.entity_id()) == panel_id).then_some(tab)
-        });
-        if let Some(tab) = tab {
-            let name = tab.read(cx).doc_name().to_string();
-            self.dock_area.update(cx, |area, cx| {
-                area.remove_panel(tab, window, cx);
-            });
-            let id = self.id;
-            self.app.update(cx, |app, cx| {
-                app.clear_active_panel(id, PanelSlot::Map, panel_id);
-                cx.notify();
-            });
-            self.set_status(format!("Closed map view for {name}"), cx);
-        }
     }
 
     pub(super) fn on_open_strings(&mut self, _: &OpenStrings, window: &mut Window, cx: &mut Context<Self>) {
@@ -803,73 +907,86 @@ impl Workspace {
         self.open_map_tab(MapKind::Entropy, window, cx);
     }
 
+    fn add_panel_to_active_site<T: Panel + 'static>(
+        &mut self,
+        site: DockSite,
+        tab: Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(placement) = self.active_site_placement(site) else {
+            return false;
+        };
+        let dock_area = self.active_dock_area();
+        let panel_id = PanelId::from(tab.entity_id());
+        dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(tab.clone()),
+                placement,
+                Some(default_site_size(placement)),
+                window,
+                cx,
+            );
+            area.set_dock_collapsible(placement, true, window, cx);
+            if !area.is_dock_open(placement) {
+                area.toggle_dock(placement, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+        true
+    }
+
     pub(super) fn toggle_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self
+        let env_ix = self.active_env;
+        if let Some(tab) = self.environments[env_ix]
             .navigator
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx))
         {
-            self.dock_area.update(cx, |area, cx| {
+            let dock_area = self.environments[env_ix].dock_area.clone();
+            dock_area.update(cx, |area, cx| {
                 area.remove_panel(tab, window, cx);
             });
-            self.navigator = None;
+            self.environments[env_ix].navigator = None;
             cx.notify();
+            return;
+        }
+        if self.active_site_placement(DockSite::Navigator).is_none() {
+            self.set_status("Navigator site is not available in this workspace tab", cx);
             return;
         }
         let root = cx.entity().downgrade();
         let doc = self.doc.clone();
         let tab = cx.new(|cx| SymbolsPanel::new(doc, root, window, cx));
-        self.navigator = Some(tab.downgrade());
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(
-                panel_handle(tab.clone()),
-                DockPlacement::Right,
-                Some(px(280.0)),
-                window,
-                cx,
-            );
-            area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
-            if !area.is_dock_open(DockPlacement::Right) {
-                area.toggle_dock(DockPlacement::Right, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        self.environments[env_ix].navigator = Some(tab.downgrade());
+        if self.add_panel_to_active_site(DockSite::Navigator, tab.clone(), window, cx) {
+            window.focus(&tab.read(cx).focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
     pub(super) fn open_cursor_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
             .cursor_panel
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx));
         let tab = if let Some(tab) = existing {
             tab
         } else {
+            if self.active_site_placement(DockSite::Inspector).is_none() {
+                self.set_status("Inspector site is not available in this workspace tab", cx);
+                return;
+            }
             let root = cx.entity().downgrade();
             let app = self.app.clone();
             let tab = cx.new(|cx| CursorDataPanel::new(app, root, cx));
-            self.cursor_panel = Some(tab.downgrade());
-            self.dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(tab.clone()),
-                    DockPlacement::Bottom,
-                    Some(px(200.0)),
-                    window,
-                    cx,
-                );
-                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-            });
+            self.environments[env_ix].cursor_panel = Some(tab.downgrade());
             tab
         };
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            if !area.is_dock_open(DockPlacement::Bottom) {
-                area.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
+        if !self.add_panel_to_active_site(DockSite::Inspector, tab, window, cx) {
+            self.set_status("Inspector site is not available in this workspace tab", cx);
+        }
         cx.notify();
     }
 
@@ -890,37 +1007,29 @@ impl Workspace {
     }
 
     pub(super) fn open_structures_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
             .structures_panel
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx));
         let tab = if let Some(tab) = existing {
             tab
         } else {
+            if self.active_site_placement(DockSite::Inspector).is_none() {
+                self.set_status("Inspector site is not available in this workspace tab", cx);
+                return;
+            }
             let root = cx.entity().downgrade();
             let doc = self.doc.clone();
             let tab = cx.new(|cx| StructuresPanel::new(doc, root, window, cx));
-            self.structures_panel = Some(tab.downgrade());
-            self.dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(tab.clone()),
-                    DockPlacement::Bottom,
-                    Some(px(220.0)),
-                    window,
-                    cx,
-                );
-                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-            });
+            self.environments[env_ix].structures_panel = Some(tab.downgrade());
             tab
         };
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            if !area.is_dock_open(DockPlacement::Bottom) {
-                area.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
-        self.set_status("Structures panel", cx);
+        if self.add_panel_to_active_site(DockSite::Inspector, tab, window, cx) {
+            self.set_status("Structures panel", cx);
+        } else {
+            self.set_status("Inspector site is not available in this workspace tab", cx);
+        }
         cx.notify();
     }
 
@@ -933,74 +1042,44 @@ impl Workspace {
     }
 
     pub(super) fn open_dependency_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
             .dependency_panel
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx));
         let tab = if let Some(tab) = existing {
             tab
         } else {
+            if self.active_site_placement(DockSite::Analysis).is_none() {
+                self.set_status("Analysis site is not available in this workspace tab", cx);
+                return;
+            }
             let root = cx.entity().downgrade();
             let doc = self.doc.clone();
             let app = self.app.clone();
             let tab = cx.new(|cx| DependencyPanel::new(doc, app, root, window, cx));
-            self.dependency_panel = Some(tab.downgrade());
-            self.dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(tab.clone()),
-                    DockPlacement::Bottom,
-                    Some(px(230.0)),
-                    window,
-                    cx,
-                );
-                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-            });
+            self.environments[env_ix].dependency_panel = Some(tab.downgrade());
             tab
         };
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            if !area.is_dock_open(DockPlacement::Bottom) {
-                area.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
-        self.set_status("Register dependency panel", cx);
+        if self.add_panel_to_active_site(DockSite::Analysis, tab, window, cx) {
+            self.set_status("Register dependency panel", cx);
+        } else {
+            self.set_status("Analysis site is not available in this workspace tab", cx);
+        }
         cx.notify();
     }
 
     pub(super) fn open_compare_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
-            .compare_panel
-            .as_ref()
-            .and_then(|weak| self.weak_in_dock(weak, cx));
-        let tab = if let Some(tab) = existing {
-            tab
-        } else {
-            let root = cx.entity().downgrade();
-            let doc = self.doc.clone();
-            let host = self.host.clone();
-            let tab = cx.new(|cx| ComparePanel::new(doc, root, host, window, cx));
-            self.compare_panel = Some(tab.downgrade());
-            self.dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(tab.clone()),
-                    DockPlacement::Bottom,
-                    Some(px(240.0)),
-                    window,
-                    cx,
-                );
-                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-            });
-            tab
-        };
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            if !area.is_dock_open(DockPlacement::Bottom) {
-                area.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
+        let existing = self.environments.iter().position(|env| {
+            env.kind == EnvironmentKind::Comparison
+                && env.dock_area.read(cx).panel(env.primary).is_some()
         });
-        window.focus(&tab.read(cx).focus_handle(cx), cx);
+        let env_ix = if let Some(ix) = existing {
+            ix
+        } else {
+            self.create_environment(EnvironmentKind::Comparison, window, cx)
+        };
+        self.activate_environment(env_ix, window, cx);
         self.set_status("Binary compare panel", cx);
         cx.notify();
     }
@@ -1018,39 +1097,31 @@ impl Workspace {
     }
 
     pub(super) fn open_instruction_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
             .instruction_search_panel
             .as_ref()
             .and_then(|weak| self.weak_in_dock(weak, cx));
         let tab = if let Some(tab) = existing {
             tab
         } else {
+            if self.active_site_placement(DockSite::Analysis).is_none() {
+                self.set_status("Analysis site is not available in this workspace tab", cx);
+                return;
+            }
             let root = cx.entity().downgrade();
             let doc = self.doc.clone();
             let app = self.app.clone();
             let tab = cx.new(|cx| InstructionSearchPanel::new(doc, app, root, window, cx));
-            self.instruction_search_panel = Some(tab.downgrade());
-            self.dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(tab.clone()),
-                    DockPlacement::Bottom,
-                    Some(px(230.0)),
-                    window,
-                    cx,
-                );
-                area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-            });
+            self.environments[env_ix].instruction_search_panel = Some(tab.downgrade());
             tab
         };
-        let panel_id = PanelId::from(tab.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            if !area.is_dock_open(DockPlacement::Bottom) {
-                area.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&tab.read(cx).focus_handle(cx), cx);
-        self.set_status("Code search panel", cx);
+        if self.add_panel_to_active_site(DockSite::Analysis, tab.clone(), window, cx) {
+            window.focus(&tab.read(cx).focus_handle(cx), cx);
+            self.set_status("Code search panel", cx);
+        } else {
+            self.set_status("Analysis site is not available in this workspace tab", cx);
+        }
         cx.notify();
     }
 
@@ -1072,7 +1143,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dock_area.update(cx, |area, cx| {
+        self.active_dock_area().update(cx, |area, cx| {
             area.toggle_dock(placement, window, cx);
         });
         cx.notify();

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::dock::{
-    DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, Panel, PanelId, panel_handle,
+    BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, Panel, PanelId,
+    panel_handle,
 };
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
@@ -18,6 +19,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use std::sync::Arc;
 
 use crate::app_model::{AppModel, PanelSlot};
 use crate::buffer::DocumentBuffer;
@@ -33,7 +36,9 @@ use crate::panels::{
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
-use crate::workspace_types::WorkspaceType;
+use crate::workspace_types::{
+    DockSite, SiteSlot, WorkspaceDefinition, WorkspaceType,
+};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
     OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch,
@@ -45,15 +50,111 @@ use crate::workspace::{
 
 const DOCK_VERSION: usize = 1;
 
-/// One workspace: a shared [`Document`] plus the docked hex/disassembly/strings/
-/// map views and side panels that inspect it. A workspace can move between the
-/// main window and its own top-level window without being rebuilt.
+/// A center view + its own isolated dock environment (side/top/bottom sites).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnvironmentKind {
+    Hex,
+    Disassembly,
+    Strings,
+    ByteMap,
+    Entropy,
+    Comparison,
+}
+
+impl EnvironmentKind {
+    pub(super) fn workspace_type(self) -> WorkspaceType {
+        match self {
+            Self::Hex | Self::Strings | Self::ByteMap | Self::Entropy => {
+                WorkspaceType::BinaryOverview
+            }
+            Self::Disassembly => WorkspaceType::Disassembly,
+            Self::Comparison => WorkspaceType::Comparison,
+        }
+    }
+
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Hex => "Overview",
+            Self::Disassembly => "Disassembly",
+            Self::Strings => "Strings",
+            Self::ByteMap => "Byte Map",
+            Self::Entropy => "Entropy",
+            Self::Comparison => "Comparison",
+        }
+    }
+
+    pub(super) fn panel_slot(self) -> Option<PanelSlot> {
+        match self {
+            Self::Hex => Some(PanelSlot::Hex),
+            Self::Disassembly => Some(PanelSlot::Disasm),
+            Self::Strings => Some(PanelSlot::Strings),
+            Self::ByteMap | Self::Entropy => Some(PanelSlot::Map),
+            Self::Comparison => None,
+        }
+    }
+
+    /// Whether the workspace definition's preset panels are created up front.
+    fn uses_default_panels(self) -> bool {
+        matches!(self, Self::Hex | Self::Disassembly | Self::Comparison)
+    }
+}
+
+enum PrimaryPanel {
+    Hex(Entity<FilePanel>),
+    Disasm(Entity<DisasmPanel>),
+    Strings(Entity<StringsPanel>),
+    Map(Entity<MapPanel>),
+    Compare(Entity<ComparePanel>),
+}
+
+impl PrimaryPanel {
+    fn panel_id(&self) -> PanelId {
+        match self {
+            Self::Hex(panel) => PanelId::from(panel.entity_id()),
+            Self::Disasm(panel) => PanelId::from(panel.entity_id()),
+            Self::Strings(panel) => PanelId::from(panel.entity_id()),
+            Self::Map(panel) => PanelId::from(panel.entity_id()),
+            Self::Compare(panel) => PanelId::from(panel.entity_id()),
+        }
+    }
+
+    fn handle(&self) -> Arc<dyn BasePanelView> {
+        match self {
+            Self::Hex(panel) => panel_handle(panel.clone()),
+            Self::Disasm(panel) => panel_handle(panel.clone()),
+            Self::Strings(panel) => panel_handle(panel.clone()),
+            Self::Map(panel) => panel_handle(panel.clone()),
+            Self::Compare(panel) => panel_handle(panel.clone()),
+        }
+    }
+}
+
+/// One workspace tab context: a primary center panel and the dock sites
+/// (navigator/inspector/analysis/output) belonging to that tab only.
+pub(super) struct DockEnvironment {
+    pub(super) kind: EnvironmentKind,
+    pub(super) dock_area: Entity<DockArea>,
+    pub(super) primary: PanelId,
+    _skin: Rc<DockSkin>,
+    navigator: Option<WeakEntity<SymbolsPanel>>,
+    cursor_panel: Option<WeakEntity<CursorDataPanel>>,
+    structures_panel: Option<WeakEntity<StructuresPanel>>,
+    instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
+    dependency_panel: Option<WeakEntity<DependencyPanel>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// One workspace: a shared [`Document`] plus the per-tab dock environments
+/// (hex overview, disassembly, strings, maps, comparison) that inspect it. A
+/// workspace can move between the main window and its own top-level window
+/// without being rebuilt.
 pub struct Workspace {
     pub id: u64,
     pub doc: Entity<Document>,
-    pub dock_area: Entity<DockArea>,
     pub workspace_type: WorkspaceType,
-    _skin: Rc<DockSkin>,
+    pub(super) environments: Vec<DockEnvironment>,
+    pub(super) active_env: usize,
+    next_env_id: u64,
     app: Entity<AppModel>,
     host: WeakEntity<Binox>,
     path_input: Entity<InputState>,
@@ -62,19 +163,12 @@ pub struct Workspace {
     /// Layout new hex views inherit.
     layout: HexLayout,
     status: SharedString,
-    /// Center views sharing `doc`. Only weak references are kept; the dock owns
-    /// the entities.
+    /// Center views sharing `doc`. Only weak references are kept; each
+    /// environment's dock owns the entities.
     hex_tabs: Vec<WeakEntity<FilePanel>>,
     disasm_tabs: Vec<WeakEntity<DisasmPanel>>,
     strings_tabs: Vec<WeakEntity<StringsPanel>>,
     map_tabs: Vec<WeakEntity<MapPanel>>,
-    /// Optional panels; recreated on demand after their tab is closed.
-    navigator: Option<WeakEntity<SymbolsPanel>>,
-    cursor_panel: Option<WeakEntity<CursorDataPanel>>,
-    structures_panel: Option<WeakEntity<StructuresPanel>>,
-    instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
-    dependency_panel: Option<WeakEntity<DependencyPanel>>,
-    compare_panel: Option<WeakEntity<ComparePanel>>,
     _subscriptions: Vec<Subscription>,
 }
 

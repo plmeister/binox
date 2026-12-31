@@ -65,7 +65,7 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         let panel_id = PanelId::from(panel.entity_id());
-                        self.dock_area.update(cx, |area, cx| {
+                        self.active_dock_area().update(cx, |area, cx| {
                             area.select_panel(panel_id, window, cx);
                         });
                         let label = panel
@@ -179,7 +179,7 @@ impl Workspace {
     ) {
         if let Some(panel) = self.current_hex_panel(cx) {
             let panel_id = PanelId::from(panel.entity_id());
-            self.dock_area.update(cx, |area, cx| {
+            self.active_dock_area().update(cx, |area, cx| {
                 area.select_panel(panel_id, window, cx);
             });
             let _ = panel.update(cx, |panel, cx| panel.goto_offset(offset, cx));
@@ -381,7 +381,7 @@ impl Workspace {
     ) {
         if let Some(panel) = self.current_hex_panel(cx) {
             let panel_id = PanelId::from(panel.entity_id());
-            self.dock_area.update(cx, |area, cx| {
+            self.active_dock_area().update(cx, |area, cx| {
                 area.select_panel(panel_id, window, cx);
             });
             panel.update(cx, |panel, cx| panel.select_range(start, length, cx));

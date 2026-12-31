@@ -363,6 +363,32 @@ impl Workspace {
             )
     }
 
+    pub(super) fn render_environment_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .h(px(30.0))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .bg(rgb(theme::BAR_BG))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .children(self.environments.iter().enumerate().map(|(ix, env)| {
+                let active = ix == self.active_env;
+                let kind = env.kind;
+                Button::new(("workspace-tab", ix))
+                    .xsmall()
+                    .ghost()
+                    .label(kind.title())
+                    .selected(active)
+                    .tooltip(format!("{} workspace — own dock layout", kind.title()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_environment(ix, window, cx);
+                    }))
+            }))
+    }
+
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dirty, doc_name) = {
             let doc = self.doc.read(cx);
@@ -376,8 +402,9 @@ impl Workspace {
         let active_strings = self.entry_active(PanelSlot::Strings, cx);
         let active_map = self.entry_active(PanelSlot::Map, cx);
         let navigator_open = self
-            .navigator
-            .as_ref()
+            .environments
+            .get(self.active_env)
+            .and_then(|env| env.navigator.as_ref())
             .and_then(|weak| self.weak_in_dock(weak, cx))
             .is_some();
 
@@ -641,7 +668,7 @@ impl Workspace {
         tooltip: &'static str,
         cx: &mut Context<Self>,
     ) -> Button {
-        let open = self.dock_area.read(cx).is_dock_open(placement);
+        let open = self.active_dock_area().read(cx).is_dock_open(placement);
         Button::new(id)
             .ghost()
             .xsmall()
@@ -659,8 +686,9 @@ impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
         let navigator_open = self
-            .navigator
-            .as_ref()
+            .environments
+            .get(self.active_env)
+            .and_then(|env| env.navigator.as_ref())
             .and_then(|weak| self.weak_in_dock(weak, cx))
             .is_some();
         #[allow(clippy::type_complexity)]
@@ -839,13 +867,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_dock_workspace))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_file_drop))
             .child(self.render_top_bar(cx))
+            .child(self.render_environment_tabs(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(self.dock_area.clone()),
+                    .child(self.active_dock_area()),
             )
             .child(
                 div()

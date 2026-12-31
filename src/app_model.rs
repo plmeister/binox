@@ -193,6 +193,17 @@ impl AppModel {
         }
     }
 
+    /// Clear all active center-panel markers for a workspace.
+    pub fn clear_active_panels(&mut self, workspace_id: u64) {
+        let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == workspace_id) else {
+            return;
+        };
+        entry.active_hex = None;
+        entry.active_disasm = None;
+        entry.active_strings = None;
+        entry.active_map = None;
+    }
+
     /// Clear a slot's active marker if it still points at `panel_id`.
     pub fn clear_active_panel(&mut self, workspace_id: u64, slot: PanelSlot, panel_id: PanelId) {
         let Some(entry) = self.workspaces.iter_mut().find(|e| e.id == workspace_id) else {
