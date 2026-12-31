@@ -85,6 +85,7 @@ pub struct FilePanel {
     overview_bounds: Option<Bounds<Pixels>>,
     /// True while the pointer is dragging on the overview strip.
     overview_dragging: bool,
+    #[allow(dead_code)]
     pub cursor_endian: EndianTab,
     /// Identity used when publishing shared selections.
     selection_source: u64,
@@ -196,14 +197,17 @@ impl FilePanel {
     }
 
     /// The shared document this view edits.
+    #[allow(dead_code)]
     pub fn document(&self) -> &Entity<Document> {
         &self.doc
     }
 
+    #[allow(dead_code)]
     pub fn doc_id(&self) -> u64 {
         self.id
     }
 
+    #[allow(dead_code)]
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
     }

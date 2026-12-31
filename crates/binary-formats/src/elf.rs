@@ -759,6 +759,7 @@ struct RawSection {
     size: u64,
     /// Section header table index of the linked string/string/symbol table.
     link: u32,
+    #[allow(dead_code)]
     info: u32,
     entsize: u64,
 }

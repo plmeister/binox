@@ -223,10 +223,12 @@ impl StringsPanel {
         this
     }
 
+    #[allow(dead_code)]
     pub fn doc_id(&self) -> u64 {
         self.doc_id
     }
 
+    #[allow(dead_code)]
     pub fn doc_name(&self) -> &SharedString {
         &self.doc_name
     }
@@ -308,6 +310,7 @@ impl StringsPanel {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.scan(cx);
         if self.error.is_none() {

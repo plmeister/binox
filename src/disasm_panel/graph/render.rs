@@ -122,6 +122,7 @@ impl DisasmPanel {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(in crate::disasm_panel) fn focus_graph_address(&mut self, address: u64, cx: &mut Context<Self>) -> bool {
         let Some(function_id) = self
             .graph_model
@@ -135,6 +136,7 @@ impl DisasmPanel {
         true
     }
 
+    #[allow(dead_code)]
     pub(in crate::disasm_panel) fn enter_graph(&mut self, cx: &mut Context<Self>) {
         self.show_graph = true;
         if self.graph_focus.is_none() {

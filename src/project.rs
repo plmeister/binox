@@ -30,6 +30,7 @@ impl BinaryFingerprint {
 }
 
 /// Fingerprint raw bytes (used by tests and in-memory callers).
+#[allow(dead_code)]
 pub fn fingerprint_bytes(bytes: &[u8]) -> BinaryFingerprint {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

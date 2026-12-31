@@ -710,6 +710,7 @@ fn decode_mutf8(raw: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
 
+    #[allow(dead_code)]
     struct Builder {
         strings: Vec<Vec<u8>>,
         types: Vec<u32>,
@@ -719,6 +720,7 @@ pub(crate) mod tests {
         classes: Vec<ClassDef>,
     }
 
+    #[allow(dead_code)]
     struct ClassDef {
         class_idx: u32,
         super_idx: u32,
@@ -784,7 +786,7 @@ pub(crate) mod tests {
         let int_type = b.type_desc("I");
         let void_type = b.type_desc("V");
         let add_name = b.string("add");
-        let hello_name = b.string("hello");
+        let _hello_name = b.string("hello");
         let source = b.string("Hello.java");
         let _ = add_name;
 

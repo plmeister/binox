@@ -48,6 +48,7 @@ pub struct SectionComparison {
     pub changes: Vec<ByteChange>,
 }
 
+#[allow(dead_code)]
 impl SectionComparison {
     pub fn is_identical(&self) -> bool {
         self.status == SectionStatus::Identical
@@ -92,10 +93,12 @@ impl BinaryComparison {
 
     /// Translate a file offset in the first document to the corresponding
     /// offset in the second (or reverse).
+    #[allow(dead_code)]
     pub fn translate_offset(&self, offset: u64, from_first: bool) -> Option<u64> {
         inst_analysis::translate_offset(&self.changes, offset, from_first)
     }
 
+    #[allow(dead_code)]
     pub fn section(&self, name: &str) -> Option<&SectionComparison> {
         self.sections.iter().find(|section| section.name == name)
     }

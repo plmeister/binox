@@ -80,6 +80,7 @@ pub enum BackingStatus {
     Removed,
 }
 
+#[allow(dead_code)]
 impl BackingStatus {
     pub fn is_stale(&self) -> bool {
         !matches!(self, BackingStatus::Current)
@@ -358,6 +359,7 @@ impl DocumentBuffer {
         self.table.len
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -400,6 +402,7 @@ impl DocumentBuffer {
     }
 
     /// True when the file is served straight from an mmap with no overlay.
+    #[allow(dead_code)]
     pub fn is_using_mmap(&self) -> bool {
         self.base.is_some()
     }

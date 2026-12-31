@@ -197,6 +197,7 @@ impl Document {
     }
 
     /// True when `binary_info` belongs to the buffer's current generation.
+    #[allow(dead_code)]
     pub fn metadata_is_current(&self) -> bool {
         self.binary_info_generation == self.buffer.generation()
     }
@@ -214,6 +215,7 @@ impl Document {
     }
 
     /// Clear the shared selection, attributing the change to `source`.
+    #[allow(dead_code)]
     pub fn clear_selection(&mut self, source: u64) -> bool {
         self.publish_selection(source, SelectionState::default())
     }
@@ -263,6 +265,7 @@ impl Document {
     }
 
     /// Every address-space representation of the given file offset.
+    #[allow(dead_code)]
     pub fn locations_for_offset(&self, offset: u64) -> Vec<DocumentLocation> {
         let mut out = Vec::new();
         if offset <= self.buffer.len() {
@@ -346,8 +349,7 @@ impl Document {
 mod tests {
     use super::Document;
     use crate::binary::{BinaryFormat, BinaryInfo, Section};
-    use crate::buffer::{BackingStatus, DocumentBuffer};
-use crate::binary::DetectionStatus;
+    use crate::buffer::DocumentBuffer;
     use crate::selection::{
         AddressSpace, DocumentLocation, Highlight, HighlightKind, SelectionRange, SelectionState,
     };

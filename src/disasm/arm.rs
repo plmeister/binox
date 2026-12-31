@@ -9,6 +9,7 @@ use super::{Arch, Instruction};
 #[allow(dead_code)]
 pub const SIMD_EXTENSIONS: &[&str] = &["NEON", "VFPv2", "VFPv3", "VFPv4", "Thumb-2"];
 
+#[allow(dead_code)]
 pub fn disassemble(
     arch_kind: Arch,
     bytes: &[u8],

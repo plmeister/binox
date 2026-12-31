@@ -363,32 +363,6 @@ impl Workspace {
             )
     }
 
-    pub(super) fn render_environment_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .h(px(30.0))
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .bg(rgb(theme::BAR_BG))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .children(self.environments.iter().enumerate().map(|(ix, env)| {
-                let active = ix == self.active_env;
-                let kind = env.kind;
-                Button::new(("workspace-tab", ix))
-                    .xsmall()
-                    .ghost()
-                    .label(kind.title())
-                    .selected(active)
-                    .tooltip(format!("{} workspace — own dock layout", kind.title()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_environment(ix, window, cx);
-                    }))
-            }))
-    }
-
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dirty, doc_name) = {
             let doc = self.doc.read(cx);
@@ -867,14 +841,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_dock_workspace))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_file_drop))
             .child(self.render_top_bar(cx))
-            .child(self.render_environment_tabs(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(self.active_dock_area()),
+                    .child(self.outer_dock_area.clone()),
             )
             .child(
                 div()

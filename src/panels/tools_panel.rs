@@ -10,7 +10,7 @@ use crate::workspace_view::Workspace;
 
 pub struct ToolsPanel {
     focus_handle: FocusHandle,
-    app: Entity<AppModel>,
+    _app: Entity<AppModel>,
     doc: Entity<Document>,
     root: WeakEntity<Workspace>,
     goto_input: Entity<InputState>,
@@ -27,7 +27,7 @@ impl ToolsPanel {
         find_input: Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let goto_sub = cx.subscribe(&goto_input, |this, state, ev: &InputEvent, cx| {
+        let goto_sub = cx.subscribe(&goto_input, |_this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let raw = state.read(cx).value().to_string();
                 defer_active_window(cx, move |this, window, cx| {
@@ -35,7 +35,7 @@ impl ToolsPanel {
                 });
             }
         });
-        let find_sub = cx.subscribe(&find_input, |this, state, ev: &InputEvent, cx| {
+        let find_sub = cx.subscribe(&find_input, |_this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let raw = state.read(cx).value().to_string();
                 defer_active_window(cx, move |this, window, cx| {
@@ -48,7 +48,7 @@ impl ToolsPanel {
 
         Self {
             focus_handle: cx.focus_handle(),
-            app,
+            _app: app,
             doc,
             root,
             goto_input,

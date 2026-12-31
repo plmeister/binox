@@ -38,6 +38,7 @@ pub struct Interpretation {
     /// Decoded instructions for this interpretation, in address order.
     pub instructions: Vec<Instruction>,
     /// Decode failure, when the range could not be decoded at all.
+    #[allow(dead_code)]
     pub error: Option<String>,
 }
 
@@ -130,11 +131,13 @@ impl Interpretation {
     }
 
     /// End address of the byte range this interpretation was created over.
+    #[allow(dead_code)]
     pub fn range_end(&self) -> u64 {
         self.range_start.saturating_add(self.range_len)
     }
 
     /// True when any instruction of this interpretation covers `address`.
+    #[allow(dead_code)]
     pub fn covers_address(&self, address: u64) -> bool {
         self.instructions.iter().any(|instruction| {
             let start = instruction.address_u64();
@@ -143,6 +146,7 @@ impl Interpretation {
     }
 
     /// The instruction covering `address`, if any.
+    #[allow(dead_code)]
     pub fn instruction_at(&self, address: u64) -> Option<&Instruction> {
         self.instructions.iter().find(|instruction| {
             let start = instruction.address_u64();
@@ -161,17 +165,20 @@ impl Interpretation {
     }
 
     /// True when this interpretation decodes the same source range as `other`.
+    #[allow(dead_code)]
     pub fn same_region(&self, other: &Self) -> bool {
         self.range_start == other.range_start && self.range_len == other.range_len
     }
 
     /// Control-flow graph derived from this interpretation's own instructions.
+    #[allow(dead_code)]
     pub fn cfg(&self) -> Cfg {
         inst_analysis::build_cfg(&self.instructions)
     }
 
     /// Listing rows for this interpretation, with annotations/symbol labels
     /// resolved for the interpretation's addresses.
+    #[allow(dead_code)]
     pub fn listing_rows(
         &self,
         bytes: &[u8],
@@ -272,6 +279,7 @@ impl InterpretationSet {
         self.interpretations.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn iter(&self) -> impl Iterator<Item = &Interpretation> {
         self.interpretations.iter()
     }
@@ -282,10 +290,12 @@ impl InterpretationSet {
             .find(|interpretation| interpretation.id == id)
     }
 
+    #[allow(dead_code)]
     pub fn active_id(&self) -> Option<u64> {
         self.active
     }
 
+    #[allow(dead_code)]
     pub fn active(&self) -> Option<&Interpretation> {
         self.active.and_then(|id| self.get(id))
     }
@@ -293,6 +303,7 @@ impl InterpretationSet {
     /// Add an interpretation for `bytes` mapped at `range_start`, decoding
     /// from `entry`. Competing interpretations are always preserved; the new
     /// one becomes active.
+    #[allow(dead_code)]
     pub fn add(
         &mut self,
         arch: Arch,
@@ -324,6 +335,7 @@ impl InterpretationSet {
 
     /// Add an interpretation with an explicit initial execution state.
     /// Alternative ARM/Thumb views of the same bytes remain distinct entries.
+    #[allow(dead_code)]
     pub fn add_with_state(
         &mut self,
         arch: Arch,
@@ -351,6 +363,7 @@ impl InterpretationSet {
         id
     }
 
+    #[allow(dead_code)]
     pub fn set_active(&mut self, id: u64) -> bool {
         if self.get(id).is_some() {
             self.active = Some(id);
@@ -395,6 +408,7 @@ impl InterpretationSet {
     }
 
     /// Interpretations whose decoded instructions overlap `[address, len)`.
+    #[allow(dead_code)]
     pub fn overlapping(&self, address: u64, len: u64) -> Vec<&Interpretation> {
         self.interpretations
             .iter()

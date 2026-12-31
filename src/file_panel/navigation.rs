@@ -344,6 +344,7 @@ impl FilePanel {
 
     /// Find the next occurrence of `needle`, wrapping around the file. A hit
     /// selects every matched byte with the cursor on the first one.
+    #[allow(dead_code)]
     pub fn find_pattern(&mut self, needle: &[u8], cx: &mut Context<Self>) -> bool {
         let len = self.len;
         if needle.is_empty() || needle.len() as u64 > len {

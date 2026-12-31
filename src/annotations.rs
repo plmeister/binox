@@ -214,11 +214,13 @@ impl Annotations {
     }
 
     /// Fingerprint of the binary associated with this project, when known.
+    #[allow(dead_code)]
     pub fn fingerprint(&self) -> Option<&BinaryFingerprint> {
         self.fingerprint.as_ref()
     }
 
     /// Attach a binary fingerprint (normally done by [`Annotations::save`]).
+    #[allow(dead_code)]
     pub fn set_fingerprint(&mut self, fingerprint: BinaryFingerprint) {
         self.fingerprint = Some(fingerprint);
     }
@@ -353,6 +355,7 @@ impl Annotations {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_function_start(&self, address: u64) -> bool {
         self.function_starts.contains(&address)
     }

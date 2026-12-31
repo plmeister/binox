@@ -151,6 +151,7 @@ impl AppModel {
         self.workspaces.iter().find(|entry| entry.id == id)
     }
 
+    #[allow(dead_code)]
     pub fn active_workspace_entry(&self) -> Option<&WorkspaceEntry> {
         self.active.and_then(|id| self.workspace(id))
     }

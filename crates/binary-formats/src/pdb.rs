@@ -250,7 +250,7 @@ pub fn parse_embedded_portable(
             if expected > MAX_PDB_BYTES as usize {
                 return Err(format!("embedded portable PDB size {expected} is too large"));
             }
-            let mut decoder = flate2::read::DeflateDecoder::new(&data[8..]);
+            let decoder = flate2::read::DeflateDecoder::new(&data[8..]);
             let mut decompressed = Vec::with_capacity(expected);
             decoder
                 .take(MAX_PDB_BYTES + 1)

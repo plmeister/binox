@@ -186,7 +186,9 @@ pub(crate) struct GraphEdge {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GraphCallEdge {
+    #[allow(dead_code)]
     pub from: u64,
+    #[allow(dead_code)]
     pub to: u64,
     /// Polyline points in graph coordinates.
     pub points: Vec<(f32, f32)>,

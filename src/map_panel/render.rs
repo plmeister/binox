@@ -6,10 +6,6 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode};
 impl Render for MapPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let effective = self.effective_mode();
-        let format_label = self
-            .format
-            .map(|format| format.label())
-            .unwrap_or("raw bytes");
 
         // Mode selector (Byte Map) or window selector (Entropy).
         let mut controls = h_flex().gap_1().items_center().flex_wrap();

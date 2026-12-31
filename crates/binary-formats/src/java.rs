@@ -29,6 +29,7 @@ pub struct JavaInfo {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 enum CpEntry {
     Utf8(String),
     Class(u16),
@@ -65,11 +66,6 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, String> {
         let value = read_u32(self.bytes, self.pos, false)?;
         self.pos += 4;
-        Ok(value)
-    }
-    fn u64(&mut self) -> Result<u64, String> {
-        let value = super::read_u64(self.bytes, self.pos, false)?;
-        self.pos += 8;
         Ok(value)
     }
     fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {

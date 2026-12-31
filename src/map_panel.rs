@@ -40,13 +40,6 @@ pub enum MapKind {
 }
 
 impl MapKind {
-    fn heading(self) -> &'static str {
-        match self {
-            MapKind::ByteMap => "BYTE MAP",
-            MapKind::Entropy => "ENTROPY MAP",
-        }
-    }
-
     fn badge(self) -> &'static str {
         match self {
             MapKind::ByteMap => "MAP",
@@ -68,6 +61,7 @@ pub struct MapPanel {
     doc_name: SharedString,
     doc: Entity<Document>,
     app: Entity<AppModel>,
+    #[allow(dead_code)]
     root: WeakEntity<Workspace>,
     kind: MapKind,
     mode: MapMode,
@@ -121,14 +115,17 @@ impl MapPanel {
         this
     }
 
+    #[allow(dead_code)]
     pub fn doc_id(&self) -> u64 {
         self.doc_id
     }
 
+    #[allow(dead_code)]
     pub fn kind(&self) -> MapKind {
         self.kind
     }
 
+    #[allow(dead_code)]
     pub fn doc_name(&self) -> &SharedString {
         &self.doc_name
     }
@@ -199,6 +196,7 @@ impl MapPanel {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn reload(&mut self, cx: &mut Context<Self>) {
         if self.rebuild_inner(cx).is_ok() {
             self.status = format!("{} · reloaded", self.status).into();

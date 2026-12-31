@@ -77,6 +77,7 @@ impl FilePanel {
     }
 
     /// Overwrite a byte range as a single undoable edit.
+    #[allow(dead_code)]
     pub fn overwrite_range(
         &mut self,
         offset: u64,
@@ -180,6 +181,7 @@ impl FilePanel {
     }
 
     /// Save to `path`, then update the display name and dirty state.
+    #[allow(dead_code)]
     pub fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<u64, String> {
         let doc = self.doc.clone();
         let written = doc.update(cx, |doc, cx| {

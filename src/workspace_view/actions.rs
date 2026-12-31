@@ -33,10 +33,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let outer_dock_id = format!("binox-dock-{id}");
+        let (outer_dock_area, outer_skin) =
+            DockSkin::dock_area(outer_dock_id, Some(DOCK_VERSION), window, cx);
         let doc = cx.new(|_| Document::new(id, buffer, path.clone()));
-        let workspace_type = crate::workspace_types::detect_workspace_type(
-            doc.read(cx).binary_info.as_ref(),
-        );
         let meta = doc.read(cx).meta();
         app.update(cx, |app, cx| {
             app.register_workspace(meta);
@@ -78,7 +78,8 @@ impl Workspace {
         let mut this = Self {
             id,
             doc,
-            workspace_type,
+            outer_dock_area,
+            _outer_skin: outer_skin,
             environments: Vec::new(),
             active_env: 0,
             next_env_id: 1,
@@ -109,6 +110,13 @@ impl Workspace {
                 }
             },
         );
+        let outer_dock_sub = cx.subscribe_in(
+            &this.outer_dock_area,
+            window,
+            |_this, _area, _ev: &DockEvent, _window, cx| {
+                cx.notify();
+            },
+        );
         let app_sub = cx.observe(&this.app, |_, _, cx| cx.notify());
         let doc_sub = cx.observe(&this.doc, |this, doc, cx| {
             let meta = doc.read(cx).meta();
@@ -120,7 +128,7 @@ impl Workspace {
             });
             cx.notify();
         });
-        this._subscriptions = vec![path_sub, app_sub, doc_sub];
+        this._subscriptions = vec![outer_dock_sub, path_sub, app_sub, doc_sub];
 
         // Poll the backing file so external modification/truncation/replacement
         // is reported promptly without ever touching invalid mapped pages.
@@ -162,13 +170,11 @@ impl Workspace {
         definition.site_slot(site).map(dock_placement)
     }
 
-    pub(super) fn environment_index_for_panel(&self, panel_id: PanelId, cx: &App) -> Option<usize> {
-        self.environments.iter().position(|env| {
-            env.primary == panel_id || env.dock_area.read(cx).panel(panel_id).is_some()
-        })
+    pub(super) fn environment_count(&self) -> usize {
+        self.environments.len()
     }
 
-    pub(super) fn activate_environment(
+    fn sync_active_environment(
         &mut self,
         index: usize,
         window: &mut Window,
@@ -197,6 +203,81 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn activate_environment(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.environments.len() {
+            return;
+        }
+        let panel = self.environments[index].panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.outer_dock_area.update(cx, |area, cx| {
+            area.select_panel(panel_id, window, cx);
+        });
+        self.sync_active_environment(index, window, cx);
+    }
+
+    pub(super) fn on_environment_panel_activated(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .environments
+            .iter()
+            .position(|env| PanelId::from(env.panel.entity_id()) == panel_id)
+        else {
+            return;
+        };
+        if index == self.active_env {
+            return;
+        }
+        self.sync_active_environment(index, window, cx);
+    }
+
+    pub(super) fn handle_environment_panel_removed(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .environments
+            .iter()
+            .position(|env| PanelId::from(env.panel.entity_id()) == panel_id)
+        else {
+            return;
+        };
+        if self.environments.len() <= 1 {
+            let id = self.id;
+            self.host_update(cx, |host, cx| {
+                host.close_workspace_confirm(id, window, cx);
+            });
+            return;
+        }
+        let env = self.environments.remove(index);
+        let id = self.id;
+        if let Some(slot) = env.kind.panel_slot() {
+            let primary = env.primary;
+            self.app.update(cx, |app, cx| {
+                app.clear_active_panel(id, slot, primary);
+                cx.notify();
+            });
+        } else {
+            self.app.update(cx, |app, cx| {
+                app.clear_active_panels(id);
+                cx.notify();
+            });
+        }
+        self.active_env = index.min(self.environments.len() - 1);
+        self.sync_active_environment(self.active_env, window, cx);
+        self.set_status(format!("Closed {} view", env.kind.title()), cx);
+    }
+
     fn install_environment(
         &mut self,
         kind: EnvironmentKind,
@@ -220,7 +301,7 @@ impl Workspace {
 
         let mut navigator = None;
         let mut cursor_panel = None;
-        let mut structures_panel = None;
+        let structures_panel: Option<WeakEntity<StructuresPanel>> = None;
         let mut instruction_search_panel = None;
         let mut dependency_panel = None;
         let mut defaults: Vec<(DockSite, Arc<dyn BasePanelView>)> = Vec::new();
@@ -321,9 +402,26 @@ impl Workspace {
                 cx.notify();
             },
         );
+        let panel = cx.new(|cx| {
+            environment_panel::EnvironmentPanel::new(
+                kind,
+                dock_area.clone(),
+                root.clone(),
+                cx,
+            )
+        });
+        let outer = self.outer_dock_area.clone();
+        let outer_panel_id = PanelId::from(panel.entity_id());
+        let outer_handle = panel_handle(panel.clone());
+        outer.update(cx, |area, cx| {
+            area.add_panel_view(outer_handle, DockPlacement::Center, None, window, cx);
+            area.select_panel(outer_panel_id, window, cx);
+        });
+
         let env = DockEnvironment {
             kind,
             dock_area,
+            panel,
             primary: primary_id,
             _skin: skin,
             navigator,
@@ -387,10 +485,6 @@ impl Workspace {
             }
         };
         self.install_environment(kind, primary, window, cx)
-    }
-
-    pub fn id(&self) -> u64 {
-        self.id
     }
 
     pub fn set_status(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -470,10 +564,6 @@ impl Workspace {
         let cursor = panel.read(cx).cursor;
         let doc = self.doc.read(cx);
         Some((doc.buffer.slice(cursor, 8), cursor))
-    }
-
-    pub(super) fn active_hex_panel(&self, cx: &App) -> Option<Entity<FilePanel>> {
-        self.current_hex_panel(cx)
     }
 
     /// Register dependency snapshot for the active listing's selected
@@ -714,23 +804,12 @@ impl Workspace {
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.environments.len() > 1 {
             let index = self.active_env.min(self.environments.len() - 1);
-            let env = self.environments.remove(index);
-            let id = self.id;
-            if let Some(slot) = env.kind.panel_slot() {
-                let primary = env.primary;
-                self.app.update(cx, |app, cx| {
-                    app.clear_active_panel(id, slot, primary);
-                    cx.notify();
-                });
-            } else {
-                self.app.update(cx, |app, cx| {
-                    app.clear_active_panels(id);
-                    cx.notify();
-                });
-            }
-            self.active_env = index.min(self.environments.len() - 1);
-            self.activate_environment(self.active_env, window, cx);
-            self.set_status(format!("Closed {} view", env.kind.title()), cx);
+            let panel = self.environments[index].panel.clone();
+            let panel_id = PanelId::from(panel.entity_id());
+            self.outer_dock_area.update(cx, |area, cx| {
+                area.remove_panel(panel, window, cx);
+            });
+            self.handle_environment_panel_removed(panel_id, window, cx);
             return;
         }
         let id = self.id;

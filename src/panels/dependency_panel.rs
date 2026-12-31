@@ -38,7 +38,7 @@ enum PanelRow {
 pub struct DependencyPanel {
     focus_handle: FocusHandle,
     doc: Entity<Document>,
-    app: Entity<AppModel>,
+    _app: Entity<AppModel>,
     root: WeakEntity<Workspace>,
     filter_input: Entity<InputState>,
     filter: String,
@@ -72,7 +72,7 @@ impl DependencyPanel {
         Self {
             focus_handle: cx.focus_handle(),
             doc,
-            app,
+            _app: app,
             root,
             filter_input,
             filter: String::new(),

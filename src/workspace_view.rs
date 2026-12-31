@@ -134,6 +134,7 @@ impl PrimaryPanel {
 pub(super) struct DockEnvironment {
     pub(super) kind: EnvironmentKind,
     pub(super) dock_area: Entity<DockArea>,
+    pub(super) panel: Entity<environment_panel::EnvironmentPanel>,
     pub(super) primary: PanelId,
     _skin: Rc<DockSkin>,
     navigator: Option<WeakEntity<SymbolsPanel>>,
@@ -151,7 +152,8 @@ pub(super) struct DockEnvironment {
 pub struct Workspace {
     pub id: u64,
     pub doc: Entity<Document>,
-    pub workspace_type: WorkspaceType,
+    pub(super) outer_dock_area: Entity<DockArea>,
+    _outer_skin: Rc<DockSkin>,
     pub(super) environments: Vec<DockEnvironment>,
     pub(super) active_env: usize,
     next_env_id: u64,
@@ -173,5 +175,6 @@ pub struct Workspace {
 }
 
 mod actions;
+mod environment_panel;
 mod navigation;
 mod rendering;

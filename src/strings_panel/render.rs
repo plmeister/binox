@@ -32,10 +32,6 @@ fn user_tag_chip(tag: &str) -> AnyElement {
 impl Render for StringsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
-        let format_label = self
-            .format
-            .map(|format| format.label())
-            .unwrap_or("raw bytes");
         let total = self.hits.len();
         let shown = self.filtered.len();
 

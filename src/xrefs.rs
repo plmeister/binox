@@ -86,6 +86,7 @@ impl StringIndex {
 
 /// Decode executable sections and list instructions whose operands reference
 /// any of `targets`.
+#[allow(dead_code)]
 pub fn find_code_refs(
     arch: Arch,
     sections: &[Section],

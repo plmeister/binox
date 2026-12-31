@@ -8,6 +8,7 @@
 /// logical sites differently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DockSite {
+    #[allow(dead_code)]
     Primary,
     Navigator,
     Inspector,
@@ -32,6 +33,7 @@ pub enum WorkspaceType {
 }
 
 impl WorkspaceType {
+    #[allow(dead_code)]
     pub const fn default_title(self) -> &'static str {
         match self {
             Self::BinaryOverview => "Overview",
@@ -44,6 +46,7 @@ impl WorkspaceType {
 #[derive(Clone, Debug)]
 pub struct WorkspaceDefinition {
     pub workspace_type: WorkspaceType,
+    #[allow(dead_code)]
     pub title: &'static str,
     pub primary_panel: &'static str,
     pub default_navigator: Option<&'static str>,
@@ -137,6 +140,7 @@ impl WorkspaceDefinition {
     }
 }
 
+#[allow(dead_code)]
 pub fn detect_workspace_type(info: Option<&crate::binary::BinaryInfo>) -> WorkspaceType {
     match info.map(|i| i.format) {
         Some(

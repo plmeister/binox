@@ -59,6 +59,7 @@ pub fn executable_sections(info: Option<&BinaryInfo>, len: u64) -> Vec<Section> 
 /// Returns `None` for managed bytecode architectures or when the file has no
 /// decodable executable range. A non-empty result is normally guaranteed for
 /// readable native code because sections are seeded even without symbols.
+#[allow(dead_code)]
 pub fn discover(
     arch: Arch,
     info: Option<&BinaryInfo>,
@@ -75,6 +76,7 @@ pub fn discover(
 }
 
 /// Like [`discover`], with explicit instruction rendering options.
+#[allow(dead_code)]
 pub fn discover_with_options(
     arch: Arch,
     info: Option<&BinaryInfo>,

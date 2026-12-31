@@ -19,6 +19,7 @@ pub enum AddressSpace {
     /// Virtual address in the loaded image.
     Virtual,
     /// Relative virtual address (image base subtracted).
+    #[allow(dead_code)]
     Rva,
     /// Offset from the start of the document file.
     FileOffset,
@@ -26,6 +27,7 @@ pub enum AddressSpace {
     MethodOffset,
 }
 
+#[allow(dead_code)]
 impl AddressSpace {
     pub const ALL: [AddressSpace; 4] = [
         AddressSpace::Virtual,
@@ -71,6 +73,7 @@ pub struct DocumentLocation {
     pub value: u64,
 }
 
+#[allow(dead_code)]
 impl DocumentLocation {
     pub const fn new(space: AddressSpace, value: u64) -> Self {
         Self { space, value }
@@ -103,6 +106,7 @@ impl DocumentLocation {
     }
 }
 
+#[allow(dead_code)]
 fn parse_number(text: &str) -> Option<u64> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -133,12 +137,14 @@ impl SelectionRange {
         self.start.saturating_add(self.len)
     }
 
+    #[allow(dead_code)]
     pub fn contains(self, location: DocumentLocation) -> bool {
         location.space == self.space
             && location.value >= self.start
             && location.value < self.end()
     }
 
+    #[allow(dead_code)]
     pub fn overlaps(self, other: Self) -> bool {
         self.space == other.space
             && self.start < other.end()
@@ -151,8 +157,11 @@ impl SelectionRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HighlightKind {
     Selection,
+    #[allow(dead_code)]
     Reference,
+    #[allow(dead_code)]
     Search,
+    #[allow(dead_code)]
     External,
 }
 
@@ -178,6 +187,7 @@ pub struct SelectionState {
     pub highlights: Vec<Highlight>,
 }
 
+#[allow(dead_code)]
 impl SelectionState {
     pub fn clear(&mut self) {
         self.primary = None;

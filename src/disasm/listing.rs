@@ -36,6 +36,7 @@ impl Listing {
 }
 
 /// Build a listing for `bytes` mapped at `address` without binary symbols.
+#[allow(dead_code)]
 pub fn build(
     arch: Arch,
     bytes: &[u8],
@@ -48,6 +49,7 @@ pub fn build(
 
 /// Build a listing for `bytes` mapped at `address` with explicit rendering
 /// options, without binary symbols.
+#[allow(dead_code)]
 pub fn build_with_options(
     arch: Arch,
     bytes: &[u8],
@@ -69,6 +71,7 @@ pub fn build_with_options(
 
 /// Build a listing for `bytes` mapped at `address`, using binary symbols as
 /// labels (user annotations still override them).
+#[allow(dead_code)]
 pub fn build_with_symbols(
     arch: Arch,
     bytes: &[u8],

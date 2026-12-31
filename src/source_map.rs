@@ -28,6 +28,7 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
+    #[allow(dead_code)]
     pub fn from_dwarf(dwarf: &DwarfInfo) -> Self {
         Self {
             dwarf: Some(dwarf.clone()),

@@ -832,10 +832,12 @@ impl DisasmPanel {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub fn doc_id(&self) -> u64 {
         self.doc_id
     }
 
+    #[allow(dead_code)]
     pub fn doc_name(&self) -> &SharedString {
         &self.doc_name
     }

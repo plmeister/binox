@@ -249,6 +249,7 @@ impl Arch {
 ///
 /// Native architectures receive `Address::Virtual`; managed bytecode
 /// architectures receive `Address::MethodOffset`.
+#[allow(dead_code)]
 pub fn disassemble(
     arch: Arch,
     bytes: &[u8],

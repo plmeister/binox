@@ -187,15 +187,6 @@ impl TableLayout {
     fn index_size(&self, table: usize) -> usize {
         if self.rows[table] >= 0x1_0000 { 4 } else { 2 }
     }
-    fn coded_size(&self, tables: &[usize], bits: u32) -> usize {
-        let max = tables
-            .iter()
-            .map(|&table| self.rows[table])
-            .max()
-            .unwrap_or(0);
-        let threshold = 1u32 << (16 - bits);
-        if max < threshold { 2 } else { 4 }
-    }
     fn row_size(&self, table: usize) -> usize {
         match table {
             // Module: Generation + Name + Mvid + EncId + EncBaseId.

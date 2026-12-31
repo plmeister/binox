@@ -1,9 +1,7 @@
 //! Regression tests for the WebAssembly decoder.
 
 use super::*;
-use inst_model::*;
 
-    use super::*;
 
     fn decoded(bytes: &[u8]) -> Vec<Instruction> {
         disassemble(bytes, Address::FileOffset(0x40), 64).expect("wasm decode")
