@@ -52,6 +52,11 @@ enum RowData {
         first_click: (u64, u64),
         second_click: (u64, u64),
     },
+    Semantic {
+        label: &'static str,
+        detail: String,
+        color: u32,
+    },
 }
 
 pub struct ComparePanel {
@@ -182,6 +187,81 @@ impl ComparePanel {
             return Vec::new();
         };
         let mut rows = Vec::new();
+        if let Some(semantic) = &comparison.semantic {
+            fn summarize(names: &[String]) -> String {
+                let shown: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
+                let mut text = shown.join(", ");
+                if names.len() > shown.len() {
+                    text.push_str(&format!(" (+{} more)", names.len() - shown.len()));
+                }
+                text
+            }
+            if !semantic.functions_added.is_empty() {
+                rows.push(RowData::Semantic {
+                    label: "fn added",
+                    detail: summarize(&semantic.functions_added),
+                    color: theme::SUCCESS,
+                });
+            }
+            if !semantic.functions_removed.is_empty() {
+                rows.push(RowData::Semantic {
+                    label: "fn removed",
+                    detail: summarize(&semantic.functions_removed),
+                    color: theme::DIRTY,
+                });
+            }
+            if !semantic.functions_changed.is_empty() {
+                rows.push(RowData::Semantic {
+                    label: "fn changed",
+                    detail: summarize(&semantic.functions_changed),
+                    color: theme::ACCENT,
+                });
+            }
+            if !semantic.imports_added.is_empty() {
+                rows.push(RowData::Semantic {
+                    label: "imp added",
+                    detail: summarize(&semantic.imports_added),
+                    color: theme::SUCCESS,
+                });
+            }
+            if !semantic.imports_removed.is_empty() {
+                rows.push(RowData::Semantic {
+                    label: "imp removed",
+                    detail: summarize(&semantic.imports_removed),
+                    color: theme::DIRTY,
+                });
+            }
+            if semantic.strings_added > 0 {
+                rows.push(RowData::Semantic {
+                    label: "str added",
+                    detail: format!(
+                        "{} added{}",
+                        semantic.strings_added,
+                        if semantic.string_samples_added.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", summarize(&semantic.string_samples_added))
+                        }
+                    ),
+                    color: theme::SUCCESS,
+                });
+            }
+            if semantic.strings_removed > 0 {
+                rows.push(RowData::Semantic {
+                    label: "str removed",
+                    detail: format!(
+                        "{} removed{}",
+                        semantic.strings_removed,
+                        if semantic.string_samples_removed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", summarize(&semantic.string_samples_removed))
+                        }
+                    ),
+                    color: theme::DIRTY,
+                });
+            }
+        }
         for section in &comparison.sections {
             let first_click = section
                 .first_offset
@@ -542,6 +622,29 @@ impl Render for ComparePanel {
                                         .flex_1()
                                         .text_color(rgb(theme::FAINT))
                                         .child("click either offset to reveal that side"),
+                                );
+                        }
+                        RowData::Semantic {
+                            label,
+                            detail,
+                            color,
+                        } => {
+                            line = line
+                                .child(
+                                    div()
+                                        .w(px(70.0))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(color))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(theme::ACCENT))
+                                        .child(detail),
                                 );
                         }
                     }

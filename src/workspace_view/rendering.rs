@@ -28,8 +28,10 @@ fn build_disassembly_menu(
         .separator();
     let Some(state) = state else {
         return menu.item(
-            PopupMenuItem::new("Open a Disassembly tab to configure sections, architecture and views")
-                .disabled(true),
+            PopupMenuItem::new(
+                "Open a Disassembly tab to configure sections, architecture and views",
+            )
+            .disabled(true),
         );
     };
 
@@ -81,13 +83,9 @@ fn build_disassembly_menu(
     let interpretation_root = root.clone();
     menu = menu.submenu("Interpretations", window, cx, move |mut submenu, _, _| {
         if let Some(label) = &active_interpretation {
-            submenu = submenu.item(
-                PopupMenuItem::new(format!("Active: {label}")).disabled(true),
-            );
+            submenu = submenu.item(PopupMenuItem::new(format!("Active: {label}")).disabled(true));
         } else {
-            submenu = submenu.item(
-                PopupMenuItem::new("No interpretation active").disabled(true),
-            );
+            submenu = submenu.item(PopupMenuItem::new("No interpretation active").disabled(true));
         }
         submenu = submenu.item(disasm_menu_item(
             interpretation_root.clone(),
@@ -262,16 +260,27 @@ impl Workspace {
                             .item(PopupMenuItem::new("Open…").action(Box::new(OpenPath)))
                             .item(PopupMenuItem::new("Save").action(Box::new(SaveDoc)))
                             .item(PopupMenuItem::new("Save As…").action(Box::new(SaveAs)))
-                            .item(PopupMenuItem::new("Close Tab / Workspace").action(Box::new(CloseTab)));
+                            .item(
+                                PopupMenuItem::new("Close Tab / Workspace")
+                                    .action(Box::new(CloseTab)),
+                            );
                         if macho_slices.len() > 1 {
                             let slices = macho_slices.clone();
                             let root = slice_root.clone();
-                            menu = menu.submenu("Mach-O Slice", window, cx, move |mut submenu, _, _| {
-                                for slice in &slices {
-                                    let index = slice.index;
-                                    let root = root.clone();
-                                    submenu = submenu.item(
-                                        PopupMenuItem::new(format!("{} — {}", index, slice.label()))
+                            menu = menu.submenu(
+                                "Mach-O Slice",
+                                window,
+                                cx,
+                                move |mut submenu, _, _| {
+                                    for slice in &slices {
+                                        let index = slice.index;
+                                        let root = root.clone();
+                                        submenu = submenu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{} — {}",
+                                                index,
+                                                slice.label()
+                                            ))
                                             .checked(index == selected_slice)
                                             .on_click(move |_, _, cx| {
                                                 if let Some(root) = root.upgrade() {
@@ -280,24 +289,20 @@ impl Workspace {
                                                     });
                                                 }
                                             }),
-                                    );
-                                }
-                                submenu
-                            });
+                                        );
+                                    }
+                                    submenu
+                                },
+                            );
                         }
                         let mut menu = menu
                             .separator()
-                            .item(
-                                PopupMenuItem::new("New Hex View")
-                                    .action(Box::new(NewHexView)),
-                            )
+                            .item(PopupMenuItem::new("New Hex View").action(Box::new(NewHexView)))
                             .item(
                                 PopupMenuItem::new("New Disassembly View")
                                     .action(Box::new(NewDisasmView)),
                             )
-                            .item(
-                                PopupMenuItem::new("Disassemble").action(Box::new(Disassemble)),
-                            )
+                            .item(PopupMenuItem::new("Disassemble").action(Box::new(Disassemble)))
                             .item(PopupMenuItem::new("Strings").action(Box::new(OpenStrings)))
                             .item(PopupMenuItem::new("Byte Map").action(Box::new(OpenByteMap)))
                             .item(PopupMenuItem::new("Entropy").action(Box::new(OpenEntropy)))
@@ -319,6 +324,14 @@ impl Workspace {
                                     .action(Box::new(OpenInstructionSearch)),
                             )
                             .item(
+                                PopupMenuItem::new("Function Summary Panel")
+                                    .action(Box::new(OpenFunctionSummary)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Cross References Panel")
+                                    .action(Box::new(OpenXrefs)),
+                            )
+                            .item(
                                 PopupMenuItem::new("Register Dependencies Panel")
                                     .action(Box::new(OpenDependencies)),
                             )
@@ -328,25 +341,23 @@ impl Workspace {
                             )
                             .separator();
                         let host_pop = host.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("Pop Out Workspace").on_click(move |_, window, cx| {
+                        menu = menu.item(PopupMenuItem::new("Pop Out Workspace").on_click(
+                            move |_, window, cx| {
                                 if let Some(host) = host_pop.upgrade() {
                                     host.update(cx, |host, cx| {
                                         host.pop_out_workspace(id, window, cx)
                                     });
                                 }
-                            }),
-                        );
+                            },
+                        ));
                         let host_dock = host.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("Dock Workspace Back").on_click(move |_, window, cx| {
+                        menu = menu.item(PopupMenuItem::new("Dock Workspace Back").on_click(
+                            move |_, window, cx| {
                                 if let Some(host) = host_dock.upgrade() {
-                                    host.update(cx, |host, cx| {
-                                        host.dock_workspace(id, window, cx)
-                                    });
+                                    host.update(cx, |host, cx| host.dock_workspace(id, window, cx));
                                 }
-                            }),
-                        );
+                            },
+                        ));
                         let _ = (&host, cx);
                         menu
                     }),
@@ -655,7 +666,6 @@ impl Workspace {
     }
 }
 
-
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
@@ -730,13 +740,7 @@ impl Render for Workspace {
                     .child(navigator_toggle)
                     .child(bottom_toggle),
             )
-            .left(
-                div()
-                    .w(px(1.0))
-                    .h(px(14.0))
-                    .bg(rgb(theme::BORDER))
-                    .mx_1(),
-            )
+            .left(div().w(px(1.0)).h(px(14.0)).bg(rgb(theme::BORDER)).mx_1())
             .left(
                 div()
                     .text_size(px(11.5))
@@ -744,17 +748,8 @@ impl Render for Workspace {
                     .child(status),
             );
 
-        if let Some((
-            name,
-            dirty,
-            len,
-            cursor,
-            undo_depth,
-            owned,
-            pieces,
-            address_text,
-            notice,
-        )) = active_info
+        if let Some((name, dirty, len, cursor, undo_depth, owned, pieces, address_text, notice)) =
+            active_info
         {
             let mut right = h_flex()
                 .items_center()
@@ -832,6 +827,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_navigator))
             .on_action(cx.listener(Self::on_open_cursor_data))
             .on_action(cx.listener(Self::on_open_structures))
+            .on_action(cx.listener(Self::on_open_function_summary))
+            .on_action(cx.listener(Self::on_open_xrefs))
             .on_action(cx.listener(Self::on_open_instruction_search))
             .on_action(cx.listener(Self::on_open_dependencies))
             .on_action(cx.listener(Self::on_open_compare))

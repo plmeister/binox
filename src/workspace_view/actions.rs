@@ -1,5 +1,5 @@
-use super::*;
 use super::rendering::kind_heading;
+use super::*;
 
 fn dock_placement(slot: SiteSlot) -> DockPlacement {
     match slot {
@@ -47,8 +47,7 @@ impl Workspace {
             cx.notify();
         });
         let path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Path to open or save, e.g. ~/file.bin")
+            InputState::new(window, cx).placeholder("Path to open or save, e.g. ~/file.bin")
         });
         if let Some(path) = &path {
             path_input.update(cx, |state, cx| {
@@ -304,6 +303,8 @@ impl Workspace {
         let structures_panel: Option<WeakEntity<StructuresPanel>> = None;
         let mut instruction_search_panel = None;
         let mut dependency_panel = None;
+        let mut function_panel = None;
+        let mut xrefs_panel = None;
         let mut defaults: Vec<(DockSite, Arc<dyn BasePanelView>)> = Vec::new();
 
         if kind.uses_default_panels() {
@@ -318,16 +319,14 @@ impl Workspace {
                 };
                 match name {
                     "SymbolsPanel" => {
-                        let panel = cx.new(|cx| {
-                            SymbolsPanel::new(doc.clone(), root.clone(), window, cx)
-                        });
+                        let panel =
+                            cx.new(|cx| SymbolsPanel::new(doc.clone(), root.clone(), window, cx));
                         navigator = Some(panel.downgrade());
                         defaults.push((site, panel_handle(panel)));
                     }
                     "CursorDataPanel" => {
-                        let panel = cx.new(|cx| {
-                            CursorDataPanel::new(app.clone(), root.clone(), cx)
-                        });
+                        let panel =
+                            cx.new(|cx| CursorDataPanel::new(app.clone(), root.clone(), cx));
                         cursor_panel = Some(panel.downgrade());
                         defaults.push((site, panel_handle(panel)));
                     }
@@ -346,15 +345,23 @@ impl Workspace {
                     }
                     "DependencyPanel" => {
                         let panel = cx.new(|cx| {
-                            DependencyPanel::new(
-                                doc.clone(),
-                                app.clone(),
-                                root.clone(),
-                                window,
-                                cx,
-                            )
+                            DependencyPanel::new(doc.clone(), app.clone(), root.clone(), window, cx)
                         });
                         dependency_panel = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "FunctionSummaryPanel" => {
+                        let panel = cx.new(|cx| {
+                            FunctionSummaryPanel::new(doc.clone(), root.clone(), window, cx)
+                        });
+                        function_panel = Some(panel.downgrade());
+                        defaults.push((site, panel_handle(panel)));
+                    }
+                    "XrefsPanel" => {
+                        let panel = cx.new(|cx| {
+                            XrefsPanel::new(doc.clone(), app.clone(), root.clone(), window, cx)
+                        });
+                        xrefs_panel = Some(panel.downgrade());
                         defaults.push((site, panel_handle(panel)));
                     }
                     "ToolsPanel" => {
@@ -387,7 +394,13 @@ impl Workspace {
                     continue;
                 };
                 let placement = dock_placement(slot);
-                area.add_panel_view(handle, placement, Some(default_site_size(placement)), window, cx);
+                area.add_panel_view(
+                    handle,
+                    placement,
+                    Some(default_site_size(placement)),
+                    window,
+                    cx,
+                );
                 area.set_dock_collapsible(placement, true, window, cx);
                 if !area.is_dock_open(placement) {
                     area.toggle_dock(placement, window, cx);
@@ -403,12 +416,7 @@ impl Workspace {
             },
         );
         let panel = cx.new(|cx| {
-            environment_panel::EnvironmentPanel::new(
-                kind,
-                dock_area.clone(),
-                root.clone(),
-                cx,
-            )
+            environment_panel::EnvironmentPanel::new(kind, dock_area.clone(), root.clone(), cx)
         });
         let outer = self.outer_dock_area.clone();
         let outer_panel_id = PanelId::from(panel.entity_id());
@@ -429,6 +437,8 @@ impl Workspace {
             structures_panel,
             instruction_search_panel,
             dependency_panel,
+            function_panel,
+            xrefs_panel,
             _subscriptions: vec![dock_sub],
         };
         self.environments.push(env);
@@ -449,9 +459,7 @@ impl Workspace {
             EnvironmentKind::Hex => {
                 let id = self.id;
                 let layout = self.layout;
-                let panel = cx.new(|cx| {
-                    FilePanel::new(id, doc, layout, app.downgrade(), root, cx)
-                });
+                let panel = cx.new(|cx| FilePanel::new(id, doc, layout, app.downgrade(), root, cx));
                 self.hex_tabs.retain(|weak| weak.upgrade().is_some());
                 self.hex_tabs.push(panel.downgrade());
                 PrimaryPanel::Hex(panel)
@@ -589,6 +597,41 @@ impl Workspace {
         Some((snapshot, section_offset, section_name))
     }
 
+    /// Function summary for the active (or any live) listing's selected function.
+    pub(crate) fn function_summary(
+        &self,
+        filter: Option<&str>,
+        cx: &App,
+    ) -> Option<crate::disasm_panel::FunctionSummary> {
+        let active = self
+            .active_disasm_panel(cx)
+            .filter(|panel| !panel.read(cx).is_graph())
+            .or_else(|| {
+                self.disasm_tabs.iter().find_map(|weak| {
+                    let panel = self.weak_in_dock(weak, cx)?;
+                    (!panel.read(cx).is_graph()).then_some(panel)
+                })
+            })?;
+        active.read(cx).function_summary(filter)
+    }
+
+    /// Section coordinates and address of the active listing's selected row.
+    pub(crate) fn selected_instruction(&self, cx: &App) -> Option<(u64, String, u64)> {
+        let active = self
+            .active_disasm_panel(cx)
+            .filter(|panel| !panel.read(cx).is_graph())
+            .or_else(|| {
+                self.disasm_tabs.iter().find_map(|weak| {
+                    let panel = self.weak_in_dock(weak, cx)?;
+                    (!panel.read(cx).is_graph()).then_some(panel)
+                })
+            })?;
+        let panel = active.read(cx);
+        let (section_offset, section_name) = panel.selected_section_ref()?;
+        let address = panel.selected_address()?;
+        Some((section_offset, section_name, address))
+    }
+
     /// The disassembly panel currently selected in the active workspace tab.
     pub(super) fn active_disasm_panel(&self, cx: &App) -> Option<Entity<DisasmPanel>> {
         let env = self.environments.get(self.active_env)?;
@@ -631,18 +674,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<DisasmPanel> {
         if reuse
-            && let Some((env_ix, tab)) = self.environments.iter().enumerate().find_map(|(ix, env)| {
-                if env.kind != EnvironmentKind::Disassembly {
-                    return None;
-                }
-                let panel = self.disasm_tabs.iter().find_map(|weak| {
-                    let tab = self.weak_in_dock(weak, cx)?;
-                    (PanelId::from(tab.entity_id()) == env.primary
-                        && !tab.read(cx).is_graph())
-                    .then_some(tab)
-                })?;
-                Some((ix, panel))
-            })
+            && let Some((env_ix, tab)) =
+                self.environments.iter().enumerate().find_map(|(ix, env)| {
+                    if env.kind != EnvironmentKind::Disassembly {
+                        return None;
+                    }
+                    let panel = self.disasm_tabs.iter().find_map(|weak| {
+                        let tab = self.weak_in_dock(weak, cx)?;
+                        (PanelId::from(tab.entity_id()) == env.primary && !tab.read(cx).is_graph())
+                            .then_some(tab)
+                    })?;
+                    Some((ix, panel))
+                })
         {
             self.activate_environment(env_ix, window, cx);
             return tab;
@@ -682,7 +725,11 @@ impl Workspace {
     /// Open (or focus) the separate CFG graph tab. When creating it, mirror
     /// the active listing's section and selected address so the graph opens on
     /// the function the user was inspecting.
-    pub(super) fn open_graph_for(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<DisasmPanel> {
+    pub(super) fn open_graph_for(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<DisasmPanel> {
         let listing_sync = |cx: &App| -> Option<((u64, String), u64)> {
             let listing = self.listing_panel(cx)?;
             let listing = listing.read(cx);
@@ -698,8 +745,7 @@ impl Workspace {
             let should_sync = self
                 .active_disasm_panel(cx)
                 .is_some_and(|active| !active.read(cx).is_graph());
-            if should_sync
-                && let Some(((section_offset, section_name), address)) = listing_sync(cx)
+            if should_sync && let Some(((section_offset, section_name), address)) = listing_sync(cx)
             {
                 tab.update(cx, |tab, cx| {
                     tab.goto_location(section_offset, &section_name, address, window, cx);
@@ -739,13 +785,7 @@ impl Workspace {
 
     pub fn new_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_update(cx, |host, cx| {
-            host.create_workspace(
-                DocumentBuffer::empty(),
-                None,
-                StartupTab::None,
-                window,
-                cx,
-            );
+            host.create_workspace(DocumentBuffer::empty(), None, StartupTab::None, window, cx);
         });
     }
 
@@ -758,7 +798,12 @@ impl Workspace {
         self.host_update(cx, |host, cx| host.open_file_dialog(window, cx));
     }
 
-    pub(super) fn set_layout(&mut self, layout: HexLayout, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_layout(
+        &mut self,
+        layout: HexLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.layout = layout;
         let panels: Vec<Entity<FilePanel>> = self
             .hex_tabs
@@ -915,7 +960,12 @@ impl Workspace {
         self.set_status(format!("New hex view: {name}"), cx);
     }
 
-    pub(super) fn on_disassemble(&mut self, _: &Disassemble, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_disassemble(
+        &mut self,
+        _: &Disassemble,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_disasm_tab(window, cx);
     }
 
@@ -943,12 +993,7 @@ impl Workspace {
     }
 
     /// Open (or focus) a Byte Map / Entropy view for this workspace.
-    pub fn open_map_tab(
-        &mut self,
-        kind: MapKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_map_tab(&mut self, kind: MapKind, window: &mut Window, cx: &mut Context<Self>) {
         let doc_name = self.doc.read(cx).name.clone();
         let env_kind = match kind {
             MapKind::ByteMap => EnvironmentKind::ByteMap,
@@ -974,15 +1019,30 @@ impl Workspace {
         self.set_status(format!("{}: {doc_name}", kind_heading(kind)), cx);
     }
 
-    pub(super) fn on_open_strings(&mut self, _: &OpenStrings, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_strings(
+        &mut self,
+        _: &OpenStrings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_strings_tab(window, cx);
     }
 
-    pub(super) fn on_open_byte_map(&mut self, _: &OpenByteMap, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_byte_map(
+        &mut self,
+        _: &OpenByteMap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_map_tab(MapKind::ByteMap, window, cx);
     }
 
-    pub(super) fn on_open_entropy(&mut self, _: &OpenEntropy, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_entropy(
+        &mut self,
+        _: &OpenEntropy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_map_tab(MapKind::Entropy, window, cx);
     }
 
@@ -1069,19 +1129,11 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_navigator_action(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_navigator_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_navigator(window, cx);
     }
 
-    pub(crate) fn open_cursor_data_action(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_cursor_data_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_cursor_data(window, cx);
     }
 
@@ -1112,11 +1164,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn open_structures_action(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_structures_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_structures_panel(window, cx);
     }
 
@@ -1167,15 +1215,87 @@ impl Workspace {
         self.open_compare_panel(window, cx);
     }
 
-    pub(crate) fn open_dependency_action(
+    pub(crate) fn open_dependency_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dependency_panel(window, cx);
+    }
+
+    pub(super) fn open_function_summary_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_dependency_panel(window, cx);
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
+            .function_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            if self.active_site_placement(DockSite::Analysis).is_none() {
+                self.set_status("Analysis site is not available in this workspace tab", cx);
+                return;
+            }
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let tab = cx.new(|cx| FunctionSummaryPanel::new(doc, root, window, cx));
+            self.environments[env_ix].function_panel = Some(tab.downgrade());
+            tab
+        };
+        if self.add_panel_to_active_site(DockSite::Analysis, tab, window, cx) {
+            self.set_status("Function summary panel", cx);
+        } else {
+            self.set_status("Analysis site is not available in this workspace tab", cx);
+        }
+        cx.notify();
     }
 
-    pub(super) fn open_instruction_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_function_summary_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_function_summary_panel(window, cx);
+    }
+
+    pub(super) fn open_xrefs_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let env_ix = self.active_env;
+        let existing = self.environments[env_ix]
+            .xrefs_panel
+            .as_ref()
+            .and_then(|weak| self.weak_in_dock(weak, cx));
+        let tab = if let Some(tab) = existing {
+            tab
+        } else {
+            if self.active_site_placement(DockSite::Analysis).is_none() {
+                self.set_status("Analysis site is not available in this workspace tab", cx);
+                return;
+            }
+            let root = cx.entity().downgrade();
+            let doc = self.doc.clone();
+            let app = self.app.clone();
+            let tab = cx.new(|cx| XrefsPanel::new(doc, app, root, window, cx));
+            self.environments[env_ix].xrefs_panel = Some(tab.downgrade());
+            tab
+        };
+        if self.add_panel_to_active_site(DockSite::Analysis, tab.clone(), window, cx) {
+            window.focus(&tab.read(cx).focus_handle(cx), cx);
+            self.set_status("Cross-reference panel", cx);
+        } else {
+            self.set_status("Analysis site is not available in this workspace tab", cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_xrefs_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_xrefs_panel(window, cx);
+    }
+
+    pub(super) fn open_instruction_search_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let env_ix = self.active_env;
         let existing = self.environments[env_ix]
             .instruction_search_panel
@@ -1232,7 +1352,12 @@ impl Workspace {
         self.new_doc(window, cx);
     }
 
-    pub(super) fn on_open_path(&mut self, _: &OpenPath, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_path(
+        &mut self,
+        _: &OpenPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_file_dialog(window, cx);
     }
 
@@ -1244,7 +1369,12 @@ impl Workspace {
         self.save_active_as(window, cx);
     }
 
-    pub(super) fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_close_tab(
+        &mut self,
+        _: &CloseTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_active(window, cx);
     }
 
@@ -1264,7 +1394,12 @@ impl Workspace {
         self.host_update(cx, |host, cx| host.cycle_workspace(-1, window, cx));
     }
 
-    pub(super) fn on_toggle_left(&mut self, _: &ToggleLeftDock, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_left(
+        &mut self,
+        _: &ToggleLeftDock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.toggle_navigator(window, cx);
     }
 
@@ -1304,6 +1439,24 @@ impl Workspace {
         self.open_structures_panel(window, cx);
     }
 
+    pub(super) fn on_open_function_summary(
+        &mut self,
+        _: &OpenFunctionSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_function_summary_panel(window, cx);
+    }
+
+    pub(super) fn on_open_xrefs(
+        &mut self,
+        _: &OpenXrefs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_xrefs_panel(window, cx);
+    }
+
     pub(super) fn on_open_instruction_search(
         &mut self,
         _: &OpenInstructionSearch,
@@ -1313,7 +1466,12 @@ impl Workspace {
         self.open_instruction_search_panel(window, cx);
     }
 
-    pub(super) fn on_open_compare(&mut self, _: &OpenCompare, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_open_compare(
+        &mut self,
+        _: &OpenCompare,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_compare_panel(window, cx);
     }
 
@@ -1399,10 +1557,7 @@ impl Workspace {
                 return;
             }
             DisasmMenuAction::SetArmPushPopAliases(enabled) => {
-                let mut options = self
-                    .app
-                    .read(cx)
-                    .disasm_options;
+                let mut options = self.app.read(cx).disasm_options;
                 options.arm_push_pop_aliases = *enabled;
                 self.app.update(cx, |app, cx| {
                     app.disasm_options = options;
@@ -1446,11 +1601,7 @@ impl Workspace {
     /// Prompt for a trace JSON file and apply it to every disassembly tab in
     /// this workspace. Tabs share the same document, so one mapping applies to
     /// all listings and CFG graphs.
-    pub(crate) fn import_trace_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn import_trace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1472,10 +1623,8 @@ impl Workspace {
                             .filter_map(|weak| workspace.weak_in_dock(weak, cx))
                             .collect();
                         if tabs.is_empty() {
-                            workspace.set_status(
-                                "Open a Disassembly tab before importing a trace",
-                                cx,
-                            );
+                            workspace
+                                .set_status("Open a Disassembly tab before importing a trace", cx);
                             return;
                         }
                         let mut first_error = None;
@@ -1520,4 +1669,3 @@ impl Workspace {
         .detach();
     }
 }
-

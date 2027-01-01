@@ -1,5 +1,5 @@
-use super::*;
 use super::analysis::{analyze_rows, index_refs, symbol_names};
+use super::*;
 
 impl DisasmPanel {
     pub fn new(
@@ -73,8 +73,7 @@ impl DisasmPanel {
                 this.selection_revision = revision;
                 this.shared_highlights = Rc::new(highlights);
             }
-            if this.doc_generation != generation
-                || this.doc_metadata_revision != metadata_revision
+            if this.doc_generation != generation || this.doc_metadata_revision != metadata_revision
             {
                 this.doc_generation = generation;
                 this.doc_metadata_revision = metadata_revision;
@@ -83,22 +82,19 @@ impl DisasmPanel {
             cx.notify();
         });
         let selection_source = next_selection_source();
-        let label_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Label (e.g. main)")
-        });
-        let note_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Note")
-        });
-        let tags_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("tag1, tag2")
-        });
+        let label_input = cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. main)"));
+        let note_input = cx.new(|cx| InputState::new(window, cx).placeholder("Note"));
+        let tags_input = cx.new(|cx| InputState::new(window, cx).placeholder("tag1, tag2"));
         let label_sub = cx.subscribe(&label_input, |_, _, _: &InputEvent, cx| cx.notify());
         let note_sub = cx.subscribe(&note_input, |_, _, _: &InputEvent, cx| cx.notify());
         let tags_sub = cx.subscribe(&tags_input, |_, _, _: &InputEvent, cx| cx.notify());
         let (annotations, project_status) = doc_path
             .as_deref()
             .map(Annotations::load_checked)
-            .unwrap_or((Annotations::default(), crate::project::ProjectStatus::Missing));
+            .unwrap_or((
+                Annotations::default(),
+                crate::project::ProjectStatus::Missing,
+            ));
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -146,6 +142,8 @@ impl DisasmPanel {
             show_density: false,
             external_refs: Vec::new(),
             external_refs_target: None,
+            bytes_truncated: false,
+            instructions_truncated: false,
             annotations,
             project_status,
             selected_row: 0,
@@ -260,8 +258,7 @@ impl DisasmPanel {
             .map(|item| {
                 let section = sections.iter().find(|section| {
                     let base = base_of(section);
-                    item.range_start >= base
-                        && item.range_start < base.saturating_add(section.size)
+                    item.range_start >= base && item.range_start < base.saturating_add(section.size)
                 })?;
                 let base = base_of(section);
                 let offset_in_section = item.range_start - base;
@@ -293,12 +290,8 @@ impl DisasmPanel {
         if len == 0 {
             return StringIndex::default();
         }
-        let hits = strings::scan(
-            len,
-            &|offset, read_len| buffer.slice(offset, read_len),
-            4,
-        )
-        .unwrap_or_default();
+        let hits = strings::scan(len, &|offset, read_len| buffer.slice(offset, read_len), 4)
+            .unwrap_or_default();
         StringIndex::from_hits(&hits, &self.sections)
     }
 
@@ -315,12 +308,9 @@ impl DisasmPanel {
         };
         self.section_size = section.size;
         let take = section.size.min(MAX_SECTION_BYTES) as usize;
-        self.bytes = Rc::new(
-            self.doc
-                .read(cx)
-                .buffer
-                .slice(section.offset, take),
-        );
+        self.bytes_truncated = section.size > MAX_SECTION_BYTES;
+        self.instructions_truncated = false;
+        self.bytes = Rc::new(self.doc.read(cx).buffer.slice(section.offset, take));
         self.selected_row = 0;
         self.graph_focus = None;
         self.graph_expanded.clear();
@@ -341,6 +331,7 @@ impl DisasmPanel {
         ) {
             Ok(listing) => {
                 let rows = listing.rows;
+                self.instructions_truncated = rows.len() >= MAX_INSTRUCTIONS;
                 let row_strings = rows
                     .iter()
                     .map(|row| self.string_index.for_instruction(&row.instruction).cloned())
@@ -392,15 +383,14 @@ impl DisasmPanel {
                         self.graph_focus = self
                             .rows
                             .get(self.selected_row)
-                            .and_then(|row| {
-                                model.function_at(row.instruction.address_u64())
-                            });
+                            .and_then(|row| model.function_at(row.instruction.address_u64()));
                         self.graph_expanded.clear();
                         if let Some(focus) = self.graph_focus {
                             self.graph_expanded.insert(focus);
                         }
                     }
-                    self.graph_expanded.retain(|id| model.function(*id).is_some());
+                    self.graph_expanded
+                        .retain(|id| model.function(*id).is_some());
                 } else {
                     self.graph_focus = None;
                     self.graph_expanded.clear();
@@ -410,6 +400,7 @@ impl DisasmPanel {
                 self.error = None;
             }
             Err(err) => {
+                self.instructions_truncated = false;
                 self.rows = Rc::new(Vec::new());
                 self.instructions = Rc::new(Vec::new());
                 self.dataflow = Rc::new(inst_analysis::DataFlow::default());
@@ -458,7 +449,11 @@ impl DisasmPanel {
                 .sections
                 .iter()
                 .position(|section| section.offset == offset && section.name == name)
-                .or_else(|| self.sections.iter().position(|section| section.offset == offset))
+                .or_else(|| {
+                    self.sections
+                        .iter()
+                        .position(|section| section.offset == offset)
+                })
         {
             self.selected_section = index;
             self.load_section(cx);
@@ -523,20 +518,16 @@ impl DisasmPanel {
             return None;
         }
         let options = self.options;
-        let id = self
-            .interpretations
-            .add_with_label(arch, range_start, &bytes, entry, options, None);
+        let id =
+            self.interpretations
+                .add_with_label(arch, range_start, &bytes, entry, options, None);
         self.activate_interpretation(id, cx);
         Some(id)
     }
 
     /// Load a saved interpretation, switching architecture and entry point
     /// while leaving all competing interpretations intact.
-    pub(crate) fn activate_interpretation(
-        &mut self,
-        id: u64,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn activate_interpretation(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
         let Some(interpretation) = self.interpretations.get(id).cloned() else {
             return false;
         };
@@ -565,7 +556,9 @@ impl DisasmPanel {
         };
         let section_base = base_of(&section);
         let offset_in_section = interpretation.range_start - section_base;
-        let skip = interpretation.entry.saturating_sub(interpretation.range_start);
+        let skip = interpretation
+            .entry
+            .saturating_sub(interpretation.range_start);
         let file_offset = section
             .offset
             .saturating_add(offset_in_section)
@@ -574,15 +567,12 @@ impl DisasmPanel {
             .range_len
             .saturating_sub(skip)
             .min(MAX_SECTION_BYTES) as usize;
-        let bytes =
-            self.doc
-                .read(cx)
-                .buffer
-                .slice(file_offset, take);
+        let bytes = self.doc.read(cx).buffer.slice(file_offset, take);
         self.arch = interpretation.arch;
         self.options = interpretation.options;
         self.address = interpretation.entry;
         self.section_size = interpretation.range_len;
+        self.bytes_truncated = interpretation.range_len > MAX_SECTION_BYTES;
         self.bytes = Rc::new(bytes);
         self.selected_row = 0;
         self.graph_focus = None;
@@ -606,11 +596,7 @@ impl DisasmPanel {
     }
 
     /// Cycle through saved interpretations (forward or backward).
-    pub(crate) fn cycle_interpretation(
-        &mut self,
-        next: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn cycle_interpretation(&mut self, next: bool, cx: &mut Context<Self>) {
         if self.interpretations.is_empty() {
             self.status = "No alternative interpretations yet".into();
             cx.notify();
@@ -633,13 +619,15 @@ impl DisasmPanel {
             .rows
             .get(self.selected_row)
             .map(|row| row.instruction.address_u64())
-            .or_else(|| self.sections.get(self.selected_section).map(|section| {
-                if section.address != 0 {
-                    section.address
-                } else {
-                    section.offset
-                }
-            }));
+            .or_else(|| {
+                self.sections.get(self.selected_section).map(|section| {
+                    if section.address != 0 {
+                        section.address
+                    } else {
+                        section.offset
+                    }
+                })
+            });
         let Some(entry) = entry else {
             return;
         };
@@ -721,11 +709,7 @@ impl DisasmPanel {
     }
 
     /// Apply a command chosen from the application menu.
-    pub(crate) fn apply_menu_action(
-        &mut self,
-        action: DisasmMenuAction,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn apply_menu_action(&mut self, action: DisasmMenuAction, cx: &mut Context<Self>) {
         match action {
             DisasmMenuAction::SelectSection(index) => self.set_section(index, cx),
             DisasmMenuAction::SelectArch(arch) => self.set_arch(arch, cx),
@@ -864,7 +848,12 @@ impl DisasmPanel {
         if self.rows.is_empty() {
             return None;
         }
-        snapshot_with_flow(&self.instructions, &self.dataflow, self.selected_row, filter)
+        snapshot_with_flow(
+            &self.instructions,
+            &self.dataflow,
+            self.selected_row,
+            filter,
+        )
     }
 
     /// Rows to highlight in the listing for the selected instruction's
@@ -884,7 +873,8 @@ impl DisasmPanel {
         let location = DocumentLocation::from_model_address(row.instruction.address);
         let source = self.selection_source;
         let mut state = SelectionState::default();
-        let range = SelectionRange::new(location.space, location.value, row.instruction.size as u64);
+        let range =
+            SelectionRange::new(location.space, location.value, row.instruction.size as u64);
         if range.len == 0 {
             state.select_point(location, source);
         } else {

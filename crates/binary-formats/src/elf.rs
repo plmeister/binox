@@ -1,8 +1,12 @@
 //! ELF section-table parser (32- and 64-bit, little- and big-endian).
 
-use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab, read_u16, read_u32, read_u64};
+use super::{
+    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab,
+    read_u16, read_u32, read_u64,
+};
 
 const SHF_EXECINSTR: u64 = 0x4;
+const SHF_COMPRESSED: u64 = 0x800;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 0x1;
 const MAX_SECTIONS: usize = 65_536;
@@ -29,8 +33,12 @@ pub fn parse_file(
     if head.len() < 16 {
         return Err("truncated ELF header".into());
     }
-    let class = *head.get(4).ok_or_else(|| "truncated ELF ident".to_string())?;
-    let data = *head.get(5).ok_or_else(|| "truncated ELF ident".to_string())?;
+    let class = *head
+        .get(4)
+        .ok_or_else(|| "truncated ELF ident".to_string())?;
+    let data = *head
+        .get(5)
+        .ok_or_else(|| "truncated ELF ident".to_string())?;
     let le = match data {
         1 => true,
         2 => false,
@@ -72,9 +80,7 @@ pub fn parse_file(
         )
     };
 
-    let segments = parse_program_headers(
-        len, read, is_64, le, phoff, phentsize, phnum,
-    )?;
+    let segments = parse_program_headers(len, read, is_64, le, phoff, phentsize, phnum)?;
     let header_size = if is_64 { 64u64 } else { 52u64 };
     let section_table_end = if shoff != 0 && shnum != 0 && shentsize != 0 {
         shoff.saturating_add((shentsize as u64).saturating_mul(shnum as u64))
@@ -92,12 +98,7 @@ pub fn parse_file(
         .min(len);
 
     if shoff == 0 || shnum == 0 || shentsize == 0 {
-        let sections = synthetic_segment_sections(
-            &segments,
-            len,
-            protected_header_end,
-            true,
-        );
+        let sections = synthetic_segment_sections(&segments, len, protected_header_end, true);
         return Ok(Some(BinaryInfo {
             format,
             sections,
@@ -143,27 +144,24 @@ pub fn parse_file(
     let mut sections: Vec<Section> = headers
         .iter()
         .filter(|header| header.kind != 0)
-        .map(|header| Section {
-            name: section_name(header, names.as_deref()),
-            offset: header.offset,
-            size: header.size,
-            address: header.address,
-            executable: header.flags & SHF_EXECINSTR != 0,
+        .map(|header| {
+            let nobits = header.kind == 8; // SHT_NOBITS
+            Section {
+                name: section_name(header, names.as_deref()),
+                offset: if nobits { 0 } else { header.offset },
+                size: header.size,
+                address: header.address,
+                executable: header.flags & SHF_EXECINSTR != 0,
+                nobits,
+            }
         })
         .collect();
     // If section metadata lacks executable code sections (some stripped or
     // hand-crafted ELFs), fall back to executable PT_LOAD segments so code
     // discovery still finds the code without decoding the ELF headers.
     if !sections.iter().any(|section| section.executable) {
-        let fallback = synthetic_segment_sections(
-            &segments,
-            len,
-            protected_header_end,
-            false,
-        );
-        let mut synthetic = fallback
-            .into_iter()
-            .filter(|section| section.executable);
+        let fallback = synthetic_segment_sections(&segments, len, protected_header_end, false);
+        let mut synthetic = fallback.into_iter().filter(|section| section.executable);
         sections.extend(synthetic.by_ref());
     }
     let machine = read_u16(&head, 0x12, le).unwrap_or(0);
@@ -176,34 +174,44 @@ pub fn parse_file(
         read,
         &mut symbols,
     );
-    parse_eh_frame(
-        &headers,
-        names.as_deref(),
-        is_64,
-        le,
-        read,
-        &mut symbols,
-    );
+    parse_eh_frame(&headers, names.as_deref(), is_64, le, read, &mut symbols);
     let endian = if le {
         gimli::RunTimeEndian::Little
     } else {
         gimli::RunTimeEndian::Big
     };
-    let mut debug_sections = Vec::new();
+    // DWARF sections, including GNU-compressed (SHF_COMPRESSED) debug info
+    // as shipped by distribution debug packages.
+    let mut loaded_debug = std::collections::BTreeMap::new();
     for header in &headers {
-        if header.size == 0 || header.kind == 8 {
+        if header.size == 0 || header.kind == 8 || header.kind == 0 {
             continue;
         }
-        let name = section_name(header, names.as_deref());
-        if dwarf::canonical_section_name(&name).is_some() {
-            debug_sections.push((name, header.offset, header.size));
+        let raw_name = section_name(header, names.as_deref());
+        let Some(name) = dwarf::canonical_section_name(&raw_name) else {
+            continue;
+        };
+        if header.size > dwarf::MAX_SECTION_BYTES {
+            continue;
         }
+        let raw = read(header.offset, header.size as usize);
+        if raw.is_empty() {
+            continue;
+        }
+        let data = if header.flags & SHF_COMPRESSED != 0 {
+            match dwarf::decompress_elf_section(&raw, is_64, le) {
+                Some(data) => data,
+                None => continue,
+            }
+        } else {
+            raw
+        };
+        loaded_debug.insert(name, data);
     }
-    let dwarf = if debug_sections.is_empty() {
+    let dwarf = if loaded_debug.is_empty() {
         None
     } else {
-        let loaded = dwarf::load_sections(&debug_sections, read);
-        let dwarf = dwarf::parse(&loaded, endian);
+        let dwarf = dwarf::parse(&loaded_debug, endian);
         if let Some(info) = dwarf.as_ref() {
             dwarf::apply_symbols(info, &mut symbols);
         }
@@ -353,6 +361,7 @@ fn synthetic_segment_sections(
             size,
             address,
             executable: segment.executable,
+            nobits: false,
         });
     }
     sections
@@ -378,17 +387,22 @@ fn parse_eh_frame(
     let mut ranges = Vec::new();
     let bases = gimli::BaseAddresses::default().set_eh_frame(header.address);
     if le {
-        collect_eh_frame_ranges(
-            &data,
-            gimli::LittleEndian,
-            is_64,
-            &bases,
-            &mut ranges,
-        );
+        collect_eh_frame_ranges(&data, gimli::LittleEndian, is_64, &bases, &mut ranges);
     } else {
         collect_eh_frame_ranges(&data, gimli::BigEndian, is_64, &bases, &mut ranges);
     }
-    let mut seen = std::collections::BTreeSet::new();
+    // Index existing symbols by address so large `.eh_frame` tables (tens of
+    // thousands of FDEs against tens of thousands of symbols) stay linear
+    // instead of turning into an O(FDE * symbols) scan.
+    let mut seen = std::collections::HashSet::new();
+    let mut first_function = std::collections::HashMap::new();
+    let mut any_symbol = std::collections::HashSet::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        any_symbol.insert(symbol.address);
+        if symbol.kind == SymbolKind::Function {
+            first_function.entry(symbol.address).or_insert(index);
+        }
+    }
     for (start, len) in ranges {
         if start == 0 || len == 0 || !seen.insert(start) {
             continue;
@@ -402,18 +416,18 @@ fn parse_eh_frame(
         if !in_code {
             continue;
         }
-        if let Some(symbol) = symbols
-            .iter_mut()
-            .find(|symbol| symbol.address == start && symbol.kind == SymbolKind::Function)
-        {
-            if symbol.size == 0 {
-                symbol.size = len;
+        if let Some(&index) = first_function.get(&start) {
+            if symbols[index].size == 0 {
+                symbols[index].size = len;
             }
             continue;
         }
-        if symbols.iter().any(|symbol| symbol.address == start) {
+        if any_symbol.contains(&start) {
             continue;
         }
+        let index = symbols.len();
+        any_symbol.insert(start);
+        first_function.insert(start, index);
         symbols.push(Symbol {
             name: format!("sub_{start:x}"),
             address: start,
@@ -439,9 +453,8 @@ fn collect_eh_frame_ranges<E: gimli::Endianity>(
             break;
         }
         if let CieOrFde::Fde(partial) = entry
-            && let Ok(fde) = partial.parse(|section, bases, offset| {
-                section.cie_from_offset(bases, offset)
-            })
+            && let Ok(fde) =
+                partial.parse(|section, bases, offset| section.cie_from_offset(bases, offset))
         {
             out.push((fde.initial_address(), fde.len()));
         }
@@ -483,7 +496,9 @@ fn parse_imports(
     read: &dyn Fn(u64, usize) -> Vec<u8>,
     symbols: &mut Vec<Symbol>,
 ) -> Vec<Import> {
-    let Some(dynsym_header) = headers.iter().find(|header| header.kind == 11 && header.size > 0)
+    let Some(dynsym_header) = headers
+        .iter()
+        .find(|header| header.kind == 11 && header.size > 0)
     else {
         return Vec::new();
     };
@@ -563,12 +578,14 @@ fn parse_imports(
         let data = read(header.offset, clamp_usize(header.size));
         for chunk in data.chunks_exact(entry_size) {
             let (offset, info) = if is_64 {
-                let (Ok(offset), Ok(info)) = (read_u64(chunk, 0, le), read_u64(chunk, 8, le)) else {
+                let (Ok(offset), Ok(info)) = (read_u64(chunk, 0, le), read_u64(chunk, 8, le))
+                else {
                     continue;
                 };
                 (offset, info)
             } else {
-                let (Ok(offset), Ok(info)) = (read_u32(chunk, 0, le), read_u32(chunk, 4, le)) else {
+                let (Ok(offset), Ok(info)) = (read_u32(chunk, 0, le), read_u32(chunk, 4, le))
+                else {
                     continue;
                 };
                 (offset as u64, info as u64)
@@ -616,13 +633,15 @@ fn parse_imports(
                 header.address != 0 && section_name(header, names) == wanted && header.size > 0
             })
         };
-        let plt = find(".plt.sec").map(|header| (header, 0u64, 16u64)).or_else(|| {
-            find(".plt").and_then(|header| match (is_64, machine) {
-                (true, 62) | (false, 3) => Some((header, 16, 16)),
-                (true, 183) => Some((header, 32, 16)),
-                _ => None,
-            })
-        });
+        let plt = find(".plt.sec")
+            .map(|header| (header, 0u64, 16u64))
+            .or_else(|| {
+                find(".plt").and_then(|header| match (is_64, machine) {
+                    (true, 62) | (false, 3) => Some((header, 16, 16)),
+                    (true, 183) => Some((header, 32, 16)),
+                    _ => None,
+                })
+            });
         if let Some((plt, first_offset, entry_size)) = plt {
             for (index, &import_index) in plt_indices.iter().enumerate() {
                 let delta = first_offset + index as u64 * entry_size;
@@ -641,6 +660,20 @@ fn parse_imports(
         }
     }
 
+    // Also resolve stubs by decoding the GOT slot their PLT jump targets.
+    // This catches `.plt.got` / `.plt.sec` entries that the positional
+    // relocation walk above cannot map (for example `free` in coreutils).
+    resolve_plt_stubs_by_slot(
+        headers,
+        names.as_deref(),
+        is_64,
+        le,
+        machine,
+        read,
+        &mut imports,
+        symbols,
+    );
+
     imports.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
@@ -649,6 +682,88 @@ fn parse_imports(
     });
     imports.dedup_by(|a, b| a.name == b.name && a.slot == b.slot && a.stub == b.stub);
     imports
+}
+
+/// Scan `.plt*` executable sections for `jmp *slot(%rip)` / `jmp *slot`
+/// stubs and match them to imports by GOT slot address.
+fn resolve_plt_stubs_by_slot(
+    headers: &[RawSection],
+    names: Option<&[u8]>,
+    is_64: bool,
+    le: bool,
+    machine: u16,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    imports: &mut [Import],
+    symbols: &mut Vec<Symbol>,
+) {
+    let x86_64 = is_64 && machine == 62;
+    let x86_32 = !is_64 && machine == 3;
+    if !x86_64 && !x86_32 {
+        return;
+    }
+    for header in headers {
+        if header.address == 0 || header.size == 0 || header.flags & SHF_EXECINSTR == 0 {
+            continue;
+        }
+        let sec_name = section_name(header, names);
+        if !sec_name.starts_with(".plt") {
+            continue;
+        }
+        let data = read(header.offset, clamp_usize(header.size));
+        let mut cursor = 0usize;
+        while cursor + 6 <= data.len() {
+            if data[cursor] != 0xff || data[cursor + 1] != 0x25 {
+                cursor += 1;
+                continue;
+            }
+            let (slot, mut stub) = if x86_64 {
+                let Ok(disp) = read_u32(&data, cursor + 2, le) else {
+                    cursor += 1;
+                    continue;
+                };
+                let next = header.address + cursor as u64 + 6;
+                (
+                    next.wrapping_add((disp as i32) as i64 as u64),
+                    header.address + cursor as u64,
+                )
+            } else {
+                let Ok(addr) = read_u32(&data, cursor + 2, le) else {
+                    cursor += 1;
+                    continue;
+                };
+                (addr as u64, header.address + cursor as u64)
+            };
+            // Prefer the start of the stub when it is prefixed by ENDBR64 or
+            // the BND jump prefix. Existing (.plt.sec) mappings keep their
+            // aligned entry address.
+            if cursor >= 4 && data[cursor - 4..cursor] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                stub -= 4;
+            } else if cursor >= 1 && data[cursor - 1] == 0xf2 {
+                stub -= 1;
+                if cursor >= 5 && data[cursor - 5..cursor - 1] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                    stub -= 4;
+                }
+            }
+            if let Some(import) = imports
+                .iter_mut()
+                .find(|import| import.slot == Some(slot) && import.stub.is_none())
+            {
+                import.stub = Some(stub);
+                if !symbols
+                    .iter()
+                    .any(|symbol| symbol.address == stub && symbol.name == import.name)
+                {
+                    symbols.push(Symbol {
+                        name: import.name.clone(),
+                        address: stub,
+                        size: 0,
+                        kind: SymbolKind::Function,
+                    });
+                }
+            }
+            cursor += 6;
+        }
+    }
 }
 
 fn parse_symbols(
@@ -680,10 +795,17 @@ fn parse_symbols(
                 let Ok(shndx) = read_u16(chunk, 6, le) else {
                     continue;
                 };
-                let (Ok(value), Ok(size)) = (read_u64(chunk, 8, le), read_u64(chunk, 16, le)) else {
+                let (Ok(value), Ok(size)) = (read_u64(chunk, 8, le), read_u64(chunk, 16, le))
+                else {
                     continue;
                 };
-                (read_u32(chunk, 0, le).unwrap_or(0), info, shndx, value, size)
+                (
+                    read_u32(chunk, 0, le).unwrap_or(0),
+                    info,
+                    shndx,
+                    value,
+                    size,
+                )
             } else {
                 let Some(info) = chunk.get(12).copied() else {
                     continue;
@@ -747,7 +869,9 @@ fn kind_priority(kind: SymbolKind) -> u8 {
 }
 
 fn clamp_usize(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX).min(64 * 1024 * 1024)
+    usize::try_from(value)
+        .unwrap_or(usize::MAX)
+        .min(64 * 1024 * 1024)
 }
 
 struct RawSection {
@@ -861,28 +985,8 @@ mod tests {
         write_symbol(&mut bytes, 1, 1, 0x12, 1, 0x1000, 8);
         write_symbol(&mut bytes, 2, 6, 0x12, 1, 0x1008, 8);
         write_symbol(&mut bytes, 3, 13, 0x11, 2, 0x2000, 16);
-        write_section(
-            &mut bytes,
-            4,
-            21,
-            2,
-            0,
-            0,
-            0xA0,
-            symtab_len,
-            3,
-        );
-        write_section(
-            &mut bytes,
-            5,
-            29,
-            3,
-            0,
-            0,
-            0x40,
-            names.len() as u64,
-            0,
-        );
+        write_section(&mut bytes, 4, 21, 2, 0, 0, 0xA0, symtab_len, 3);
+        write_section(&mut bytes, 5, 29, 3, 0, 0, 0x40, names.len() as u64, 0);
         bytes[0x60..0x64].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
         bytes
     }
@@ -909,12 +1013,114 @@ mod tests {
     }
 
     #[test]
+    fn marks_nobits_sections_and_clamps_their_offset() {
+        let mut bytes = elf64_fixture();
+        // Turn `.data` (section header index 2) into SHT_NOBITS.
+        let at = 0x100 + 2 * 64;
+        bytes[at + 4..at + 8].copy_from_slice(&8u32.to_le_bytes());
+        bytes[at + 24..at + 32].copy_from_slice(&0xDEADBEEFu64.to_le_bytes());
+        let info = BinaryInfo::parse(&bytes).unwrap().unwrap();
+        let data = info
+            .sections
+            .iter()
+            .find(|section| section.name == ".data")
+            .expect(".data section");
+        assert!(data.nobits);
+        assert_eq!(data.offset, 0);
+        let text = info
+            .sections
+            .iter()
+            .find(|section| section.name == ".text")
+            .expect(".text section");
+        assert!(!text.nobits);
+        assert_eq!(text.offset, 0x60);
+    }
+
+    #[test]
+    fn resolves_x86_64_plt_stubs_by_got_slot() {
+        let names = b"\0.plt\0";
+        let headers = vec![RawSection {
+            name_offset: 1,
+            kind: 1,
+            flags: SHF_EXECINSTR,
+            address: 0x1000,
+            offset: 0,
+            size: 16,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        }];
+        // Two `jmp *disp(%rip)` stubs (6 bytes each), padded.
+        let mut code = vec![0u8; 16];
+        // stub 0 at 0x1000 -> slot 0x2000: next=0x1006, disp=0xFFA
+        code[0..2].copy_from_slice(&[0xff, 0x25]);
+        code[2..6].copy_from_slice(&0xFFAu32.to_le_bytes());
+        // stub 1 at 0x1008 -> slot 0x2008: next=0x100E, disp=0xFFA
+        code[8..10].copy_from_slice(&[0xff, 0x25]);
+        code[10..14].copy_from_slice(&0xFFAu32.to_le_bytes());
+        let mut imports = vec![
+            Import {
+                name: "free".into(),
+                library: Some("libc.so.6".into()),
+                slot: Some(0x2000),
+                stub: None,
+                kind: SymbolKind::Function,
+            },
+            Import {
+                name: "malloc".into(),
+                library: Some("libc.so.6".into()),
+                slot: Some(0x2008),
+                stub: None,
+                kind: SymbolKind::Function,
+            },
+        ];
+        let mut symbols = Vec::new();
+        resolve_plt_stubs_by_slot(
+            &headers,
+            Some(names),
+            true,
+            true,
+            62,
+            &|offset, len| {
+                let start = offset as usize;
+                let end = (start + len).min(code.len());
+                if start < end {
+                    code[start..end].to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            &mut imports,
+            &mut symbols,
+        );
+        assert_eq!(imports[0].stub, Some(0x1000));
+        assert_eq!(imports[1].stub, Some(0x1008));
+        assert!(
+            symbols
+                .iter()
+                .any(|symbol| symbol.name == "free" && symbol.address == 0x1000)
+        );
+        assert!(
+            symbols
+                .iter()
+                .any(|symbol| symbol.name == "malloc" && symbol.address == 0x1008)
+        );
+    }
+
+    #[test]
     fn parses_elf64_symbols_from_symtab() {
         let info = BinaryInfo::parse(&elf64_fixture()).unwrap().unwrap();
         let summary: Vec<_> = info
             .symbols
             .iter()
-            .map(|symbol| (symbol.address, symbol.name.as_str(), symbol.kind, symbol.size))
+            .map(|symbol| {
+                (
+                    symbol.address,
+                    symbol.name.as_str(),
+                    symbol.kind,
+                    symbol.size,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -1134,7 +1340,10 @@ mod tests {
 
         let names = b"\0.text\0.plt\0.dynstr\0.dynsym\0.rela.plt\0.shstrtab\0";
         bytes[0x180..0x180 + names.len()].copy_from_slice(names);
-        bytes[0x60..0x70].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]);
+        bytes[0x60..0x70].copy_from_slice(&[
+            0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90,
+        ]);
         // .dynstr at 0xA0: \0puts\0exit\0
         let dynstr = b"\0puts\0exit\0";
         bytes[0xA0..0xA0 + dynstr.len()].copy_from_slice(dynstr);
@@ -1186,18 +1395,13 @@ mod tests {
 
     #[test]
     fn parses_elf_imports_and_plt_symbols() {
-        let info = BinaryInfo::parse(&elf64_imports_fixture()).unwrap().unwrap();
+        let info = BinaryInfo::parse(&elf64_imports_fixture())
+            .unwrap()
+            .unwrap();
         let imports: Vec<_> = info
             .imports
             .iter()
-            .map(|import| {
-                (
-                    import.name.as_str(),
-                    import.slot,
-                    import.stub,
-                    import.kind,
-                )
-            })
+            .map(|import| (import.name.as_str(), import.slot, import.stub, import.kind))
             .collect();
         assert_eq!(
             imports,
@@ -1207,14 +1411,10 @@ mod tests {
             ]
         );
         assert!(info.symbols.iter().any(|symbol| {
-            symbol.address == 0x1110
-                && symbol.name == "puts"
-                && symbol.kind == SymbolKind::Function
+            symbol.address == 0x1110 && symbol.name == "puts" && symbol.kind == SymbolKind::Function
         }));
         assert!(info.symbols.iter().any(|symbol| {
-            symbol.address == 0x1120
-                && symbol.name == "exit"
-                && symbol.kind == SymbolKind::Function
+            symbol.address == 0x1120 && symbol.name == "exit" && symbol.kind == SymbolKind::Function
         }));
     }
 }

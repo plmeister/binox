@@ -60,11 +60,7 @@ pub(super) fn analyze_rows(
                 .find(|f| address >= f.start && address <= f.end)
                 .map(|f| f.name.clone())
                 .filter(|name| !name.starts_with("sub_"))
-                .or_else(|| {
-                    source_map
-                        .function_name(address)
-                        .map(str::to_string)
-                })
+                .or_else(|| source_map.function_name(address).map(str::to_string))
                 .or_else(|| {
                     summary
                         .call_graph
@@ -84,4 +80,83 @@ pub(super) fn analyze_rows(
         .collect();
     let bins = density_heatmap(&instructions, base, base.saturating_add(len), 64);
     (overlays, bins)
+}
+
+impl DisasmPanel {
+    /// Build a summary for the selected function, or the first function whose
+    /// name/address matches `filter` when supplied.
+    pub(crate) fn function_summary(&self, filter: Option<&str>) -> Option<FunctionSummary> {
+        let model = self.graph_model.as_ref().as_ref()?;
+        let filter = filter.map(str::trim).filter(|value| !value.is_empty());
+        let mut filtered = false;
+        let selected_id = if let Some(raw) = filter {
+            filtered = true;
+            let lowered = raw.to_ascii_lowercase();
+            let numeric = crate::util::parse_offset(raw).ok();
+            model
+                .functions
+                .iter()
+                .find(|meta| {
+                    numeric.is_some_and(|value| {
+                        value == meta.start || (value >= meta.start && value <= meta.end)
+                    }) || meta.name.to_ascii_lowercase().contains(&lowered)
+                })
+                .map(|meta| meta.id)
+        } else {
+            self.selected_address()
+                .and_then(|address| model.function_at(address))
+        }
+        .or_else(|| {
+            if filtered {
+                None
+            } else {
+                model.functions.first().map(|meta| meta.id)
+            }
+        })?;
+        let meta = model.function(selected_id)?;
+        let to_ref = |id: u64| {
+            model.function(id).map(|meta| FunctionRef {
+                name: meta.name.clone(),
+                start: meta.start,
+                end: meta.end,
+            })
+        };
+        let callers = model
+            .callers_of(selected_id)
+            .iter()
+            .filter_map(|id| to_ref(*id))
+            .collect();
+        let callees = model
+            .callees_of(selected_id)
+            .iter()
+            .filter_map(|id| to_ref(*id))
+            .collect();
+        let mut strings: Vec<(u64, String)> = Vec::new();
+        for index in meta.rows.clone() {
+            if let Some(Some(string_ref)) = self.row_strings.get(index) {
+                if !strings.iter().any(|(address, value)| {
+                    *address == string_ref.address && value == &string_ref.value
+                }) {
+                    strings.push((string_ref.address, string_ref.value.clone()));
+                }
+            }
+        }
+        let (section_offset, section_name) =
+            self.selected_section_ref().unwrap_or((0, String::new()));
+        Some(FunctionSummary {
+            name: meta.name.clone(),
+            start: meta.start,
+            end: meta.end,
+            origin: meta.origin.as_str(),
+            confidence: meta.confidence,
+            instruction_count: meta.instruction_count,
+            block_count: meta.block_count,
+            callers,
+            callees,
+            strings,
+            section_offset,
+            section_name,
+            filtered,
+        })
+    }
 }

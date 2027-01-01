@@ -8,16 +8,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _, scroll::ScrollableElement as _,
+    Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_model::AppModel;
-use crate::disasm::DisasmOptions;
 use crate::buffer::DocumentBuffer;
+use crate::disasm::DisasmOptions;
 use crate::theme;
 use crate::util::{human_size, resolve_path};
 use crate::workspace_view::Workspace;
@@ -44,7 +46,9 @@ actions!(
         NewDisasmView,
         ToggleNavigator,
         OpenCursorData,
+        OpenFunctionSummary,
         OpenInstructionSearch,
+        OpenXrefs,
         OpenDependencies,
         OpenCompare,
         OpenStructures,
@@ -191,9 +195,7 @@ impl Binox {
         let id = self.app.update(cx, |app, _| app.allocate_id());
         let app = self.app.clone();
         let host = cx.entity().downgrade();
-        let ws = cx.new(|cx| {
-            Workspace::new(id, app, host, buffer, path, startup_tab, window, cx)
-        });
+        let ws = cx.new(|cx| Workspace::new(id, app, host, buffer, path, startup_tab, window, cx));
         self.workspaces.push(ws);
         self.app.update(cx, |app, cx| {
             app.set_active(id);
@@ -241,11 +243,7 @@ impl Binox {
     ) -> Option<u64> {
         if let Some(id) = self.app.read(cx).find_by_path(&path).map(|entry| entry.id) {
             self.activate_workspace(id, window, cx);
-            self.set_workspace_status(
-                id,
-                format!("Already open: {}", path.display()),
-                cx,
-            );
+            self.set_workspace_status(id, format!("Already open: {}", path.display()), cx);
             return Some(id);
         }
         match DocumentBuffer::open(&path) {
@@ -321,10 +319,7 @@ impl Binox {
                         let count = paths.len();
                         for path in paths {
                             if path.is_dir() {
-                                host.set_status(
-                                    format!("Skipped folder {}", path.display()),
-                                    cx,
-                                );
+                                host.set_status(format!("Skipped folder {}", path.display()), cx);
                             } else {
                                 host.open_resolved_path(path, window, cx);
                             }
@@ -344,12 +339,7 @@ impl Binox {
         .detach();
     }
 
-    pub fn activate_workspace(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn activate_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.app.read(cx).workspace(id).cloned() else {
             return;
         };
@@ -380,12 +370,7 @@ impl Binox {
         cx.notify();
     }
 
-    pub fn cycle_workspace(
-        &mut self,
-        delta: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn cycle_workspace(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
         let next = {
             let app = self.app.read(cx);
             let ids: Vec<u64> = app
@@ -410,12 +395,7 @@ impl Binox {
         }
     }
 
-    pub fn pop_out_workspace(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn pop_out_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.popouts.get(&id).copied() {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             return;
@@ -457,12 +437,7 @@ impl Binox {
         cx.notify();
     }
 
-    pub fn dock_workspace(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn dock_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.popouts.remove(&id) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -510,17 +485,11 @@ impl Binox {
         cx.notify();
     }
 
-    pub fn close_workspace(
-        &mut self,
-        id: u64,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn close_workspace(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.popouts.remove(&id) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
-        self.workspaces
-            .retain(|ws| ws.read(cx).id != id);
+        self.workspaces.retain(|ws| ws.read(cx).id != id);
         self.app.update(cx, |app, cx| {
             app.remove_workspace(id);
             cx.notify();
@@ -572,8 +541,7 @@ impl Binox {
     // ------------------------------------------------------------------
 
     fn on_new_doc(&mut self, _: &NewDoc, window: &mut Window, cx: &mut Context<Self>) {
-        let id =
-            self.create_workspace(DocumentBuffer::empty(), None, StartupTab::None, window, cx);
+        let id = self.create_workspace(DocumentBuffer::empty(), None, StartupTab::None, window, cx);
         self.set_workspace_status(id, "New untitled document", cx);
     }
 
@@ -714,6 +682,23 @@ impl Binox {
         }
     }
 
+    fn on_open_function_summary(
+        &mut self,
+        _: &OpenFunctionSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.active_workspace_entity(cx) {
+            ws.update(cx, |ws, cx| ws.open_function_summary_action(window, cx));
+        }
+    }
+
+    fn on_open_xrefs(&mut self, _: &OpenXrefs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.active_workspace_entity(cx) {
+            ws.update(cx, |ws, cx| ws.open_xrefs_action(window, cx));
+        }
+    }
+
     fn on_open_instruction_search(
         &mut self,
         _: &OpenInstructionSearch,
@@ -725,12 +710,7 @@ impl Binox {
         }
     }
 
-    fn on_open_compare(
-        &mut self,
-        _: &OpenCompare,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_open_compare(&mut self, _: &OpenCompare, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ws) = self.active_workspace_entity(cx) {
             ws.update(cx, |ws, cx| ws.open_compare_action(window, cx));
         }
@@ -816,11 +796,7 @@ impl Binox {
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(rgb(if selected {
-                                    theme::TEXT
-                                } else {
-                                    theme::MUTED
-                                }))
+                                .text_color(rgb(if selected { theme::TEXT } else { theme::MUTED }))
                                 .child(entry.name.clone()),
                         )
                         .when_some(entry.path.as_ref(), |el, path| {
@@ -914,11 +890,7 @@ impl Binox {
                                             window,
                                             cx,
                                         );
-                                        this.set_workspace_status(
-                                            id,
-                                            "New untitled document",
-                                            cx,
-                                        );
+                                        this.set_workspace_status(id, "New untitled document", cx);
                                     })),
                             )
                             .child(
@@ -933,14 +905,7 @@ impl Binox {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .p_1()
-                    .child(list),
-            )
+            .child(div().flex_1().min_h_0().w_full().p_1().child(list))
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1021,6 +986,8 @@ impl Render for Binox {
             .on_action(cx.listener(Self::on_toggle_navigator))
             .on_action(cx.listener(Self::on_open_cursor_data))
             .on_action(cx.listener(Self::on_open_structures))
+            .on_action(cx.listener(Self::on_open_function_summary))
+            .on_action(cx.listener(Self::on_open_xrefs))
             .on_action(cx.listener(Self::on_open_instruction_search))
             .on_action(cx.listener(Self::on_open_dependencies))
             .on_action(cx.listener(Self::on_open_compare))

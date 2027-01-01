@@ -8,10 +8,9 @@ use std::io::Read;
 
 use flate2::read::DeflateDecoder;
 
+use super::axml::{self, AndroidManifest};
 use super::dex::{self, DexInfo};
-use super::{
-    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, read_u16, read_u32,
-};
+use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, read_u16, read_u32};
 
 const ZIP_LOCAL_MAGIC: u32 = 0x0403_4B50;
 const ZIP_CENTRAL_MAGIC: u32 = 0x0201_4B50;
@@ -20,6 +19,7 @@ const MAX_APK_ENTRIES: usize = 100_000;
 const MAX_APK_MEMBERS: usize = 512;
 const MAX_DEX_ENTRY_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_DEX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_MANIFEST_UNCOMPRESSED: usize = 8 * 1024 * 1024;
 
 /// One central-directory entry in an APK archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub struct ApkDex {
 pub struct ApkInfo {
     pub entries: Vec<ApkEntry>,
     pub dexes: Vec<ApkDex>,
+    /// Parsed binary `AndroidManifest.xml`, when present and well-formed.
+    pub manifest: Option<AndroidManifest>,
 }
 
 impl ApkInfo {
@@ -178,8 +180,8 @@ pub fn parse_file(
         }
     }
 
-    let is_android = entries.iter().any(ApkEntry::is_manifest)
-        || entries.iter().any(ApkEntry::is_dex);
+    let is_android =
+        entries.iter().any(ApkEntry::is_manifest) || entries.iter().any(ApkEntry::is_dex);
     if !is_android {
         return Ok(None);
     }
@@ -205,8 +207,8 @@ pub fn parse_file(
         if total_dex > MAX_TOTAL_DEX_BYTES {
             return Err("APK/ZIP: embedded DEX payloads are too large".into());
         }
-        let mut parsed = dex::parse_dex(&raw)
-            .map_err(|err| format!("APK/ZIP: {}: {err}", entry.name))?;
+        let mut parsed =
+            dex::parse_dex(&raw).map_err(|err| format!("APK/ZIP: {}: {err}", entry.name))?;
         let outer_base = (entry.compression == 0)
             .then_some(entry.data_offset)
             .flatten();
@@ -229,6 +231,7 @@ pub fn parse_file(
                     size: method.code.len() as u64,
                     address: 0,
                     executable: true,
+                    nobits: false,
                 });
             }
         }
@@ -240,6 +243,15 @@ pub fn parse_file(
         });
     }
 
+    let manifest = entries
+        .iter()
+        .find(|entry| entry.is_manifest())
+        .and_then(|entry| {
+            extract_member(len, read, entry, MAX_MANIFEST_UNCOMPRESSED)
+                .ok()
+                .and_then(|raw| axml::parse(&raw).ok())
+        });
+
     let mut archive_sections: Vec<Section> = entries
         .iter()
         .filter(|entry| !entry.is_directory && entry.compressed_size > 0)
@@ -250,6 +262,7 @@ pub fn parse_file(
             size: entry.compressed_size,
             address: entry.local_header_offset,
             executable: false,
+            nobits: false,
         })
         .collect();
     for method_section in sections {
@@ -269,7 +282,11 @@ pub fn parse_file(
         clr: None,
         java: None,
         dex: None,
-        apk: Some(ApkInfo { entries, dexes }),
+        apk: Some(ApkInfo {
+            entries,
+            dexes,
+            manifest,
+        }),
         pdb: None,
         wasm: None,
         dwarf: None,
@@ -359,6 +376,17 @@ fn extract_member(
             entry.name
         )),
     }
+}
+
+/// Extract one APK entry as raw bytes (stored or DEFLATE), bounded by
+/// `max_uncompressed` to avoid decompression bombs.
+pub fn extract_entry(
+    len: u64,
+    read: &dyn Fn(u64, usize) -> Vec<u8>,
+    entry: &ApkEntry,
+    max_uncompressed: usize,
+) -> Result<Vec<u8>, String> {
+    extract_member(len, read, entry, max_uncompressed)
 }
 
 #[cfg(test)]
@@ -460,16 +488,60 @@ mod tests {
         assert_eq!(info.format, BinaryFormat::Apk);
         let apk_info = info.apk.as_ref().expect("apk info");
         assert_eq!(apk_info.entries.len(), 3);
-        assert!(apk_info.entry("AndroidManifest.xml").is_some_and(ApkEntry::is_manifest));
+        assert!(
+            apk_info
+                .entry("AndroidManifest.xml")
+                .is_some_and(ApkEntry::is_manifest)
+        );
         assert!(apk_info.entry("classes.dex").is_some_and(ApkEntry::is_dex));
         assert_eq!(apk_info.dexes.len(), 1);
         let dex_member = &apk_info.dexes[0];
         assert!(dex_member.stored);
         assert_eq!(dex_member.dex.methods.len(), 2);
         let base = dex_member.data_offset.expect("stored offset");
-        assert!(dex_member.dex.methods.iter().all(|method| method.code_offset > base));
+        assert!(
+            dex_member
+                .dex
+                .methods
+                .iter()
+                .all(|method| method.code_offset > base)
+        );
         assert_eq!(info.symbols.len(), 2);
         assert!(info.symbols.iter().all(|symbol| symbol.address > base));
+    }
+
+    #[test]
+    fn parses_manifest_and_extracts_entries() {
+        let manifest = crate::axml::tests::sample_manifest();
+        let apk = make_zip(&[
+            ("AndroidManifest.xml", &manifest, true),
+            ("assets/hello.txt", b"hello zip", true),
+            ("stored.bin", b"stored payload", false),
+        ]);
+        let info = super::parse_file(apk.len() as u64, &read_from(&apk))
+            .expect("parse")
+            .expect("apk");
+        let apk_info = info.apk.as_ref().expect("apk info");
+        let parsed = apk_info.manifest.as_ref().expect("manifest");
+        assert_eq!(parsed.package.as_deref(), Some("com.example.app"));
+        assert_eq!(parsed.version_code, Some(42));
+        assert_eq!(parsed.min_sdk, Some(21));
+        assert_eq!(parsed.target_sdk, Some(35));
+        assert_eq!(parsed.permissions, vec!["android.permission.INTERNET"]);
+        assert_eq!(parsed.activities, vec!["com.example.app.MainActivity"]);
+
+        let read = read_from(&apk);
+        let deflated = apk_info.entry("assets/hello.txt").expect("deflated");
+        assert_eq!(
+            super::extract_entry(apk.len() as u64, &read, deflated, 1024).unwrap(),
+            b"hello zip"
+        );
+        let stored = apk_info.entry("stored.bin").expect("stored");
+        assert_eq!(
+            super::extract_entry(apk.len() as u64, &read, stored, 1024).unwrap(),
+            b"stored payload"
+        );
+        assert!(super::extract_entry(apk.len() as u64, &read, deflated, 4).is_err());
     }
 
     #[test]
@@ -485,14 +557,21 @@ mod tests {
             .expect("apk");
         let apk_info = info.apk.expect("apk info");
         assert_eq!(apk_info.dexes.len(), 2);
-        assert!(apk_info.dexes.iter().all(|dex| !dex.stored && dex.data_offset.is_none()));
+        assert!(
+            apk_info
+                .dexes
+                .iter()
+                .all(|dex| !dex.stored && dex.data_offset.is_none())
+        );
         assert_eq!(apk_info.total_methods(), 4);
         assert!(info.symbols.is_empty());
 
         let zip = make_zip(&[("hello.txt", b"hi", false)]);
-        assert!(super::parse_file(zip.len() as u64, &read_from(&zip))
-            .expect("parse")
-            .is_none());
+        assert!(
+            super::parse_file(zip.len() as u64, &read_from(&zip))
+                .expect("parse")
+                .is_none()
+        );
     }
 
     #[test]

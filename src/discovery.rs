@@ -84,14 +84,7 @@ pub fn discover_with_options(
     max_instructions: usize,
     options: DisasmOptions,
 ) -> Option<DiscoveryResult> {
-    discover_with_options_and_user_functions(
-        arch,
-        info,
-        buffer,
-        max_instructions,
-        options,
-        &[],
-    )
+    discover_with_options_and_user_functions(arch, info, buffer, max_instructions, options, &[])
 }
 
 /// Like [`discover_with_options`], also seeding user-defined function
@@ -179,9 +172,7 @@ pub fn discover_with_options_and_user_functions(
         return None;
     }
 
-    let names: BTreeMap<u64, String> = info
-        .map(BinaryInfo::named_addresses)
-        .unwrap_or_default();
+    let names: BTreeMap<u64, String> = info.map(BinaryInfo::named_addresses).unwrap_or_default();
     let endian = match info.map(|info| info.little_endian) {
         Some(false) => Endian::Big,
         _ => Endian::Little,
@@ -225,26 +216,22 @@ pub fn discover_with_options_and_user_functions(
             .map(|(_, state)| *state)
             .unwrap_or(default_state)
     };
-    let decode = |address: u64,
-                  state: ExecutionState,
-                  it_state: Option<ItState>|
-     -> Option<Instruction> {
-        let range = ranges.iter().find(|range| range.contains(address))?;
-        let offset = range.offset.checked_add(address - range.start)?;
-        let take = (range.end - address).min(MAX_INSTRUCTION_BYTES) as usize;
-        let bytes = buffer.slice(offset, take);
-        if bytes.is_empty() {
-            return None;
-        }
-        let instruction =
-            disasm::decode_with_state(arch, &bytes, address, state, it_state, options)?;
-        if instruction.size == 0
-            || address.checked_add(instruction.size as u64)? > range.end
-        {
-            return None;
-        }
-        Some(instruction)
-    };
+    let decode =
+        |address: u64, state: ExecutionState, it_state: Option<ItState>| -> Option<Instruction> {
+            let range = ranges.iter().find(|range| range.contains(address))?;
+            let offset = range.offset.checked_add(address - range.start)?;
+            let take = (range.end - address).min(MAX_INSTRUCTION_BYTES) as usize;
+            let bytes = buffer.slice(offset, take);
+            if bytes.is_empty() {
+                return None;
+            }
+            let instruction =
+                disasm::decode_with_state(arch, &bytes, address, state, it_state, options)?;
+            if instruction.size == 0 || address.checked_add(instruction.size as u64)? > range.end {
+                return None;
+            }
+            Some(instruction)
+        };
     let read_memory = |address: u64, len: usize| -> Option<Vec<u8>> {
         if len == 0 || len > 64 {
             return None;
@@ -264,9 +251,9 @@ pub fn discover_with_options_and_user_functions(
         .into_iter()
         .flat_map(|(address, origins)| {
             let state = state_for_seed(address);
-            origins.into_iter().map(move |origin| {
-                DiscoverSeed::new(address, origin).with_execution_state(state)
-            })
+            origins
+                .into_iter()
+                .map(move |origin| DiscoverSeed::new(address, origin).with_execution_state(state))
         })
         .collect();
     Some(discover_functions_with_state(
@@ -336,7 +323,12 @@ mod tests {
         let result = discover(Arch::X86_64, None, &buffer, 1000).expect("discovery");
 
         let found: Vec<u64> = addresses(&result);
-        assert_eq!(found, vec![0x00, 0x03, 0x09, 0x10, 0x14, 0x17, 0x30, 0x35, 0x40, 0x45, 0x48, 0x4D]);
+        assert_eq!(
+            found,
+            vec![
+                0x00, 0x03, 0x09, 0x10, 0x14, 0x17, 0x30, 0x35, 0x40, 0x45, 0x48, 0x4D
+            ]
+        );
         assert!(!found.contains(&0x19), "padding decoded");
         assert!(!found.contains(&0x20), "table bytes decoded");
 
@@ -380,17 +372,20 @@ mod tests {
                 size: 1,
                 address: 0x401000,
                 executable: true,
+                nobits: false,
             }],
             image_base: 0,
             entry,
             little_endian: true,
             symbols: symbol
-                .map(|name| vec![crate::binary::Symbol {
-                    name: name.into(),
-                    address: 0x401000,
-                    size: 1,
-                    kind: SymbolKind::Function,
-                }])
+                .map(|name| {
+                    vec![crate::binary::Symbol {
+                        name: name.into(),
+                        address: 0x401000,
+                        size: 1,
+                        kind: SymbolKind::Function,
+                    }]
+                })
                 .unwrap_or_default(),
             imports: Vec::new(),
             clr: None,
@@ -410,15 +405,18 @@ mod tests {
         let buffer = buffer_with(&[0xC3]);
 
         let unstripped = binary_info_with_symbol(Some(0x401000), Some("main"));
-        let result =
-            discover(Arch::X86_64, Some(&unstripped), &buffer, 100).expect("unstripped");
+        let result = discover(Arch::X86_64, Some(&unstripped), &buffer, 100).expect("unstripped");
         assert_eq!(result.functions.len(), 1);
         let function = &result.functions[0];
         assert_eq!(function.name, "main");
         assert_eq!(function.origin, FunctionOrigin::Symbol);
         assert_eq!(function.confidence, 100);
         assert!(function.candidate_origins.contains(&FunctionOrigin::Symbol));
-        assert!(function.candidate_origins.contains(&FunctionOrigin::EntryPoint));
+        assert!(
+            function
+                .candidate_origins
+                .contains(&FunctionOrigin::EntryPoint)
+        );
 
         // Stripped: still has an entry point, so it is not a bare heuristic.
         let stripped_entry = binary_info_with_symbol(Some(0x401000), None);
@@ -460,9 +458,12 @@ mod tests {
         assert_eq!(result.functions[1].origin, FunctionOrigin::UserDefined);
         assert_eq!(result.functions[1].confidence, 100);
         assert!(result.roots.contains(&0x401002));
-        assert!(result.hints.origins.get(&0x401002).is_some_and(|origins| {
-            origins.contains(&FunctionOrigin::UserDefined)
-        }));
+        assert!(
+            result
+                .hints
+                .origins
+                .get(&0x401002)
+                .is_some_and(|origins| { origins.contains(&FunctionOrigin::UserDefined) })
+        );
     }
-
 }

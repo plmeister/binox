@@ -1,6 +1,9 @@
 //! PE/COFF section parser (PE32 and PE32+).
 
-use super::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, gopclntab, read_u16, read_u32, read_u64};
+use super::{
+    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, gopclntab, read_u16,
+    read_u32, read_u64,
+};
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -87,6 +90,7 @@ pub fn parse_file(
             size,
             address,
             executable,
+            nobits: false,
         });
     }
 
@@ -306,12 +310,8 @@ fn parse_import_thunks(
             if data[at] != 0xFF || data[at + 1] != 0x25 {
                 continue;
             }
-            let raw = u32::from_le_bytes([
-                data[at + 2],
-                data[at + 3],
-                data[at + 4],
-                data[at + 5],
-            ]) as u64;
+            let raw =
+                u32::from_le_bytes([data[at + 2], data[at + 3], data[at + 4], data[at + 5]]) as u64;
             let target = if is_64 {
                 let next = section.address + at as u64 + 6;
                 next.wrapping_add((raw as u32 as i32) as i64 as u64)
@@ -654,8 +654,26 @@ mod tests {
             bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
             bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
         };
-        write(&mut bytes, 0, b".text\0\0\0", 0x1000, 0x10, 0x10, 0x200, 0x6000_0020);
-        write(&mut bytes, 1, b".data\0\0\0", 0x2000, 0x10, 0x10, 0x210, 0xC000_0040);
+        write(
+            &mut bytes,
+            0,
+            b".text\0\0\0",
+            0x1000,
+            0x10,
+            0x10,
+            0x200,
+            0x6000_0020,
+        );
+        write(
+            &mut bytes,
+            1,
+            b".data\0\0\0",
+            0x2000,
+            0x10,
+            0x10,
+            0x210,
+            0xC000_0040,
+        );
         bytes[0x200..0x204].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
         bytes
     }
@@ -679,21 +697,16 @@ mod tests {
         bytes[optional + 96..optional + 100].copy_from_slice(&0x2000u32.to_le_bytes());
         bytes[optional + 100..optional + 104].copy_from_slice(&0x100u32.to_le_bytes());
         let table = optional + 0xE0;
-        let mut write_section = |index: usize,
-                                 name: &[u8],
-                                 va: u32,
-                                 vs: u32,
-                                 raw_size: u32,
-                                 ptr: u32,
-                                 flags: u32| {
-            let at = table + index * 40;
-            bytes[at..at + name.len()].copy_from_slice(name);
-            bytes[at + 8..at + 12].copy_from_slice(&vs.to_le_bytes());
-            bytes[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
-            bytes[at + 16..at + 20].copy_from_slice(&raw_size.to_le_bytes());
-            bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
-            bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
-        };
+        let mut write_section =
+            |index: usize, name: &[u8], va: u32, vs: u32, raw_size: u32, ptr: u32, flags: u32| {
+                let at = table + index * 40;
+                bytes[at..at + name.len()].copy_from_slice(name);
+                bytes[at + 8..at + 12].copy_from_slice(&vs.to_le_bytes());
+                bytes[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+                bytes[at + 16..at + 20].copy_from_slice(&raw_size.to_le_bytes());
+                bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
+                bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+            };
         write_section(0, b".text\0\0\0", 0x1000, 0x10, 0x10, 0x200, 0x6000_0020);
         write_section(1, b".edata\0\0", 0x2000, 0x100, 0x100, 0x220, 0x4000_0040);
         bytes[0x200..0x204].copy_from_slice(&[0x90, 0x90, 0xC3, 0x90]);
@@ -790,21 +803,16 @@ mod tests {
         bytes[dirs + 28..dirs + 32].copy_from_slice(&24u32.to_le_bytes());
 
         let table = optional + 0xE0;
-        let mut write_section = |index: usize,
-                                 name: &[u8],
-                                 va: u32,
-                                 vs: u32,
-                                 raw: u32,
-                                 ptr: u32,
-                                 flags: u32| {
-            let at = table + index * 40;
-            bytes[at..at + name.len()].copy_from_slice(name);
-            bytes[at + 8..at + 12].copy_from_slice(&vs.to_le_bytes());
-            bytes[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
-            bytes[at + 16..at + 20].copy_from_slice(&raw.to_le_bytes());
-            bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
-            bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
-        };
+        let mut write_section =
+            |index: usize, name: &[u8], va: u32, vs: u32, raw: u32, ptr: u32, flags: u32| {
+                let at = table + index * 40;
+                bytes[at..at + name.len()].copy_from_slice(name);
+                bytes[at + 8..at + 12].copy_from_slice(&vs.to_le_bytes());
+                bytes[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+                bytes[at + 16..at + 20].copy_from_slice(&raw.to_le_bytes());
+                bytes[at + 20..at + 24].copy_from_slice(&ptr.to_le_bytes());
+                bytes[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+            };
         write_section(0, b".text\0\0\0", 0x1000, 0x40, 0x40, 0x200, 0x6000_0020);
         write_section(1, b".idata\0\0", 0x2000, 0x100, 0x100, 0x280, 0xC000_0040);
         // x86 import thunk at RVA 0x1000: FF 25 abs32 -> [VA 0x402040] (IAT slot).

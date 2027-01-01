@@ -29,7 +29,12 @@ impl Console {
         let len = buffer.len();
         let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
         let info = match parsed {
-            Ok(info) => info,
+            Ok(mut info) => {
+                if let Some(info) = info.as_mut() {
+                    binary::attach_external_debug(info, self.path.as_deref());
+                }
+                info
+            }
             Err(err) => {
                 self.emit_fail("analyze", &format!("Could not parse binary: {err}"));
                 return;
@@ -125,13 +130,21 @@ impl Console {
                 names.insert(0u64, method.name.clone());
                 let title = format!("{} [RVA {:#x}]", method.name, method.rva);
                 let mut method_json = json_mode.then(|| {
-                    analysis_json(&title, 0, method.il.len(), &instructions, focus, &names, None, None, None)
+                    analysis_json(
+                        &title,
+                        0,
+                        method.il.len(),
+                        &instructions,
+                        focus,
+                        &names,
+                        None,
+                        None,
+                        None,
+                    )
                 });
-                if let Some(pdb) = embedded_pdb.or_else(|| {
-                    sibling_pdb
-                        .as_ref()
-                        .and_then(|(_, info)| info.pdb.as_ref())
-                }) {
+                if let Some(pdb) = embedded_pdb
+                    .or_else(|| sibling_pdb.as_ref().and_then(|(_, info)| info.pdb.as_ref()))
+                {
                     let rid = method.token & 0x00FF_FFFF;
                     if let Some(debug) = pdb.method_info(rid) {
                         if json_mode {
@@ -270,25 +283,40 @@ impl Console {
 
         // Android DEX / APK: decode each method's code_item instruction stream.
         if arch == disasm::Arch::Dex {
-            let dexes: Vec<(Option<String>, &binary::dex::DexInfo)> = if let Some(dex) =
-                info.as_ref().and_then(|info| info.dex.as_ref())
-            {
-                vec![(None, dex)]
-            } else if let Some(apk) = info.as_ref().and_then(|info| info.apk.as_ref()) {
-                apk.dexes
-                    .iter()
-                    .map(|member| (Some(member.name.clone()), &member.dex))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let dexes: Vec<(Option<String>, &binary::dex::DexInfo)> =
+                if let Some(dex) = info.as_ref().and_then(|info| info.dex.as_ref()) {
+                    vec![(None, dex)]
+                } else if let Some(apk) = info.as_ref().and_then(|info| info.apk.as_ref()) {
+                    apk.dexes
+                        .iter()
+                        .map(|member| (Some(member.name.clone()), &member.dex))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             if dexes.is_empty() {
                 self.emit_fail("analyze", "File is not a DEX or APK");
                 return;
             }
+            let started = std::time::Instant::now();
             let total_classes: usize = dexes.iter().map(|(_, dex)| dex.classes.len()).sum();
             let total_methods: usize = dexes.iter().map(|(_, dex)| dex.methods.len()).sum();
             let total_strings: usize = dexes.iter().map(|(_, dex)| dex.strings.len()).sum();
+            let filter_raw = args
+                .get(2)
+                .map(String::as_str)
+                .filter(|raw| parse_number(raw).is_none());
+            let filter = filter_raw.map(str::to_lowercase);
+            let dex_focus = filter.is_none().then_some(focus).flatten();
+            let mut matched_methods = 0usize;
+            let mut analyzed_methods = 0usize;
+            if filter_raw.is_some() && !json_mode {
+                println!(
+                    "== DEX filter: {filter_raw:?} ({} methods total across {} file(s)) ==",
+                    total_methods,
+                    dexes.len()
+                );
+            }
             if !json_mode {
                 for (name, dex) in &dexes {
                     match name {
@@ -310,9 +338,27 @@ impl Console {
             let mut methods_json = Vec::new();
             for (dex_name, dex) in &dexes {
                 for method in &dex.methods {
+                    if let Some(filter) = &filter {
+                        let haystack = format!(
+                            "{} {} {} {} {}",
+                            method.name,
+                            method.short_name,
+                            method.class_name,
+                            method.descriptor,
+                            dex_name.as_deref().unwrap_or("")
+                        )
+                        .to_lowercase();
+                        if !haystack.contains(filter) {
+                            continue;
+                        }
+                    }
+                    matched_methods += 1;
+                    // Skip non-code methods and filtered-out methods before
+                    // invoking the decoder so large APK method tables stay fast.
                     if !method.has_code() {
                         continue;
                     }
+                    analyzed_methods += 1;
                     let mut instructions = match disasm::disassemble_with_options(
                         disasm::Arch::Dex,
                         &method.code,
@@ -345,10 +391,9 @@ impl Console {
                     let mut names = BTreeMap::new();
                     names.insert(0u64, method.name.clone());
                     let title = match dex_name {
-                        Some(name) => format!(
-                            "{} [{} file {:#x}]",
-                            method.name, name, method.code_offset
-                        ),
+                        Some(name) => {
+                            format!("{} [{} file {:#x}]", method.name, name, method.code_offset)
+                        }
                         None => format!("{} [file {:#x}]", method.name, method.code_offset),
                     };
                     if json_mode {
@@ -357,7 +402,7 @@ impl Console {
                             0,
                             method.code.len(),
                             &instructions,
-                            focus,
+                            dex_focus,
                             &names,
                             None,
                             None,
@@ -379,7 +424,7 @@ impl Console {
                             0,
                             method.code.len(),
                             &instructions,
-                            focus,
+                            dex_focus,
                             &names,
                             None,
                             None,
@@ -388,6 +433,7 @@ impl Console {
                     }
                 }
             }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             if json_mode {
                 emit_json(json!({
                     "command": "analyze",
@@ -398,8 +444,16 @@ impl Console {
                     "classes": total_classes,
                     "method_count": total_methods,
                     "string_count": total_strings,
+                    "filter": filter_raw,
+                    "matched_methods": matched_methods,
+                    "analyzed_methods": analyzed_methods,
+                    "elapsed_ms": elapsed_ms,
                     "methods": methods_json,
                 }));
+            } else if filter_raw.is_some() {
+                println!(
+                    "analyze dalvik: {matched_methods} matched, {analyzed_methods} analyzed · {elapsed_ms} ms"
+                );
             }
             return;
         }
@@ -503,14 +557,16 @@ impl Console {
                         object.insert("code_size".into(), json!(code_size));
                         object.insert(
                             "locals".into(),
-                            json!(function
-                                .locals
-                                .iter()
-                                .map(|(count, value_type)| json!({
-                                    "count": count,
-                                    "type": value_type,
-                                }))
-                                .collect::<Vec<_>>()),
+                            json!(
+                                function
+                                    .locals
+                                    .iter()
+                                    .map(|(count, value_type)| json!({
+                                        "count": count,
+                                        "type": value_type,
+                                    }))
+                                    .collect::<Vec<_>>()
+                            ),
                         );
                     }
                     functions_json.push(value);
@@ -572,7 +628,24 @@ impl Console {
                 if executable.is_empty() {
                     vec![binary::raw_section(len)]
                 } else {
-                    executable
+                    if let Some(focus) = focus {
+                        let focused: Vec<_> = executable
+                            .iter()
+                            .filter(|section| {
+                                section.address != 0
+                                    && focus >= section.address
+                                    && focus < section.address.saturating_add(section.size)
+                            })
+                            .cloned()
+                            .collect();
+                        if !focused.is_empty() {
+                            focused
+                        } else {
+                            executable
+                        }
+                    } else {
+                        executable
+                    }
                 }
             }
             None => vec![binary::raw_section(len)],
@@ -610,6 +683,12 @@ impl Console {
                     result.jump_tables.len(),
                     result.roots.len(),
                 );
+                if result.truncated {
+                    println!(
+                        "WARNING: analysis truncated at {} instructions; output is incomplete (raise max instructions to see more)",
+                        max_instructions
+                    );
+                }
                 for table in &result.jump_tables {
                     let targets = table
                         .targets
@@ -622,7 +701,11 @@ impl Console {
                         table.table,
                         table.branch,
                         table.entry_size,
-                        if table.relative { "relative" } else { "absolute" },
+                        if table.relative {
+                            "relative"
+                        } else {
+                            "absolute"
+                        },
                     );
                 }
             }
@@ -653,7 +736,8 @@ impl Console {
                 && let Some(section_instructions) = section_instructions
                 && !section_instructions.is_empty()
             {
-                let in_section = |address: &u64| *address >= section_start && *address < section_end;
+                let in_section =
+                    |address: &u64| *address >= section_start && *address < section_end;
                 hints.starts = result
                     .hints
                     .starts
@@ -752,6 +836,8 @@ impl Console {
                     "instructions": result.instructions.len(),
                     "functions": result.functions.len(),
                     "roots": result.roots,
+                    "truncated": result.truncated,
+                    "max_instructions": max_instructions,
                     "jump_tables": result.jump_tables.iter().map(jump_table_json).collect::<Vec<_>>(),
                 }),
                 None => json!({
@@ -759,6 +845,8 @@ impl Console {
                     "instructions": 0,
                     "functions": 0,
                     "roots": Vec::<u64>::new(),
+                    "truncated": false,
+                    "max_instructions": max_instructions,
                     "jump_tables": Vec::<Value>::new(),
                 }),
             };
@@ -806,7 +894,12 @@ impl Console {
         let len = buffer.len();
         let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
         let info = match parsed {
-            Ok(info) => info,
+            Ok(mut info) => {
+                if let Some(info) = info.as_mut() {
+                    binary::attach_external_debug(info, self.path.as_deref());
+                }
+                info
+            }
             Err(err) => {
                 self.emit_fail("discover", &format!("Could not parse binary: {err}"));
                 return;
@@ -845,6 +938,8 @@ impl Console {
                 "function_count": result.functions.len(),
                 "jump_table_count": result.jump_tables.len(),
                 "roots": result.roots,
+                "truncated": result.truncated,
+                "max_instructions": max_instructions,
                 "functions": result.functions.iter().map(function_json).collect::<Vec<_>>(),
                 "jump_tables": result.jump_tables.iter().map(jump_table_json).collect::<Vec<_>>(),
             }));
@@ -861,6 +956,12 @@ impl Console {
             result.jump_tables.len(),
             result.roots.len(),
         );
+        if result.truncated {
+            println!(
+                "WARNING: discovery truncated at {} instructions; output is incomplete (raise max instructions to see more)",
+                max_instructions
+            );
+        }
         if !result.roots.is_empty() {
             let roots = result
                 .roots
@@ -906,7 +1007,11 @@ impl Console {
                     table.branch,
                     table.table,
                     table.entry_size,
-                    if table.relative { "relative" } else { "absolute" },
+                    if table.relative {
+                        "relative"
+                    } else {
+                        "absolute"
+                    },
                 );
             }
         }

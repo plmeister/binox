@@ -96,6 +96,8 @@ pub struct Section {
     pub address: u64,
     /// True for sections marked executable (code).
     pub executable: bool,
+    /// True for zero-filled sections with no file-backed contents (ELF SHT_NOBITS).
+    pub nobits: bool,
 }
 
 impl Section {
@@ -116,6 +118,7 @@ pub fn raw_section(len: u64) -> Section {
         size: len,
         address: 0,
         executable: true,
+        nobits: false,
     }
 }
 

@@ -70,6 +70,48 @@ impl SectionComparison {
     }
 }
 
+/// Semantic changes between two parsed binaries: named functions, imports
+/// and strings rather than raw file offsets and sections.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SemanticComparison {
+    pub functions_added: Vec<String>,
+    pub functions_removed: Vec<String>,
+    pub functions_changed: Vec<String>,
+    pub imports_added: Vec<String>,
+    pub imports_removed: Vec<String>,
+    pub strings_added: usize,
+    pub strings_removed: usize,
+    pub string_samples_added: Vec<String>,
+    pub string_samples_removed: Vec<String>,
+}
+
+impl SemanticComparison {
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.functions_added.is_empty()
+            && self.functions_removed.is_empty()
+            && self.functions_changed.is_empty()
+            && self.imports_added.is_empty()
+            && self.imports_removed.is_empty()
+            && self.strings_added == 0
+            && self.strings_removed == 0
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "functions_added": self.functions_added,
+            "functions_removed": self.functions_removed,
+            "functions_changed": self.functions_changed,
+            "imports_added": self.imports_added,
+            "imports_removed": self.imports_removed,
+            "strings_added": self.strings_added,
+            "strings_removed": self.strings_removed,
+            "string_samples_added": self.string_samples_added,
+            "string_samples_removed": self.string_samples_removed,
+        })
+    }
+}
+
 /// Complete comparison between two binaries or raw byte ranges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinaryComparison {
@@ -80,6 +122,8 @@ pub struct BinaryComparison {
     /// Overall changed byte ranges in file-offset coordinates.
     pub changes: Vec<ByteChange>,
     pub sections: Vec<SectionComparison>,
+    /// Present when at least one side parsed as a supported binary.
+    pub semantic: Option<SemanticComparison>,
 }
 
 impl BinaryComparison {
@@ -125,6 +169,7 @@ impl BinaryComparison {
             },
             "changes": self.changes.iter().map(change_json).collect::<Vec<_>>(),
             "sections": self.sections.iter().map(SectionComparison::to_json).collect::<Vec<_>>(),
+            "semantic": self.semantic.as_ref().map(SemanticComparison::to_json),
         })
     }
 }
@@ -185,19 +230,27 @@ pub fn compare_bytes(
         let first_slice = slice_for(first, first_section.offset, first_section.size);
         let (changes, status) = match second_section {
             Some(second_section) => {
-                let second_slice = slice_for(second, second_section.offset, second_section.size);
-                let changes = diff_bytes(
-                    first_section.offset,
-                    first_slice,
-                    second_section.offset,
-                    second_slice,
-                );
-                let status = if changes.is_empty() {
-                    SectionStatus::Identical
+                if first_section.nobits || second_section.nobits {
+                    // Zero-filled sections share no file-backed content; their
+                    // metadata is compared elsewhere and they never produce
+                    // bogus content changes.
+                    (Vec::new(), SectionStatus::Identical)
                 } else {
-                    SectionStatus::Modified
-                };
-                (changes, status)
+                    let second_slice =
+                        slice_for(second, second_section.offset, second_section.size);
+                    let changes = diff_bytes(
+                        first_section.offset,
+                        first_slice,
+                        second_section.offset,
+                        second_slice,
+                    );
+                    let status = if changes.is_empty() {
+                        SectionStatus::Identical
+                    } else {
+                        SectionStatus::Modified
+                    };
+                    (changes, status)
+                }
             }
             None => (Vec::new(), SectionStatus::Removed),
         };
@@ -234,6 +287,12 @@ pub fn compare_bytes(
         });
     }
 
+    let semantic = if first_info.is_some() || second_info.is_some() {
+        Some(compare_semantics(first, first_info, second, second_info))
+    } else {
+        None
+    };
+
     BinaryComparison {
         first_label: first_label.to_string(),
         first_len: first.len() as u64,
@@ -241,6 +300,7 @@ pub fn compare_bytes(
         second_len: second.len() as u64,
         changes,
         sections,
+        semantic,
     }
 }
 
@@ -249,10 +309,139 @@ fn sections_for(info: Option<&BinaryInfo>, len: u64) -> Vec<Section> {
         Some(info) if !info.sections.is_empty() => info
             .sections
             .iter()
-            .filter(|section| section.size > 0)
+            .filter(|section| section.size > 0 && !section.nobits)
             .cloned()
             .collect(),
         _ => vec![raw_section(len)],
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FunctionFingerprint {
+    size: u64,
+    hash: u64,
+}
+
+fn function_fingerprints(
+    info: Option<&BinaryInfo>,
+    bytes: &[u8],
+) -> BTreeMap<String, FunctionFingerprint> {
+    let Some(info) = info else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for symbol in &info.symbols {
+        if symbol.kind != crate::binary::SymbolKind::Function {
+            continue;
+        }
+        let name = symbol.display_name().to_string();
+        if name.is_empty() || symbol.name.starts_with("sub_") {
+            continue;
+        }
+        let mut hash = 0u64;
+        if symbol.size > 0
+            && let Some(offset) = info.address_to_offset(symbol.address)
+        {
+            let start = offset as usize;
+            let end = start
+                .saturating_add(symbol.size.min(8 * 1024 * 1024) as usize)
+                .min(bytes.len());
+            if start < end {
+                hash = fnv1a(&bytes[start..end]);
+            }
+        }
+        map.entry(name).or_insert(FunctionFingerprint {
+            size: symbol.size,
+            hash,
+        });
+    }
+    map
+}
+
+fn import_keys(info: Option<&BinaryInfo>) -> std::collections::BTreeSet<String> {
+    let Some(info) = info else {
+        return std::collections::BTreeSet::new();
+    };
+    info.imports
+        .iter()
+        .map(|import| {
+            let name = import.display_name().to_string();
+            match import.library.as_deref() {
+                Some(lib) if !lib.is_empty() => format!("{lib}!{name}"),
+                _ => name,
+            }
+        })
+        .collect()
+}
+
+fn string_values(bytes: &[u8]) -> std::collections::BTreeSet<String> {
+    let len = bytes.len() as u64;
+    let hits = crate::strings::scan(
+        len,
+        &|offset, read_len| {
+            let start = offset as usize;
+            if start >= bytes.len() {
+                return Vec::new();
+            }
+            let end = start.saturating_add(read_len).min(bytes.len());
+            bytes[start..end].to_vec()
+        },
+        4,
+    )
+    .unwrap_or_default();
+    hits.into_iter().map(|hit| hit.value).collect()
+}
+
+fn compare_semantics(
+    first_bytes: &[u8],
+    first_info: Option<&BinaryInfo>,
+    second_bytes: &[u8],
+    second_info: Option<&BinaryInfo>,
+) -> SemanticComparison {
+    let first_functions = function_fingerprints(first_info, first_bytes);
+    let second_functions = function_fingerprints(second_info, second_bytes);
+    let mut functions_added = Vec::new();
+    let mut functions_removed = Vec::new();
+    let mut functions_changed = Vec::new();
+    for (name, second) in &second_functions {
+        match first_functions.get(name) {
+            None => functions_added.push(name.clone()),
+            Some(first) if first != second => functions_changed.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    for name in first_functions.keys() {
+        if !second_functions.contains_key(name) {
+            functions_removed.push(name.clone());
+        }
+    }
+    let first_imports = import_keys(first_info);
+    let second_imports = import_keys(second_info);
+    let imports_added = second_imports.difference(&first_imports).cloned().collect();
+    let imports_removed = first_imports.difference(&second_imports).cloned().collect();
+    let first_strings = string_values(first_bytes);
+    let second_strings = string_values(second_bytes);
+    let added: Vec<String> = second_strings.difference(&first_strings).cloned().collect();
+    let removed: Vec<String> = first_strings.difference(&second_strings).cloned().collect();
+    SemanticComparison {
+        functions_added,
+        functions_removed,
+        functions_changed,
+        imports_added,
+        imports_removed,
+        strings_added: added.len(),
+        strings_removed: removed.len(),
+        string_samples_added: added.into_iter().take(64).collect(),
+        string_samples_removed: removed.into_iter().take(64).collect(),
     }
 }
 
@@ -309,8 +498,24 @@ pub fn summary_line(comparison: &BinaryComparison) -> String {
         .iter()
         .filter(|section| section.status == SectionStatus::Removed)
         .count();
+    let semantic = comparison
+        .semantic
+        .as_ref()
+        .map(|semantic| {
+            format!(
+                "; functions +{} -{} ~{}; imports +{} -{}; strings +{} -{}",
+                semantic.functions_added.len(),
+                semantic.functions_removed.len(),
+                semantic.functions_changed.len(),
+                semantic.imports_added.len(),
+                semantic.imports_removed.len(),
+                semantic.strings_added,
+                semantic.strings_removed,
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{} changed range(s); {} section(s): {} modified, {} added, {} removed; sizes {} -> {} bytes",
+        "{} changed range(s); {} section(s): {} modified, {} added, {} removed; sizes {} -> {} bytes{semantic}",
         comparison.changes.len(),
         comparison.sections.len(),
         modified,
@@ -348,7 +553,7 @@ pub fn change_label(change: &ByteChange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryFormat;
+    use crate::binary::{BinaryFormat, Import, Symbol, SymbolKind};
 
     fn info_with_sections(sections: Vec<Section>) -> BinaryInfo {
         BinaryInfo {
@@ -377,6 +582,7 @@ mod tests {
             size,
             address: 0x400000 + offset,
             executable,
+            nobits: false,
         }
     }
 
@@ -468,6 +674,96 @@ mod tests {
         assert_eq!(deleted.changes[0].kind, ByteChangeKind::Delete);
         assert_eq!(deleted.changes[0].second_len, 0);
         assert_eq!(deleted.translate_offset(14, true), Some(6));
+    }
+
+    #[test]
+    fn nobits_sections_are_skipped_for_content_comparison() {
+        let mut first_info = info_with_sections(vec![
+            section(".text", 0, 16, true),
+            Section {
+                name: ".bss".into(),
+                offset: 0,
+                size: 64,
+                address: 0x402000,
+                executable: false,
+                nobits: true,
+            },
+        ]);
+        first_info.sections[1].offset = 0;
+        let mut second_info = first_info.clone();
+        second_info.sections[1].size = 128;
+        let bytes = vec![0u8; 32];
+        let comparison = compare_bytes(
+            "a",
+            &bytes,
+            Some(&first_info),
+            "b",
+            &bytes,
+            Some(&second_info),
+        );
+        assert!(comparison.semantic.as_ref().unwrap().is_empty());
+        assert!(
+            comparison
+                .sections
+                .iter()
+                .all(|section| section.name != ".bss")
+        );
+    }
+
+    #[test]
+    fn semantic_comparison_reports_functions_imports_and_strings() {
+        let mut first_bytes = vec![0u8; 64];
+        first_bytes[0..4].copy_from_slice(&[0x90, 0x90, 0xC3, 0x00]);
+        first_bytes[16..22].copy_from_slice(b"hello\0");
+        let mut second_bytes = first_bytes.clone();
+        second_bytes[0..4].copy_from_slice(&[0xCC, 0xCC, 0xC3, 0x00]);
+        second_bytes[16..22].copy_from_slice(b"world\0");
+
+        let mut first_info = info_with_sections(vec![section(".text", 0, 32, true)]);
+        first_info.symbols = vec![Symbol {
+            name: "main".into(),
+            address: 0x400000,
+            size: 4,
+            kind: SymbolKind::Function,
+        }];
+        first_info.imports = vec![Import {
+            name: "puts".into(),
+            library: Some("libc.so.6".into()),
+            slot: None,
+            stub: None,
+            kind: SymbolKind::Function,
+        }];
+        let mut second_info = first_info.clone();
+        second_info.symbols.push(Symbol {
+            name: "added".into(),
+            address: 0x400010,
+            size: 4,
+            kind: SymbolKind::Function,
+        });
+        second_info.imports = vec![Import {
+            name: "printf".into(),
+            library: Some("libc.so.6".into()),
+            slot: None,
+            stub: None,
+            kind: SymbolKind::Function,
+        }];
+
+        let comparison = compare_bytes(
+            "old",
+            &first_bytes,
+            Some(&first_info),
+            "new",
+            &second_bytes,
+            Some(&second_info),
+        );
+        let semantic = comparison.semantic.expect("semantic");
+        assert_eq!(semantic.functions_added, vec!["added".to_string()]);
+        assert_eq!(semantic.functions_changed, vec!["main".to_string()]);
+        assert!(semantic.functions_removed.is_empty());
+        assert_eq!(semantic.imports_added, vec!["libc.so.6!printf".to_string()]);
+        assert_eq!(semantic.imports_removed, vec!["libc.so.6!puts".to_string()]);
+        assert!(semantic.strings_added >= 1, "{semantic:?}");
+        assert!(semantic.strings_removed >= 1, "{semantic:?}");
     }
 
     #[test]

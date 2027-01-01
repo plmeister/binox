@@ -6,7 +6,10 @@ impl Console {
             [raw] => (false, raw.as_str()),
             [mode, raw] if mode == "clear" || mode == "remove" => (true, raw.as_str()),
             _ => {
-                self.emit_fail("function", "Usage: function <address> | function clear <address>");
+                self.emit_fail(
+                    "function",
+                    "Usage: function <address> | function clear <address>",
+                );
                 return;
             }
         };
@@ -49,11 +52,10 @@ impl Console {
         };
         let len = buffer.len();
         let info = self.parse_info().ok().flatten();
-        let (sections, _) = crate::instruction_search::collect_sections(
-            info.as_ref(),
-            len,
-            |offset, read_len| buffer.slice(offset, read_len),
-        );
+        let (sections, _) =
+            crate::instruction_search::collect_sections(info.as_ref(), len, |offset, read_len| {
+                buffer.slice(offset, read_len)
+            });
         let mut found = None;
         for section in &sections {
             let Ok(instructions) = disasm::disassemble_with_options(
@@ -69,11 +71,8 @@ impl Console {
                 .iter()
                 .position(|insn| insn.address_u64() == address)
             {
-                let snapshot = crate::dependencies::snapshot_for_instruction(
-                    &instructions,
-                    index,
-                    filter,
-                );
+                let snapshot =
+                    crate::dependencies::snapshot_for_instruction(&instructions, index, filter);
                 if let Some(snapshot) = snapshot {
                     found = Some((section.name.clone(), snapshot));
                     break;
@@ -173,7 +172,12 @@ impl Console {
             .unwrap_or_else(|| "current buffer".to_string());
         let second_label = other_path.display().to_string();
         let first_info = self.parse_info().ok().flatten();
-        let second_info = crate::compare::parse_buffer_info(&other_buffer).ok().flatten();
+        let mut second_info = crate::compare::parse_buffer_info(&other_buffer)
+            .ok()
+            .flatten();
+        if let Some(info) = second_info.as_mut() {
+            crate::binary::attach_external_debug(info, Some(other_path.as_path()));
+        }
         let comparison = crate::compare::compare_buffers(
             &first_label,
             buffer,
@@ -206,6 +210,39 @@ impl Console {
         for change in &comparison.changes {
             println!("  {}", crate::compare::change_label(change));
         }
+        if let Some(semantic) = &comparison.semantic {
+            println!(
+                "semantic: functions +{} -{} ~{}; imports +{} -{}; strings +{} -{}",
+                semantic.functions_added.len(),
+                semantic.functions_removed.len(),
+                semantic.functions_changed.len(),
+                semantic.imports_added.len(),
+                semantic.imports_removed.len(),
+                semantic.strings_added,
+                semantic.strings_removed,
+            );
+            for name in semantic.functions_added.iter().take(24) {
+                println!("  function added   {name}");
+            }
+            for name in semantic.functions_removed.iter().take(24) {
+                println!("  function removed {name}");
+            }
+            for name in semantic.functions_changed.iter().take(24) {
+                println!("  function changed {name}");
+            }
+            for name in semantic.imports_added.iter().take(24) {
+                println!("  import added     {name}");
+            }
+            for name in semantic.imports_removed.iter().take(24) {
+                println!("  import removed   {name}");
+            }
+            for value in semantic.string_samples_added.iter().take(8) {
+                println!("  string added     {value:?}");
+            }
+            for value in semantic.string_samples_removed.iter().take(8) {
+                println!("  string removed   {value:?}");
+            }
+        }
     }
 
     pub(super) fn project_command(&self) {
@@ -227,13 +264,14 @@ impl Console {
             if let Some(object) = value.as_object_mut() {
                 object.insert("command".into(), json!("project"));
                 object.insert("ok".into(), json!(true));
-                object.insert(
-                    "path".into(),
-                    json!(path.display().to_string()),
-                );
+                object.insert("path".into(), json!(path.display().to_string()));
                 object.insert(
                     "sidecar".into(),
-                    json!(crate::annotations::Annotations::sidecar_path(path).display().to_string()),
+                    json!(
+                        crate::annotations::Annotations::sidecar_path(path)
+                            .display()
+                            .to_string()
+                    ),
                 );
                 object.insert("status".into(), json!(status.label()));
                 object.insert("counts".into(), counts);
@@ -256,7 +294,11 @@ impl Console {
                 annotations.function_count(),
                 annotations.structure_count(),
                 annotations.interpretation_count(),
-                if status.applied() { "" } else { " (not applied)" }
+                if status.applied() {
+                    ""
+                } else {
+                    " (not applied)"
+                }
             );
         }
     }

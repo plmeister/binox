@@ -13,19 +13,18 @@ fn insn(
     mnemonic: &str,
     control_flow: ControlFlow,
 ) -> Instruction {
-    Instruction::new(
-        Address::Virtual(address),
-        size,
-        set,
-        mnemonic,
-        0,
-    )
-    .with_control_flow(control_flow)
+    Instruction::new(Address::Virtual(address), size, set, mnemonic, 0)
+        .with_control_flow(control_flow)
 }
 
 fn reg(name: &str, index: u16, width: u16) -> Register {
-    Register::new(InstructionSet::X86_64, RegisterClass::GeneralPurpose, index, width)
-        .named(name)
+    Register::new(
+        InstructionSet::X86_64,
+        RegisterClass::GeneralPurpose,
+        index,
+        width,
+    )
+    .named(name)
 }
 
 fn x86_reg_operand(reg: Register, access: OperandAccess) -> OperandEntry {
@@ -56,23 +55,38 @@ fn follows_calls_and_skips_unreachable_data() {
     );
     code.insert(
         0x1005,
-        insn(0x1005, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x1005,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
     // Unreachable bytes between functions must not be decoded.
     code.insert(
         0x1800,
-        insn(0x1800, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x1800,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
     code.insert(
         0x2000,
-        insn(0x2000, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x2000,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
     let decode = |address: u64| code.get(&address).cloned();
     let read_memory = |_: u64, _: usize| None;
-    let names = BTreeMap::from([
-        (0x1000, "main".to_string()),
-        (0x2000, "callee".to_string()),
-    ]);
+    let names = BTreeMap::from([(0x1000, "main".to_string()), (0x2000, "callee".to_string())]);
     let result = discover_functions(&[0x1000, 0x2000], &names, decode, read_memory, 100);
     let addresses: Vec<u64> = result
         .instructions
@@ -98,7 +112,9 @@ fn resolves_relative_jump_table_and_keeps_cases_in_function() {
         ControlFlow::Sequential,
     )
     .with_flags(InstructionFlags::SET_FLAGS);
-    compare.operands.push(x86_reg_operand(edi, OperandAccess::READ));
+    compare
+        .operands
+        .push(x86_reg_operand(edi, OperandAccess::READ));
     compare.operands.push(x86_immediate(1, 32));
     code.insert(0x1000, compare);
     code.insert(
@@ -129,7 +145,8 @@ fn resolves_relative_jump_table_and_keeps_cases_in_function() {
         "lea",
         ControlFlow::Sequential,
     );
-    lea.operands.push(x86_reg_operand(rdx.clone(), OperandAccess::WRITE));
+    lea.operands
+        .push(x86_reg_operand(rdx.clone(), OperandAccess::WRITE));
     lea.operands.push(OperandEntry::explicit(
         Operand::Memory(
             Memory::new(AddressingMode::PcRelative)
@@ -148,7 +165,8 @@ fn resolves_relative_jump_table_and_keeps_cases_in_function() {
         "movsxd",
         ControlFlow::Sequential,
     );
-    load.operands.push(x86_reg_operand(rax.clone(), OperandAccess::WRITE));
+    load.operands
+        .push(x86_reg_operand(rax.clone(), OperandAccess::WRITE));
     load.operands.push(OperandEntry::explicit(
         Operand::Memory(
             Memory::new(AddressingMode::ScaledIndex)
@@ -183,15 +201,33 @@ fn resolves_relative_jump_table_and_keeps_cases_in_function() {
     code.insert(0x1013, jump);
     code.insert(
         0x1100,
-        insn(0x1100, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x1100,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
     code.insert(
         0x3000,
-        insn(0x3000, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x3000,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
     code.insert(
         0x3010,
-        insn(0x3010, 1, InstructionSet::X86_64, "ret", ControlFlow::Return),
+        insn(
+            0x3010,
+            1,
+            InstructionSet::X86_64,
+            "ret",
+            ControlFlow::Return,
+        ),
     );
 
     let decode = |address: u64| code.get(&address).cloned();
@@ -223,6 +259,29 @@ fn resolves_relative_jump_table_and_keeps_cases_in_function() {
     assert_eq!(result.functions.len(), 1);
     assert_eq!(result.functions[0].name, "dispatch");
     assert_eq!(result.functions[0].start, 0x1000);
+}
+
+#[test]
+fn reports_truncation_when_instruction_budget_is_hit() {
+    let mut code = BTreeMap::new();
+    for index in 0..5u64 {
+        let address = 0x1000 + index;
+        code.insert(
+            address,
+            insn(
+                address,
+                1,
+                InstructionSet::X86_64,
+                "nop",
+                ControlFlow::Sequential,
+            ),
+        );
+    }
+    let decode = |address: u64| code.get(&address).cloned();
+    let read_memory = |_: u64, _: usize| None;
+    let result = discover_functions(&[0x1000], &BTreeMap::new(), decode, read_memory, 3);
+    assert!(result.truncated);
+    assert_eq!(result.instructions.len(), 3);
 }
 
 #[test]
@@ -274,14 +333,8 @@ fn conflicting_seed_origins_are_preserved_and_user_boundary_wins() {
         DiscoverSeed::new(0x2000, FunctionOrigin::EntryPoint),
         DiscoverSeed::new(0x2000, FunctionOrigin::UserDefined),
     ];
-    let result = discover_functions_with_seeds(
-        &seeds,
-        &names,
-        decode,
-        read_memory,
-        Endian::Little,
-        100,
-    );
+    let result =
+        discover_functions_with_seeds(&seeds, &names, decode, read_memory, Endian::Little, 100);
     assert_eq!(result.functions.len(), 2);
     let main = &result.functions[0];
     assert_eq!(main.origin, FunctionOrigin::Symbol);
@@ -414,14 +467,8 @@ fn tail_calls_and_shared_code_do_not_create_misleading_boundaries() {
         DiscoverSeed::new(0x1030, FunctionOrigin::Symbol),
         DiscoverSeed::new(0x2000, FunctionOrigin::EntryPoint),
     ];
-    let result = discover_functions_with_seeds(
-        &seeds,
-        &names,
-        decode,
-        read_memory,
-        Endian::Little,
-        100,
-    );
+    let result =
+        discover_functions_with_seeds(&seeds, &names, decode, read_memory, Endian::Little, 100);
     let starts: Vec<u64> = result.functions.iter().map(|f| f.start).collect();
     assert_eq!(starts, vec![0x1000, 0x1020, 0x1030, 0x2000]);
     // Shared block 0x1010 is code, but not a function boundary.
@@ -432,34 +479,51 @@ fn tail_calls_and_shared_code_do_not_create_misleading_boundaries() {
 }
 
 fn arm_reg(index: u16) -> Register {
-    Register::new(InstructionSet::Arm, RegisterClass::GeneralPurpose, index, 32)
-        .named(format!("r{index}"))
+    Register::new(
+        InstructionSet::Arm,
+        RegisterClass::GeneralPurpose,
+        index,
+        32,
+    )
+    .named(format!("r{index}"))
 }
 
 fn arm_mov_immediate(address: u64, dest: Register, value: i64) -> Instruction {
-    insn(address, 4, InstructionSet::Arm, "mov", ControlFlow::Sequential)
-        .with_execution_state(ExecutionState::Arm)
-        .with_operand(OperandEntry::explicit(
-            Operand::Register(dest),
-            OperandAccess::WRITE,
-        ))
-        .with_operand(OperandEntry::explicit(
-            Operand::Immediate(Immediate::new(value as i128, 32, false)),
-            OperandAccess::READ,
-        ))
+    insn(
+        address,
+        4,
+        InstructionSet::Arm,
+        "mov",
+        ControlFlow::Sequential,
+    )
+    .with_execution_state(ExecutionState::Arm)
+    .with_operand(OperandEntry::explicit(
+        Operand::Register(dest),
+        OperandAccess::WRITE,
+    ))
+    .with_operand(OperandEntry::explicit(
+        Operand::Immediate(Immediate::new(value as i128, 32, false)),
+        OperandAccess::READ,
+    ))
 }
 
 fn arm_mov_register(address: u64, dest: Register, source: Register) -> Instruction {
-    insn(address, 4, InstructionSet::Arm, "mov", ControlFlow::Sequential)
-        .with_execution_state(ExecutionState::Arm)
-        .with_operand(OperandEntry::explicit(
-            Operand::Register(dest),
-            OperandAccess::WRITE,
-        ))
-        .with_operand(OperandEntry::explicit(
-            Operand::Register(source),
-            OperandAccess::READ,
-        ))
+    insn(
+        address,
+        4,
+        InstructionSet::Arm,
+        "mov",
+        ControlFlow::Sequential,
+    )
+    .with_execution_state(ExecutionState::Arm)
+    .with_operand(OperandEntry::explicit(
+        Operand::Register(dest),
+        OperandAccess::WRITE,
+    ))
+    .with_operand(OperandEntry::explicit(
+        Operand::Register(source),
+        OperandAccess::READ,
+    ))
 }
 
 fn arm_bx(address: u64, target: Register) -> Instruction {
@@ -481,8 +545,7 @@ fn arm_bx(address: u64, target: Register) -> Instruction {
 }
 
 fn arm_target(address: u64, state: ExecutionState) -> Instruction {
-    insn(address, 4, InstructionSet::Arm, "bx", ControlFlow::Return)
-        .with_execution_state(state)
+    insn(address, 4, InstructionSet::Arm, "bx", ControlFlow::Return).with_execution_state(state)
 }
 
 #[test]
@@ -493,10 +556,7 @@ fn indirect_branch_resolves_immediate_target_and_switches_to_thumb() {
         (0x1000, ExecutionState::Arm),
         arm_mov_immediate(0x1000, r0.clone(), 0x2001),
     );
-    code.insert(
-        (0x1004, ExecutionState::Arm),
-        arm_bx(0x1004, r0),
-    );
+    code.insert((0x1004, ExecutionState::Arm), arm_bx(0x1004, r0));
     let thumb_target = arm_target(0x2000, ExecutionState::Thumb);
     code.insert((0x2000, ExecutionState::Thumb), thumb_target);
     let mut requested = BTreeSet::new();
@@ -505,10 +565,8 @@ fn indirect_branch_resolves_immediate_target_and_switches_to_thumb() {
         code.get(&(address, state)).cloned()
     };
     let read_memory = |_: u64, _: usize| None;
-    let seeds = [
-        DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
-            .with_execution_state(ExecutionState::Arm),
-    ];
+    let seeds = [DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
+        .with_execution_state(ExecutionState::Arm)];
     let result = discover_functions_with_state(
         &seeds,
         &BTreeMap::new(),
@@ -540,10 +598,7 @@ fn indirect_branch_resolves_target_through_register_copy() {
         (0x1004, ExecutionState::Arm),
         arm_mov_register(0x1004, r0.clone(), r1),
     );
-    code.insert(
-        (0x1008, ExecutionState::Arm),
-        arm_bx(0x1008, r0),
-    );
+    code.insert((0x1008, ExecutionState::Arm), arm_bx(0x1008, r0));
     code.insert(
         (0x2000, ExecutionState::Arm),
         arm_target(0x2000, ExecutionState::Arm),
@@ -552,10 +607,8 @@ fn indirect_branch_resolves_target_through_register_copy() {
         code.get(&(address, state)).cloned()
     };
     let read_memory = |_: u64, _: usize| None;
-    let seeds = [
-        DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
-            .with_execution_state(ExecutionState::Arm),
-    ];
+    let seeds = [DiscoverSeed::new(0x1000, FunctionOrigin::EntryPoint)
+        .with_execution_state(ExecutionState::Arm)];
     let result = discover_functions_with_state(
         &seeds,
         &BTreeMap::new(),
@@ -571,4 +624,3 @@ fn indirect_branch_resolves_target_through_register_copy() {
         .expect("arm target decoded");
     assert_eq!(target.execution_state, ExecutionState::Arm);
 }
-

@@ -142,6 +142,7 @@ pub fn parse_file(
             size: method.code.len() as u64,
             address: 0,
             executable: true,
+            nobits: false,
         })
         .collect();
     Ok(Some(BinaryInfo {
@@ -241,7 +242,10 @@ pub fn parse_dex(bytes: &[u8]) -> Result<DexInfo, String> {
         token_names.insert(DexIndexKind::Method.token(index as u32), value.clone());
     }
     for (index, proto) in protos.iter().enumerate() {
-        token_names.insert(DexIndexKind::Proto.token(index as u32), proto.descriptor.clone());
+        token_names.insert(
+            DexIndexKind::Proto.token(index as u32),
+            proto.descriptor.clone(),
+        );
     }
 
     let (classes, methods) = parse_classes(
@@ -283,7 +287,13 @@ fn table_len(bytes: &[u8], at: usize) -> Result<usize, String> {
     Ok(size)
 }
 
-fn table_range<'a>(bytes: &'a [u8], off: usize, count: usize, entry_size: usize, what: &str) -> Result<&'a [u8], String> {
+fn table_range<'a>(
+    bytes: &'a [u8],
+    off: usize,
+    count: usize,
+    entry_size: usize,
+    what: &str,
+) -> Result<&'a [u8], String> {
     if count == 0 {
         return Ok(&[]);
     }
@@ -298,7 +308,12 @@ fn table_range<'a>(bytes: &'a [u8], off: usize, count: usize, entry_size: usize,
         .ok_or_else(|| format!("DEX {what} table extends past end of file"))
 }
 
-fn checked_slice<'a>(bytes: &'a [u8], off: usize, len: usize, what: &str) -> Result<&'a [u8], String> {
+fn checked_slice<'a>(
+    bytes: &'a [u8],
+    off: usize,
+    len: usize,
+    what: &str,
+) -> Result<&'a [u8], String> {
     let end = off
         .checked_add(len)
         .ok_or_else(|| format!("DEX {what} length overflow"))?;
@@ -314,11 +329,16 @@ fn parse_strings(bytes: &[u8], count: usize, off: usize) -> Result<Vec<String>, 
         let data_off = read_u32_at(table, index * 4)? as usize;
         let (_, start) = read_uleb128(bytes, data_off)?;
         if start > bytes.len() {
-            return Err(format!("DEX string_data at 0x{data_off:X} extends past end of file"));
+            return Err(format!(
+                "DEX string_data at 0x{data_off:X} extends past end of file"
+            ));
         }
-        let tail = bytes
-            .get(start..)
-            .ok_or_else(|| format!("DEX string_data at 0x{data_off:X} extends past end of file ({} bytes)", bytes.len()))?;
+        let tail = bytes.get(start..).ok_or_else(|| {
+            format!(
+                "DEX string_data at 0x{data_off:X} extends past end of file ({} bytes)",
+                bytes.len()
+            )
+        })?;
         let end = tail
             .iter()
             .position(|&byte| byte == 0)
@@ -358,11 +378,7 @@ fn parse_types(
     Ok(types)
 }
 
-fn parse_type_list(
-    bytes: &[u8],
-    off: u32,
-    types: &[String],
-) -> Result<Vec<String>, String> {
+fn parse_type_list(bytes: &[u8], off: u32, types: &[String]) -> Result<Vec<String>, String> {
     if off == 0 || off == NO_INDEX {
         return Ok(Vec::new());
     }
@@ -609,7 +625,9 @@ fn parse_code_item(bytes: &[u8], off: usize) -> Result<(u64, Vec<u8>, u16, u16, 
     // tries_size at +6, debug_info_off at +8.
     let insns_size = read_u32_at(header, 12)? as usize;
     if insns_size > MAX_TABLE_ITEMS {
-        return Err(format!("DEX code_item insns_size {insns_size} is too large"));
+        return Err(format!(
+            "DEX code_item insns_size {insns_size} is too large"
+        ));
     }
     let byte_len = insns_size
         .checked_mul(2)
@@ -618,13 +636,7 @@ fn parse_code_item(bytes: &[u8], off: usize) -> Result<(u64, Vec<u8>, u16, u16, 
         .checked_add(16)
         .ok_or_else(|| "DEX code_item offset overflow".to_string())?;
     let code = checked_slice(bytes, insns_off, byte_len, "code_item insns")?.to_vec();
-    Ok((
-        insns_off as u64,
-        code,
-        registers_size,
-        ins_size,
-        outs_size,
-    ))
+    Ok((insns_off as u64, code, registers_size, ins_size, outs_size))
 }
 
 fn read_uleb128(bytes: &[u8], start: usize) -> Result<(u64, usize), String> {
@@ -673,9 +685,7 @@ fn decode_mutf8(raw: &[u8]) -> String {
                 let cp = (((b0 & 0x0F) as u32) << 12)
                     | (((b1 & 0x3F) as u32) << 6)
                     | ((b2 & 0x3F) as u32);
-                if (0xD800..=0xDBFF).contains(&cp)
-                    && i + 5 < raw.len()
-                    && raw[i + 3] & 0xF0 == 0xE0
+                if (0xD800..=0xDBFF).contains(&cp) && i + 5 < raw.len() && raw[i + 3] & 0xF0 == 0xE0
                 {
                     let c1 = raw[i + 4];
                     let c2 = raw[i + 5];
@@ -684,8 +694,7 @@ fn decode_mutf8(raw: &[u8]) -> String {
                             | (((c1 & 0x3F) as u32) << 6)
                             | ((c2 & 0x3F) as u32);
                         if (0xDC00..=0xDFFF).contains(&low) {
-                            let combined =
-                                0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                            let combined = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                             out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
                             i += 6;
                             continue;
@@ -764,7 +773,8 @@ pub(crate) mod tests {
 
         fn proto(&mut self, shorty: &str, return_type: u32, params: &[u32]) -> u32 {
             let shorty_idx = self.string(shorty);
-            self.protos.push((shorty_idx, return_type, params.len() as u32));
+            self.protos
+                .push((shorty_idx, return_type, params.len() as u32));
             (self.protos.len() - 1) as u32
         }
 
@@ -916,8 +926,7 @@ pub(crate) mod tests {
             .copy_from_slice(&(int_type as u16).to_le_bytes());
         out[add_type_list_off + 6..add_type_list_off + 8]
             .copy_from_slice(&(int_type as u16).to_le_bytes());
-        out[string_data_off..string_data_off + string_blob.len()]
-            .copy_from_slice(&string_blob);
+        out[string_data_off..string_data_off + string_blob.len()].copy_from_slice(&string_blob);
         write_code_item(&mut out, code_off, 4, 3, 0, 0, &add_code_units);
         write_code_item(
             &mut out,
@@ -987,20 +996,31 @@ pub(crate) mod tests {
         assert_eq!(info.types[1], "Lcom/example/Hello;");
         assert_eq!(info.classes.len(), 1);
         assert_eq!(info.classes[0].name, "Lcom/example/Hello;");
-        assert_eq!(info.classes[0].superclass.as_deref(), Some("Ljava/lang/Object;"));
+        assert_eq!(
+            info.classes[0].superclass.as_deref(),
+            Some("Ljava/lang/Object;")
+        );
         assert_eq!(info.classes[0].source_file.as_deref(), Some("Hello.java"));
         assert_eq!(info.methods.len(), 2);
-        let add = info.method_by_name("Lcom/example/Hello;->add(II)I").expect("add");
+        let add = info
+            .method_by_name("Lcom/example/Hello;->add(II)I")
+            .expect("add");
         assert_eq!(add.registers_size, 4);
         assert_eq!(add.ins_size, 3);
         assert_eq!(add.parameters, vec!["I", "I"]);
         assert_eq!(add.return_type, "I");
-        assert_eq!(add.code, encode_code_units(&[0x0000, 0x0090, 0x000f, 0x0011]));
+        assert_eq!(
+            add.code,
+            encode_code_units(&[0x0000, 0x0090, 0x000f, 0x0011])
+        );
         let hello = info
             .method_by_name("Lcom/example/Hello;->hello()Ljava/lang/String;")
             .expect("hello");
         assert_eq!(hello.code, encode_code_units(&[0x001a, 10, 0x0011]));
-        assert!(info.token_names.contains_key(&DexIndexKind::Method.token(0)));
+        assert!(
+            info.token_names
+                .contains_key(&DexIndexKind::Method.token(0))
+        );
         assert!(info.token_names.values().any(|name| name == "Hello DEX"));
     }
 
@@ -1025,7 +1045,10 @@ pub(crate) mod tests {
         let bytes = sample_dex();
         for end in 0..bytes.len().min(200) {
             let truncated = &bytes[..end];
-            assert!(parse_dex(truncated).is_err(), "len {end} unexpectedly parsed");
+            assert!(
+                parse_dex(truncated).is_err(),
+                "len {end} unexpectedly parsed"
+            );
         }
         let mut bad = bytes.clone();
         bad[0x28..0x2C].copy_from_slice(&0u32.to_le_bytes());

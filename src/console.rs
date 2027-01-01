@@ -17,6 +17,8 @@
 //! - `dwarf [summary|files|functions|inlines|lines] [filter]` — show DWARF debug info
 //! - `info [--json]` — format, entry point, image base, sections, symbol/import/PDB/DWARF counts
 //! - `symbols [filter] [--json]` / `imports [filter] [--json]` — list demangled symbols/imports
+//! - `sections [filter]` / `strings [min] [filter]` / `functions [arch] [max] [filter]` / `xrefs <target>` — inspect sections, strings and code cross-references
+//! - `functions dex [filter]` / `apk <entries|dexs|classes|methods|manifest> [filter]` / `dex <classes|methods|strings> [filter]` / `extract <entry> <out>` — Android APK/DEX inspection and member extraction
 //! - `v2f <address>` / `f2v <offset>` — address (VA/RVA) <-> file offset
 //! - `addr <value>` — describe as VA/RVA/file offset/section
 //! - `rebase <base>|reset` — override the image base for address conversions
@@ -42,13 +44,13 @@ use serde_json::{Value, json};
 use crate::binary;
 use crate::buffer::DocumentBuffer;
 use crate::decode::decode_table;
-use crate::discovery;
 use crate::disasm::{self, DisasmOptions, InstructionExt};
+use crate::discovery;
 use crate::patch;
 use crate::search::{self, SearchMode};
 use inst_analysis::{
-    BlockId, FunctionHints, ReferenceKind, ResolvedConstant, analyze_program_with_hints,
-    build_cfg, build_xrefs,
+    BlockId, FunctionHints, ReferenceKind, ResolvedConstant, analyze_program_with_hints, build_cfg,
+    build_xrefs,
 };
 
 struct Console {
@@ -70,13 +72,13 @@ struct Console {
     trace_path: Option<String>,
 }
 
-mod helpers;
-mod binary_commands;
 mod analysis_commands;
-mod search_commands;
+mod binary_commands;
 mod editing_commands;
-mod structure_commands;
+mod helpers;
 mod integration_commands;
+mod search_commands;
+mod structure_commands;
 
 use helpers::*;
 
@@ -161,6 +163,14 @@ impl Console {
             "  info             show format, image base, sections, symbols/imports/PDB/DWARF counts",
             "  symbols [filter]  list symbols (demangled), optionally substring-filtered",
             "  imports [filter]  list imports with library, slot and PLT stub",
+            "  sections [filter]  list sections with address, file offset, size and NOBITS status",
+            "  strings [min] [filter]  scan printable ASCII/UTF-16 strings with offsets and tags",
+            "  functions [arch] [max] [filter]  list functions (Go pclntab/DEX metadata or recursive discovery) with source lines",
+            "  functions dex [filter]  list methods defined in a DEX file or APK without recursive discovery",
+            "  xrefs <address|text|symbol> [arch] [max]  find code references to an address, string or symbol",
+            "  apk entries|dexs|classes|methods|manifest [filter]  inspect APK archive members, DEX metadata and binary manifest",
+            "  dex classes|methods|strings [filter]  inspect a standalone DEX file's metadata",
+            "  extract <entry> <out>  extract an APK archive member to a file",
             "  v2f <address>    address (VA/RVA) -> file offset",
             "  f2v <offset>     file offset -> address (RVA/VA for PE)",
             "  addr <value>     describe value as VA, RVA, file offset and section",
@@ -237,6 +247,13 @@ impl Console {
             "slice" => self.slice_command(&parts[1..]),
             "symbols" => self.show_symbols(&parts[1..]),
             "imports" => self.show_imports(&parts[1..]),
+            "sections" => self.show_sections(&parts[1..]),
+            "strings" => self.show_strings(&parts[1..]),
+            "xrefs" | "refs" => self.show_xrefs(&parts[1..]),
+            "functions" | "funcs" => self.show_functions(&parts[1..]),
+            "apk" => self.show_apk(&parts[1..]),
+            "dex" => self.show_dex(&parts[1..]),
+            "extract" => self.extract_entry(&parts[1..]),
             "v2f" => self.convert_address(&parts[1..], true),
             "f2v" => self.convert_address(&parts[1..], false),
             "addr" => self.address_info(&parts[1..]),
@@ -271,9 +288,9 @@ impl Console {
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let default_json = args.iter().any(|arg| arg == "--json");
-    let arm_push_pop_aliases = !args.iter().any(|arg| {
-        matches!(arg.as_str(), "--arm-stm" | "--arm-no-aliases" | "--stm-ldm")
-    });
+    let arm_push_pop_aliases = !args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--arm-stm" | "--arm-no-aliases" | "--stm-ldm"));
     let mut console = Console::new(
         default_json,
         DisasmOptions {

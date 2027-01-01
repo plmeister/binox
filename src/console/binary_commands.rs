@@ -6,8 +6,7 @@ impl Console {
             Ok(path) => match DocumentBuffer::open(&path) {
                 Ok(buffer) => {
                     let display_path = path.display().to_string();
-                    let project_status =
-                        crate::annotations::Annotations::load_checked(&path).1;
+                    let project_status = crate::annotations::Annotations::load_checked(&path).1;
                     self.buffer = Some(buffer);
                     self.path = Some(path);
                     self.macho_slice = 0;
@@ -58,10 +57,7 @@ impl Console {
         };
         let len = buffer.len();
         if offset >= len {
-            self.emit_fail(
-                "inspect",
-                &format!("offset {offset} beyond end ({len})"),
-            );
+            self.emit_fail("inspect", &format!("offset {offset} beyond end ({len})"));
             return;
         }
         let count = count.min((len - offset) as usize);
@@ -136,7 +132,13 @@ impl Console {
                     let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
                     let ascii: String = chunk
                         .iter()
-                        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                        .map(|&b| {
+                            if (0x20..=0x7E).contains(&b) {
+                                b as char
+                            } else {
+                                '.'
+                            }
+                        })
                         .collect();
                     json!({
                         "address": addr,
@@ -314,7 +316,11 @@ impl Console {
         let read = |off: u64, read_len: usize| buffer.slice(off, read_len);
         let slices = binary::macho::list_fat_slices(len, &read)?;
         let selected = (!slices.is_empty()).then_some(self.macho_slice);
-        binary::parse_file_with_macho_slice(len, &read, selected)
+        let mut info = binary::parse_file_with_macho_slice(len, &read, selected)?;
+        if let Some(info) = info.as_mut() {
+            binary::attach_external_debug(info, self.path.as_deref());
+        }
+        Ok(info)
     }
 
     pub(super) fn slice_command(&mut self, args: &[String]) {
@@ -324,15 +330,15 @@ impl Console {
             return;
         };
         let len = buffer.len();
-        let slices = match binary::macho::list_fat_slices(len, &|off, read_len| {
-            buffer.slice(off, read_len)
-        }) {
-            Ok(slices) => slices,
-            Err(err) => {
-                self.emit_fail("slice", &format!("Could not parse Mach-O slices: {err}"));
-                return;
-            }
-        };
+        let slices =
+            match binary::macho::list_fat_slices(len, &|off, read_len| buffer.slice(off, read_len))
+            {
+                Ok(slices) => slices,
+                Err(err) => {
+                    self.emit_fail("slice", &format!("Could not parse Mach-O slices: {err}"));
+                    return;
+                }
+            };
         if slices.is_empty() {
             self.emit_fail("slice", "Not a Mach-O universal binary");
             return;
@@ -364,7 +370,11 @@ impl Console {
                     for slice in &slices {
                         println!(
                             "{}slice {}: {} (offset {:#x}, {} bytes)",
-                            if slice.index == self.macho_slice { "* " } else { "  " },
+                            if slice.index == self.macho_slice {
+                                "* "
+                            } else {
+                                "  "
+                            },
                             slice.index,
                             slice.arch,
                             slice.offset,
@@ -459,6 +469,7 @@ impl Console {
                         "offset": section.offset,
                         "size": section.size,
                         "executable": section.executable,
+                        "nobits": section.nobits,
                     })
                 })
                 .collect();
@@ -515,7 +526,10 @@ impl Console {
         if info.image_base != 0 || self.rebase.is_some() {
             println!("image base: {:#x}", info.image_base);
             if let Some(rebase) = self.rebase {
-                println!("rebased base: {rebase:#x} (effective {:#x})", info.effective_image_base(self.rebase));
+                println!(
+                    "rebased base: {rebase:#x} (effective {:#x})",
+                    info.effective_image_base(self.rebase)
+                );
             }
         }
         println!(
@@ -562,15 +576,24 @@ impl Console {
             print_gopclntab_summary(go);
         }
         for section in sections.iter().take(64) {
-            println!(
-                "  {:<16} addr {:#x}..{:#x} file {:#x}..{:#x} {}",
-                section.name,
-                section.address,
-                section.address.saturating_add(section.size),
-                section.offset,
-                section.offset.saturating_add(section.size),
-                if section.executable { "code" } else { "data" }
-            );
+            if section.nobits {
+                println!(
+                    "  {:<16} addr {:#x}..{:#x} (NOBITS, zero-filled)",
+                    section.name,
+                    section.address,
+                    section.address.saturating_add(section.size),
+                );
+            } else {
+                println!(
+                    "  {:<16} addr {:#x}..{:#x} file {:#x}..{:#x} {}",
+                    section.name,
+                    section.address,
+                    section.address.saturating_add(section.size),
+                    section.offset,
+                    section.offset.saturating_add(section.size),
+                    if section.executable { "code" } else { "data" }
+                );
+            }
         }
         if sections.len() > 64 {
             println!("  … {} more sections", sections.len() - 64);
@@ -610,6 +633,7 @@ impl Console {
                         "lines": dwarf.lines.len(),
                         "functions": dwarf.functions.len(),
                         "inlines": dwarf.inlines.len(),
+                        "source": dwarf.source,
                         "file_names": dwarf.files,
                     }));
                     return;
@@ -905,6 +929,1199 @@ impl Console {
         }
     }
 
+    pub(super) fn show_sections(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(info) = self.parsed_info_or_fail("sections") else {
+            return;
+        };
+        let filter_raw = args.first().map(String::as_str);
+        let filter = filter_raw.map(str::to_lowercase);
+        let mut entries = Vec::new();
+        let mut shown = 0usize;
+        for section in &info.sections {
+            if let Some(filter) = &filter
+                && !section.name.to_lowercase().contains(filter)
+            {
+                continue;
+            }
+            shown += 1;
+            if json_mode {
+                entries.push(json!({
+                    "name": section.name,
+                    "address": section.address,
+                    "offset": section.offset,
+                    "size": section.size,
+                    "executable": section.executable,
+                    "nobits": section.nobits,
+                }));
+                continue;
+            }
+            if section.nobits {
+                println!(
+                    "  {:<20} {:#010x}..{:#010x} {:>8}  NOBITS",
+                    section.name,
+                    section.address,
+                    section.address.saturating_add(section.size),
+                    section.size,
+                );
+            } else {
+                println!(
+                    "  {:<20} {:#010x}..{:#010x} file {:#010x} {:>8}  {}",
+                    section.name,
+                    section.address,
+                    section.address.saturating_add(section.size),
+                    section.offset,
+                    section.size,
+                    if section.executable { "code" } else { "data" },
+                );
+            }
+        }
+        if json_mode {
+            emit_json(json!({
+                "command": "sections",
+                "filter": filter_raw,
+                "total": info.sections.len(),
+                "shown": shown,
+                "sections": entries,
+            }));
+        } else {
+            println!("sections: {} (shown {shown})", info.sections.len());
+        }
+    }
+
+    pub(super) fn show_strings(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let (min_len, filter_raw) = match args.first() {
+            Some(first) => match first.parse::<usize>() {
+                Ok(min_len) => (
+                    min_len.clamp(1, 256),
+                    args.get(1..).map(|rest| rest.join(" ")),
+                ),
+                Err(_) => (4usize, Some(args.join(" "))),
+            },
+            None => (4usize, None),
+        };
+        let filter = filter_raw.as_deref().map(str::to_lowercase);
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("strings", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let hits = match crate::strings::scan(
+            len,
+            &|offset, read_len| buffer.slice(offset, read_len),
+            min_len,
+        ) {
+            Ok(hits) => hits,
+            Err(err) => {
+                self.emit_fail("strings", &format!("String scan failed: {err}"));
+                return;
+            }
+        };
+        let total = hits.len();
+        let filtered: Vec<_> = hits
+            .into_iter()
+            .filter(|hit| {
+                filter
+                    .as_ref()
+                    .is_none_or(|needle| hit.value.to_lowercase().contains(needle))
+            })
+            .collect();
+        let matched = filtered.len();
+        if json_mode {
+            let entries: Vec<Value> = filtered
+                .iter()
+                .take(4096)
+                .map(|hit| {
+                    json!({
+                        "offset": hit.offset,
+                        "length": hit.length,
+                        "format": hit.format.label(),
+                        "value": hit.value,
+                        "tags": hit.tags.iter().map(|tag| tag.label()).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "strings",
+                "min_length": min_len,
+                "filter": filter_raw,
+                "total": total,
+                "matched": matched,
+                "shown": entries.len(),
+                "strings": entries,
+            }));
+            return;
+        }
+        for hit in filtered.iter().take(200) {
+            let tags = if hit.tags.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " [{}]",
+                    hit.tags
+                        .iter()
+                        .map(|tag| tag.label())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            println!(
+                "  {:#010x} {:<7} {:>4}  {:?}{tags}",
+                hit.offset,
+                hit.format.label(),
+                hit.length,
+                hit.value
+            );
+        }
+        println!(
+            "strings: {total} total, {matched} matched (shown {})",
+            filtered.len().min(200)
+        );
+    }
+
+    pub(super) fn show_xrefs(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(raw_target) = args.first() else {
+            self.emit_fail("xrefs", "Usage: xrefs <address|text|symbol> [arch] [max]");
+            return;
+        };
+        let mut arch = disasm::Arch::default();
+        let mut max_instructions = 100_000usize;
+        if let Some(raw) = args.get(1) {
+            if let Some(parsed_arch) = disasm::Arch::parse(raw) {
+                arch = parsed_arch;
+            } else if let Ok(max) = raw.parse::<usize>() {
+                max_instructions = max;
+            }
+        }
+        if let Some(raw) = args.get(2)
+            && let Ok(max) = raw.parse::<usize>()
+        {
+            max_instructions = max;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("xrefs", "No file open");
+            return;
+        };
+        let info = self.parse_info().ok().flatten();
+        let image_base = info.as_ref().map(|info| info.image_base).unwrap_or(0);
+        let sections = info
+            .as_ref()
+            .map(|info| {
+                let executable: Vec<_> = info
+                    .sections
+                    .iter()
+                    .filter(|section| section.executable && !section.nobits && section.size > 0)
+                    .cloned()
+                    .collect();
+                if executable.is_empty() {
+                    vec![binary::raw_section(buffer.len())]
+                } else {
+                    executable
+                }
+            })
+            .unwrap_or_else(|| vec![binary::raw_section(buffer.len())]);
+        let all_sections = info
+            .as_ref()
+            .map(|info| info.sections.clone())
+            .unwrap_or_default();
+        let mut targets: Vec<u64> = Vec::new();
+        let mut target_label = raw_target.clone();
+        if let Some(target) = parse_number(raw_target) {
+            targets.push(target);
+            if image_base != 0
+                && let Some(rva) = target.checked_sub(image_base)
+            {
+                targets.push(rva);
+            }
+            if let Some(address) = crate::xrefs::map_offset_to_address(target, &all_sections) {
+                targets.push(address);
+            }
+        } else {
+            // Text query: match strings and symbol names.
+            let needle = raw_target.to_lowercase();
+            let len = buffer.len();
+            if let Ok(hits) =
+                crate::strings::scan(len, &|offset, read_len| buffer.slice(offset, read_len), 4)
+            {
+                for hit in hits
+                    .into_iter()
+                    .filter(|hit| hit.value.to_lowercase().contains(&needle))
+                    .take(64)
+                {
+                    targets.push(hit.offset);
+                    if let Some(address) =
+                        crate::xrefs::map_offset_to_address(hit.offset, &all_sections)
+                    {
+                        targets.push(address);
+                    }
+                    target_label = hit.value;
+                }
+            }
+            if let Some(info) = info.as_ref() {
+                for symbol in info
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.display_name().to_lowercase().contains(&needle))
+                    .take(64)
+                {
+                    targets.push(symbol.address);
+                    if let Some(offset) = info.address_to_offset(symbol.address) {
+                        targets.push(offset);
+                    }
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            self.emit_fail(
+                "xrefs",
+                &format!("No address, string or symbol matches {raw_target}"),
+            );
+            return;
+        }
+        let refs = crate::xrefs::find_code_refs_with_options(
+            arch,
+            &sections,
+            &|offset, read_len| buffer.slice(offset, read_len),
+            &targets,
+            8 * 1024 * 1024,
+            max_instructions,
+            self.options,
+        );
+        if json_mode {
+            let entries: Vec<Value> = refs
+                .iter()
+                .map(|reference| {
+                    json!({
+                        "from": reference.address,
+                        "section": reference.section_name,
+                        "section_offset": reference.section_offset,
+                        "text": reference.text,
+                    })
+                })
+                .collect();
+            emit_json(json!({
+                "command": "xrefs",
+                "target": target_label,
+                "targets": targets,
+                "arch": arch.label(),
+                "count": entries.len(),
+                "references": entries,
+            }));
+            return;
+        }
+        println!("xrefs to {} ({} reference(s)):", target_label, refs.len());
+        for reference in refs.iter().take(256) {
+            println!(
+                "  {:#x} [{}]  {}",
+                reference.address, reference.section_name, reference.text
+            );
+        }
+        if refs.len() > 256 {
+            println!("  … {} more references", refs.len() - 256);
+        }
+    }
+
+    pub(super) fn show_functions(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let started = std::time::Instant::now();
+        let mut arch = disasm::Arch::default();
+        let mut max_instructions = 100_000usize;
+        let mut index = 0usize;
+        if let Some(raw) = args.first()
+            && let Some(parsed_arch) = disasm::Arch::parse(raw)
+        {
+            arch = parsed_arch;
+            index = 1;
+        }
+        if let Some(raw) = args.get(index)
+            && let Ok(max) = raw.parse::<usize>()
+        {
+            max_instructions = max;
+            index += 1;
+        }
+        let filter_raw = (index < args.len()).then(|| args[index..].join(" "));
+        let filter = filter_raw.as_deref().map(str::to_lowercase);
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("functions", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        let parsed = binary::parse_file(len, &|off, read_len| buffer.slice(off, read_len));
+        let info = match parsed {
+            Ok(mut info) => {
+                if let Some(info) = info.as_mut() {
+                    binary::attach_external_debug(info, self.path.as_deref());
+                }
+                info
+            }
+            Err(err) => {
+                self.emit_fail("functions", &format!("Could not parse binary: {err}"));
+                return;
+            }
+        };
+
+        if arch == disasm::Arch::Dex {
+            self.list_dex_functions(info.as_ref(), filter_raw.as_deref(), started);
+            return;
+        }
+
+        // Go binaries carry exact function boundaries and file/line data in
+        // pclntab; use it directly instead of recursively disassembling every
+        // executable section.
+        if let Some(go) = info.as_ref().and_then(|info| info.go_pclntab.as_ref()) {
+            let total = go.functions.len();
+            let mut entries = Vec::new();
+            let mut matched = 0usize;
+            for function in &go.functions {
+                if let Some(filter) = &filter
+                    && !function.name.to_lowercase().contains(filter)
+                {
+                    continue;
+                }
+                matched += 1;
+                if json_mode {
+                    if entries.len() >= 4096 {
+                        continue;
+                    }
+                    let (file, line) = match (&function.file, function.line) {
+                        (Some(file), Some(line)) => (Some(file.clone()), Some(line)),
+                        _ => go
+                            .line_for(function.entry)
+                            .map(|line| (Some(line.file.clone()), Some(line.line)))
+                            .unwrap_or((None, None)),
+                    };
+                    entries.push(json!({
+                        "id": function.entry,
+                        "name": function.name,
+                        "start": function.entry,
+                        "end": function.end,
+                        "size": function.size(),
+                        "instruction_count": null,
+                        "origin": "go_pclntab",
+                        "confidence": 1.0,
+                        "callers": [],
+                        "callees": [],
+                        "source": match (file, line) {
+                            (Some(file), Some(line)) => Some(json!({
+                                "file": file,
+                                "line": line,
+                                "column": null,
+                            })),
+                            _ => None,
+                        },
+                    }));
+                } else if matched <= 256 {
+                    let (file, line) = match (&function.file, function.line) {
+                        (Some(file), Some(line)) => (Some(file.as_str()), Some(line)),
+                        _ => go
+                            .line_for(function.entry)
+                            .map(|line| (Some(line.file.as_str()), Some(line.line)))
+                            .unwrap_or((None, None)),
+                    };
+                    let source = match (file, line) {
+                        (Some(file), Some(line)) => format!(" @ {file}:{line}"),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  {:#x}..{:#x} {:>6} bytes  {}{source}",
+                        function.entry,
+                        function.end,
+                        function.size(),
+                        function.name,
+                    );
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if json_mode {
+                emit_json(json!({
+                    "command": "functions",
+                    "arch": arch.label(),
+                    "filter": filter_raw,
+                    "source": "go_pclntab",
+                    "total": total,
+                    "matched": matched,
+                    "shown": entries.len(),
+                    "truncated": false,
+                    "elapsed_ms": elapsed_ms,
+                    "functions": entries,
+                }));
+            } else {
+                let shown = matched.min(256);
+                println!(
+                    "functions: {total} total, {matched} matched (shown {shown}) · {elapsed_ms} ms"
+                );
+            }
+            return;
+        }
+
+        let symbol_names: BTreeMap<u64, String> = info
+            .as_ref()
+            .map(binary::BinaryInfo::named_addresses)
+            .unwrap_or_default();
+        let user_functions = self.user_functions();
+        if !json_mode {
+            println!("discovering functions (max {max_instructions} instructions)...");
+        }
+        let Some(result) = discovery::discover_with_options_and_user_functions(
+            arch,
+            info.as_ref(),
+            buffer,
+            max_instructions,
+            self.options,
+            &user_functions,
+        ) else {
+            self.emit_fail(
+                "functions",
+                &format!("Recursive discovery is not available for {}", arch.label()),
+            );
+            return;
+        };
+        let summary =
+            analyze_program_with_hints(&result.instructions, &symbol_names, &result.hints);
+        let names: BTreeMap<u64, &str> = summary
+            .functions()
+            .iter()
+            .map(|function| (function.id, function.name.as_str()))
+            .collect();
+        let dwarf = info.as_ref().and_then(|info| info.dwarf.as_ref());
+        let mut entries = Vec::new();
+        let mut shown = 0usize;
+        let total = summary.functions().len();
+        for function in summary.functions() {
+            if let Some(filter) = &filter
+                && !function.name.to_lowercase().contains(filter)
+            {
+                continue;
+            }
+            shown += 1;
+            if json_mode {
+                let source = dwarf
+                    .and_then(|dwarf| dwarf.line_for(function.start))
+                    .map(binary::dwarf::LineEntry::location);
+                entries.push(json!({
+                    "id": function.id,
+                    "name": function.name,
+                    "start": function.start,
+                    "end": function.end,
+                    "instruction_count": function.instruction_count,
+                    "origin": function.origin.as_str(),
+                    "confidence": function.confidence,
+                    "callers": summary.call_graph.callers_of(function.id),
+                    "callees": summary.call_graph.callees_of(function.id),
+                    "source": source.as_ref().map(source_location_json),
+                }));
+                continue;
+            }
+            if shown > 256 {
+                continue;
+            }
+            let callers: Vec<&str> = summary
+                .call_graph
+                .callers_of(function.id)
+                .iter()
+                .map(|id| names.get(id).copied().unwrap_or("?"))
+                .collect();
+            let callees: Vec<&str> = summary
+                .call_graph
+                .callees_of(function.id)
+                .iter()
+                .map(|id| names.get(id).copied().unwrap_or("?"))
+                .collect();
+            let source = dwarf
+                .and_then(|dwarf| dwarf.line_for(function.start))
+                .map(|line| format!(" @ {}:{}", line.file, line.line))
+                .unwrap_or_default();
+            println!(
+                "  {:#x}..{:#x} {:>5} insns  {}  callers={:?} callees={:?}{source}",
+                function.start,
+                function.end,
+                function.instruction_count,
+                function.name,
+                callers,
+                callees,
+            );
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if json_mode {
+            emit_json(json!({
+                "command": "functions",
+                "arch": arch.label(),
+                "filter": filter_raw,
+                "source": "discovery",
+                "max_instructions": max_instructions,
+                "instruction_count": result.instructions.len(),
+                "total": total,
+                "shown": shown,
+                "truncated": result.truncated,
+                "elapsed_ms": elapsed_ms,
+                "functions": entries,
+            }));
+        } else {
+            if result.truncated {
+                println!(
+                    "WARNING: discovery truncated at {max_instructions} instructions; function list is incomplete"
+                );
+            }
+            println!(
+                "functions: {total} (shown {}) · {elapsed_ms} ms",
+                shown.min(256)
+            );
+        }
+    }
+
+    fn list_dex_functions(
+        &self,
+        info: Option<&binary::BinaryInfo>,
+        filter_raw: Option<&str>,
+        started: std::time::Instant,
+    ) {
+        let json_mode = self.json_now;
+        let dexes: Vec<(Option<&str>, &binary::dex::DexInfo)> =
+            if let Some(dex) = info.and_then(|info| info.dex.as_ref()) {
+                vec![(None, dex)]
+            } else if let Some(apk) = info.and_then(|info| info.apk.as_ref()) {
+                apk.dexes
+                    .iter()
+                    .map(|member| (Some(member.name.as_str()), &member.dex))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if dexes.is_empty() {
+            self.emit_fail("functions", "File is not a DEX or APK");
+            return;
+        }
+        let filter = filter_raw.map(str::to_lowercase);
+        let total: usize = dexes.iter().map(|(_, dex)| dex.methods.len()).sum();
+        let mut matched = 0usize;
+        let mut entries = Vec::new();
+        for (dex_name, dex) in &dexes {
+            for method in &dex.methods {
+                if let Some(filter) = &filter {
+                    let haystack = format!(
+                        "{} {} {} {}",
+                        method.name, method.short_name, method.class_name, method.descriptor
+                    )
+                    .to_lowercase();
+                    if !haystack.contains(filter) {
+                        continue;
+                    }
+                }
+                matched += 1;
+                if json_mode {
+                    if entries.len() >= 4096 {
+                        continue;
+                    }
+                    entries.push(json!({
+                        "id": method.code_offset,
+                        "name": method.name,
+                        "start": method.code_offset,
+                        "end": method.code_offset.saturating_add(method.code.len() as u64),
+                        "size": method.code.len(),
+                        "code_size": method.code.len(),
+                        "has_code": method.has_code(),
+                        "instruction_count": null,
+                        "origin": "dex",
+                        "confidence": 1.0,
+                        "callers": [],
+                        "callees": [],
+                        "source": null,
+                        "class_name": method.class_name,
+                        "short_name": method.short_name,
+                        "descriptor": method.descriptor,
+                        "dex": dex_name,
+                    }));
+                } else if matched <= 256 {
+                    let location = dex_name
+                        .map(|name| format!(" [{name}]"))
+                        .unwrap_or_default();
+                    if method.has_code() {
+                        println!(
+                            "  {:#x} {:>6} bytes  {}{location}",
+                            method.code_offset,
+                            method.code.len(),
+                            method.name
+                        );
+                    } else {
+                        println!("  {:<12}  {}{location}", "no code", method.name);
+                    }
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if json_mode {
+            emit_json(json!({
+                "command": "functions",
+                "arch": "DEX",
+                "filter": filter_raw,
+                "source": "dex_metadata",
+                "total": total,
+                "matched": matched,
+                "shown": entries.len(),
+                "truncated": matched > entries.len(),
+                "elapsed_ms": elapsed_ms,
+                "functions": entries,
+            }));
+        } else {
+            println!(
+                "functions: {total} total, {matched} matched (shown {}) · {elapsed_ms} ms",
+                matched.min(256)
+            );
+        }
+    }
+
+    pub(super) fn show_apk(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(view) = args.first().map(String::as_str) else {
+            self.emit_fail(
+                "apk",
+                "Usage: apk entries|dexs|classes|methods|manifest [filter]",
+            );
+            return;
+        };
+        let filter_raw = (args.len() > 1).then(|| args[1..].join(" "));
+        let filter = filter_raw.as_deref().map(str::to_lowercase);
+        let Some(info) = self.parsed_info_or_fail("apk") else {
+            return;
+        };
+        let Some(apk) = info.apk.as_ref() else {
+            self.emit_fail("apk", "File is not an Android APK archive");
+            return;
+        };
+        const MAX_JSON: usize = 4096;
+        match view {
+            "entries" => {
+                let mut matched = 0usize;
+                let mut entries = Vec::new();
+                for entry in &apk.entries {
+                    if let Some(filter) = &filter
+                        && !entry.name.to_lowercase().contains(filter)
+                    {
+                        continue;
+                    }
+                    matched += 1;
+                    if json_mode {
+                        if entries.len() < MAX_JSON {
+                            entries.push(json!({
+                                "name": entry.name,
+                                "compression": if entry.compression == 0 { "stored" } else { "deflate" },
+                                "crc32": entry.crc32,
+                                "compressed_size": entry.compressed_size,
+                                "uncompressed_size": entry.uncompressed_size,
+                                "local_header_offset": entry.local_header_offset,
+                                "data_offset": entry.data_offset,
+                                "dex": entry.is_dex(),
+                                "manifest": entry.is_manifest(),
+                                "directory": entry.is_directory,
+                            }));
+                        }
+                    } else if matched <= 512 {
+                        let kind = if entry.is_manifest() {
+                            "manifest"
+                        } else if entry.is_dex() {
+                            "dex"
+                        } else if entry.is_directory {
+                            "dir"
+                        } else {
+                            "file"
+                        };
+                        let compression = if entry.compression == 0 {
+                            "stored"
+                        } else {
+                            "deflate"
+                        };
+                        println!(
+                            "  {:<8} {:<7} {:>10} bytes  {}",
+                            kind, compression, entry.uncompressed_size, entry.name
+                        );
+                    }
+                }
+                if json_mode {
+                    emit_json(json!({
+                        "command": "apk",
+                        "ok": true,
+                        "view": "entries",
+                        "filter": filter_raw,
+                        "total": apk.entries.len(),
+                        "matched": matched,
+                        "shown": entries.len(),
+                        "truncated": matched > entries.len(),
+                        "entries": entries,
+                    }));
+                } else {
+                    println!(
+                        "apk entries: {} total, {matched} matched (shown {})",
+                        apk.entries.len(),
+                        matched.min(512)
+                    );
+                }
+            }
+            "dexs" => {
+                let matched_members: Vec<&binary::apk::ApkDex> = apk
+                    .dexes
+                    .iter()
+                    .filter(|member| {
+                        filter
+                            .as_ref()
+                            .is_none_or(|needle| member.name.to_lowercase().contains(needle))
+                    })
+                    .collect();
+                let members: Vec<Value> = matched_members
+                    .iter()
+                    .map(|member| {
+                        json!({
+                            "name": member.name,
+                            "stored": member.stored,
+                            "data_offset": member.data_offset,
+                            "version": member.dex.version,
+                            "classes": member.dex.classes.len(),
+                            "methods": member.dex.methods.len(),
+                            "strings": member.dex.strings.len(),
+                            "types": member.dex.types.len(),
+                            "fields": member.dex.fields.len(),
+                        })
+                    })
+                    .collect();
+                if json_mode {
+                    emit_json(json!({
+                        "command": "apk",
+                        "ok": true,
+                        "view": "dexs",
+                        "filter": filter_raw,
+                        "total": apk.dexes.len(),
+                        "matched": matched_members.len(),
+                        "dexs": members,
+                    }));
+                } else {
+                    for member in &matched_members {
+                        println!(
+                            "  {} ({}, offset {}) DEX {} · {} classes · {} methods · {} strings",
+                            member.name,
+                            if member.stored { "stored" } else { "deflate" },
+                            member
+                                .data_offset
+                                .map(|offset| format!("{offset:#x}"))
+                                .unwrap_or_else(|| "-".into()),
+                            member.dex.version,
+                            member.dex.classes.len(),
+                            member.dex.methods.len(),
+                            member.dex.strings.len(),
+                        );
+                    }
+                    println!(
+                        "apk dexs: {} (matched {})",
+                        apk.dexes.len(),
+                        matched_members.len()
+                    );
+                }
+            }
+            "classes" => {
+                let total: usize = apk
+                    .dexes
+                    .iter()
+                    .map(|member| member.dex.classes.len())
+                    .sum();
+                let mut matched = 0usize;
+                let mut entries = Vec::new();
+                for member in &apk.dexes {
+                    for class in &member.dex.classes {
+                        if let Some(filter) = &filter
+                            && !class.name.to_lowercase().contains(filter)
+                        {
+                            continue;
+                        }
+                        matched += 1;
+                        if json_mode {
+                            if entries.len() < MAX_JSON {
+                                entries.push(json!({
+                                    "dex": member.name,
+                                    "name": class.name,
+                                    "access_flags": class.access_flags,
+                                    "superclass": class.superclass,
+                                    "interfaces": class.interfaces,
+                                    "source_file": class.source_file,
+                                    "method_count": class.methods.len(),
+                                }));
+                            }
+                        } else if matched <= 512 {
+                            let source = class
+                                .source_file
+                                .as_deref()
+                                .map(|file| format!("  source={file}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [{}] {} ({} methods){source}",
+                                member.name,
+                                class.name,
+                                class.methods.len()
+                            );
+                        }
+                    }
+                }
+                if json_mode {
+                    emit_json(json!({
+                        "command": "apk",
+                        "ok": true,
+                        "view": "classes",
+                        "filter": filter_raw,
+                        "total": total,
+                        "matched": matched,
+                        "shown": entries.len(),
+                        "truncated": matched > entries.len(),
+                        "classes": entries,
+                    }));
+                } else {
+                    println!(
+                        "apk classes: {total} total, {matched} matched (shown {})",
+                        matched.min(512)
+                    );
+                }
+            }
+            "methods" => {
+                let total = apk.total_methods();
+                let mut matched = 0usize;
+                let mut entries = Vec::new();
+                for member in &apk.dexes {
+                    for method in &member.dex.methods {
+                        if let Some(filter) = &filter {
+                            let haystack = format!(
+                                "{} {} {} {}",
+                                method.name,
+                                method.short_name,
+                                method.class_name,
+                                method.descriptor
+                            )
+                            .to_lowercase();
+                            if !haystack.contains(filter) {
+                                continue;
+                            }
+                        }
+                        matched += 1;
+                        if json_mode {
+                            if entries.len() < MAX_JSON {
+                                entries.push(json!({
+                                    "dex": member.name,
+                                    "name": method.name,
+                                    "class_name": method.class_name,
+                                    "short_name": method.short_name,
+                                    "descriptor": method.descriptor,
+                                    "has_code": method.has_code(),
+                                    "code_offset": method.code_offset,
+                                    "code_size": method.code.len(),
+                                }));
+                            }
+                        } else if matched <= 512 {
+                            if method.has_code() {
+                                println!(
+                                    "  [{}] {:#x} {:>5} bytes  {}",
+                                    member.name,
+                                    method.code_offset,
+                                    method.code.len(),
+                                    method.name
+                                );
+                            } else {
+                                println!("  [{}] {:<12}  {}", member.name, "no code", method.name);
+                            }
+                        }
+                    }
+                }
+                if json_mode {
+                    emit_json(json!({
+                        "command": "apk",
+                        "ok": true,
+                        "view": "methods",
+                        "filter": filter_raw,
+                        "total": total,
+                        "matched": matched,
+                        "shown": entries.len(),
+                        "truncated": matched > entries.len(),
+                        "methods": entries,
+                    }));
+                } else {
+                    println!(
+                        "apk methods: {total} total, {matched} matched (shown {})",
+                        matched.min(512)
+                    );
+                }
+            }
+            "manifest" => {
+                let Some(manifest) = apk.manifest.as_ref() else {
+                    self.emit_fail("apk", "APK has no parseable binary AndroidManifest.xml");
+                    return;
+                };
+                if json_mode {
+                    emit_json(json!({
+                        "command": "apk",
+                        "ok": true,
+                        "view": "manifest",
+                        "manifest": manifest_json(manifest),
+                    }));
+                } else {
+                    print_manifest(manifest);
+                }
+            }
+            other => self.emit_fail(
+                "apk",
+                &format!(
+                    "Unknown apk view: {other} (expected entries|dexs|classes|methods|manifest)"
+                ),
+            ),
+        }
+    }
+
+    pub(super) fn show_dex(&mut self, args: &[String]) {
+        let json_mode = self.json_now;
+        let Some(view) = args.first().map(String::as_str) else {
+            self.emit_fail("dex", "Usage: dex classes|methods|strings [filter]");
+            return;
+        };
+        let filter_raw = (args.len() > 1).then(|| args[1..].join(" "));
+        let filter = filter_raw.as_deref().map(str::to_lowercase);
+        let Some(info) = self.parsed_info_or_fail("dex") else {
+            return;
+        };
+        let Some(dex) = info.dex.as_ref() else {
+            self.emit_fail(
+                "dex",
+                "File is not a standalone DEX file (use apk for APK archives)",
+            );
+            return;
+        };
+        const MAX_JSON: usize = 4096;
+        match view {
+            "classes" => {
+                let mut matched = 0usize;
+                let mut entries = Vec::new();
+                for class in &dex.classes {
+                    if let Some(filter) = &filter
+                        && !class.name.to_lowercase().contains(filter)
+                    {
+                        continue;
+                    }
+                    matched += 1;
+                    if json_mode {
+                        if entries.len() < MAX_JSON {
+                            entries.push(json!({
+                                "name": class.name,
+                                "access_flags": class.access_flags,
+                                "superclass": class.superclass,
+                                "interfaces": class.interfaces,
+                                "source_file": class.source_file,
+                                "method_count": class.methods.len(),
+                            }));
+                        }
+                    } else if matched <= 512 {
+                        let source = class
+                            .source_file
+                            .as_deref()
+                            .map(|file| format!("  source={file}"))
+                            .unwrap_or_default();
+                        println!("  {} ({} methods){source}", class.name, class.methods.len());
+                    }
+                }
+                if json_mode {
+                    emit_json(json!({
+                        "command": "dex",
+                        "ok": true,
+                        "view": "classes",
+                        "filter": filter_raw,
+                        "total": dex.classes.len(),
+                        "matched": matched,
+                        "shown": entries.len(),
+                        "truncated": matched > entries.len(),
+                        "classes": entries,
+                    }));
+                } else {
+                    println!(
+                        "dex classes: {} total, {matched} matched (shown {})",
+                        dex.classes.len(),
+                        matched.min(512)
+                    );
+                }
+            }
+            "methods" => {
+                let mut matched = 0usize;
+                let mut entries = Vec::new();
+                for method in &dex.methods {
+                    if let Some(filter) = &filter {
+                        let haystack = format!(
+                            "{} {} {} {}",
+                            method.name, method.short_name, method.class_name, method.descriptor
+                        )
+                        .to_lowercase();
+                        if !haystack.contains(filter) {
+                            continue;
+                        }
+                    }
+                    matched += 1;
+                    if json_mode {
+                        if entries.len() < MAX_JSON {
+                            entries.push(json!({
+                                "name": method.name,
+                                "class_name": method.class_name,
+                                "short_name": method.short_name,
+                                "descriptor": method.descriptor,
+                                "has_code": method.has_code(),
+                                "code_offset": method.code_offset,
+                                "code_size": method.code.len(),
+                            }));
+                        }
+                    } else if matched <= 512 {
+                        if method.has_code() {
+                            println!(
+                                "  {:#x} {:>5} bytes  {}",
+                                method.code_offset,
+                                method.code.len(),
+                                method.name
+                            );
+                        } else {
+                            println!("  {:<12}  {}", "no code", method.name);
+                        }
+                    }
+                }
+                if json_mode {
+                    emit_json(json!({
+                        "command": "dex",
+                        "ok": true,
+                        "view": "methods",
+                        "filter": filter_raw,
+                        "total": dex.methods.len(),
+                        "matched": matched,
+                        "shown": entries.len(),
+                        "truncated": matched > entries.len(),
+                        "methods": entries,
+                    }));
+                } else {
+                    println!(
+                        "dex methods: {} total, {matched} matched (shown {})",
+                        dex.methods.len(),
+                        matched.min(512)
+                    );
+                }
+            }
+            "strings" => {
+                let filtered: Vec<&String> = dex
+                    .strings
+                    .iter()
+                    .filter(|value| {
+                        filter
+                            .as_ref()
+                            .is_none_or(|needle| value.to_lowercase().contains(needle))
+                    })
+                    .collect();
+                if json_mode {
+                    let values: Vec<&String> = filtered.iter().copied().take(MAX_JSON).collect();
+                    emit_json(json!({
+                        "command": "dex",
+                        "ok": true,
+                        "view": "strings",
+                        "filter": filter_raw,
+                        "total": dex.strings.len(),
+                        "matched": filtered.len(),
+                        "shown": values.len(),
+                        "truncated": filtered.len() > values.len(),
+                        "strings": values,
+                    }));
+                } else {
+                    for value in filtered.iter().take(256) {
+                        println!("  {value}");
+                    }
+                    println!(
+                        "dex strings: {} total, {} matched (shown {})",
+                        dex.strings.len(),
+                        filtered.len(),
+                        filtered.len().min(256)
+                    );
+                }
+            }
+            other => self.emit_fail(
+                "dex",
+                &format!("Unknown dex view: {other} (expected classes|methods|strings)"),
+            ),
+        }
+    }
+
+    pub(super) fn extract_entry(&mut self, args: &[String]) {
+        if args.len() < 2 {
+            self.emit_fail("extract", "Usage: extract <entry> <out>");
+            return;
+        }
+        let entry_name = args[0].as_str();
+        let out_raw = args[1..].join(" ");
+        let out_path = match crate::util::resolve_path(&out_raw) {
+            Ok(path) => path,
+            Err(err) => {
+                self.emit_fail("extract", &err);
+                return;
+            }
+        };
+        let Some(info) = self.parsed_info_or_fail("extract") else {
+            return;
+        };
+        let Some(apk) = info.apk.as_ref() else {
+            self.emit_fail("extract", "File is not an Android APK archive");
+            return;
+        };
+        let Some(entry) = apk.entry(entry_name) else {
+            self.emit_fail("extract", &format!("APK member not found: {entry_name}"));
+            return;
+        };
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.emit_fail("extract", "No file open");
+            return;
+        };
+        let len = buffer.len();
+        const MAX_EXTRACT_BYTES: usize = 256 * 1024 * 1024;
+        let bytes = match binary::apk::extract_entry(
+            len,
+            &|offset, read_len| buffer.slice(offset, read_len),
+            entry,
+            MAX_EXTRACT_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.emit_fail("extract", &err);
+                return;
+            }
+        };
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.emit_fail(
+                "extract",
+                &format!("Could not create output directory: {err}"),
+            );
+            return;
+        }
+        if let Err(err) = std::fs::write(&out_path, &bytes) {
+            self.emit_fail(
+                "extract",
+                &format!("Could not write {}: {err}", out_path.display()),
+            );
+            return;
+        }
+        if self.json_now {
+            emit_json(json!({
+                "command": "extract",
+                "ok": true,
+                "entry": entry_name,
+                "output": out_path.display().to_string(),
+                "size": bytes.len(),
+            }));
+        } else {
+            println!(
+                "extracted {entry_name} -> {} ({} bytes)",
+                out_path.display(),
+                bytes.len()
+            );
+        }
+    }
+
     pub(super) fn set_rebase(&mut self, args: &[String]) {
         match args.first().map(String::as_str) {
             Some("reset" | "off" | "none" | "clear") => {
@@ -1133,9 +2350,7 @@ impl Console {
     }
 
     pub(super) fn syntax(&mut self, args: &[String]) {
-        let show = || {
-            self.options.arm_push_pop_aliases
-        };
+        let show = || self.options.arm_push_pop_aliases;
         match args {
             [] => {
                 if self.json_now {

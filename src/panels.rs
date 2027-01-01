@@ -60,35 +60,41 @@ fn panel_shell() -> gpui::Div {
 }
 
 fn panel_heading(title: &'static str, hint: &'static str) -> gpui::Div {
-    v_flex().gap_0p5().child(
-        div()
-            .text_size(px(11.0))
-            .font_semibold()
-            .text_color(rgb(theme::MUTED))
-            .child(title),
-    )
-    .when(!hint.is_empty(), |el| {
-        el.child(
+    v_flex()
+        .gap_0p5()
+        .child(
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(theme::FAINT))
-                .child(hint),
+                .font_semibold()
+                .text_color(rgb(theme::MUTED))
+                .child(title),
         )
-    })
+        .when(!hint.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::FAINT))
+                    .child(hint),
+            )
+        })
 }
 
 mod compare_panel;
 mod cursor_data_panel;
 mod dependency_panel;
+mod function_panel;
 mod instruction_search_panel;
 mod structures_panel;
 mod symbols_panel;
 mod tools_panel;
+mod xrefs_panel;
 
 pub use compare_panel::ComparePanel;
 pub use cursor_data_panel::CursorDataPanel;
 pub use dependency_panel::DependencyPanel;
+pub use function_panel::FunctionSummaryPanel;
 pub use instruction_search_panel::InstructionSearchPanel;
 pub use structures_panel::StructuresPanel;
 pub use symbols_panel::SymbolsPanel;
 pub use tools_panel::ToolsPanel;
+pub use xrefs_panel::XrefsPanel;

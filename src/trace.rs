@@ -52,10 +52,7 @@ pub struct TraceModule {
 #[derive(Clone, Debug)]
 enum RawLocation {
     Absolute(u64),
-    ModuleOffset {
-        module: Option<String>,
-        offset: u64,
-    },
+    ModuleOffset { module: Option<String>, offset: u64 },
 }
 
 impl RawLocation {
@@ -69,7 +66,10 @@ impl RawLocation {
 
 #[derive(Clone, Debug)]
 enum RawBlockRange {
-    Absolute { start: u64, end: u64 },
+    Absolute {
+        start: u64,
+        end: u64,
+    },
     ModuleOffset {
         module: Option<String>,
         start: u64,
@@ -80,8 +80,9 @@ enum RawBlockRange {
 impl RawBlockRange {
     fn start_address(&self) -> u64 {
         match self {
-            RawBlockRange::Absolute { start, .. }
-            | RawBlockRange::ModuleOffset { start, .. } => *start,
+            RawBlockRange::Absolute { start, .. } | RawBlockRange::ModuleOffset { start, .. } => {
+                *start
+            }
         }
     }
 }
@@ -96,8 +97,8 @@ pub struct ParsedTrace {
 
 impl ParsedTrace {
     pub fn parse(json: &str) -> Result<Self, String> {
-        let root: Value = serde_json::from_str(json)
-            .map_err(|err| format!("Invalid trace JSON: {err}"))?;
+        let root: Value =
+            serde_json::from_str(json).map_err(|err| format!("Invalid trace JSON: {err}"))?;
         let object = root
             .as_object()
             .ok_or_else(|| "Trace must be a JSON object".to_string())?;
@@ -254,8 +255,7 @@ fn parse_block(value: &Value, index: usize) -> Result<(RawBlockRange, u64), Stri
         Some(_) => return Err(format!("blocks[{index}].module must be a non-empty string")),
         None => None,
     };
-    let has_offset_range =
-        object.contains_key("start_offset") || object.contains_key("end_offset");
+    let has_offset_range = object.contains_key("start_offset") || object.contains_key("end_offset");
     let range = if has_offset_range {
         if object.contains_key("start") || object.contains_key("end") {
             return Err(format!(
@@ -275,11 +275,7 @@ fn parse_block(value: &Value, index: usize) -> Result<(RawBlockRange, u64), Stri
                 "blocks[{index}] end_offset must be greater than start_offset"
             ));
         }
-        RawBlockRange::ModuleOffset {
-            module,
-            start,
-            end,
-        }
+        RawBlockRange::ModuleOffset { module, start, end }
     } else {
         let start = object
             .get("start")
@@ -458,9 +454,7 @@ fn module_by_name<'a>(
 
 fn check_module_size(module: &TraceModule, offset: u64, length: u64) -> Result<(), MapFailure> {
     if let Some(size) = module.size
-        && offset
-            .checked_add(length)
-            .is_none_or(|end| end > size)
+        && offset.checked_add(length).is_none_or(|end| end > size)
     {
         return Err(MapFailure::Unmapped);
     }
@@ -574,20 +568,12 @@ pub fn map_trace(parsed: &ParsedTrace, sections: &[Section], image_base: u64) ->
 
     for (location, count) in &parsed.instructions {
         let result = match location {
-            RawLocation::Absolute(address) => map_absolute(
-                sections,
-                image_base,
-                &parsed.modules,
-                *address,
-                0,
-            ),
-            RawLocation::ModuleOffset { module, offset } => map_module_offset(
-                sections,
-                &parsed.modules,
-                module.as_deref(),
-                *offset,
-                0,
-            ),
+            RawLocation::Absolute(address) => {
+                map_absolute(sections, image_base, &parsed.modules, *address, 0)
+            }
+            RawLocation::ModuleOffset { module, offset } => {
+                map_module_offset(sections, &parsed.modules, module.as_deref(), *offset, 0)
+            }
         };
         match result {
             Ok(mapped) => {
@@ -605,20 +591,10 @@ pub fn map_trace(parsed: &ParsedTrace, sections: &[Section], image_base: u64) ->
                 map_absolute(sections, image_base, &parsed.modules, *start, length)
                     .map(|mapped| (mapped, length))
             }
-            RawBlockRange::ModuleOffset {
-                module,
-                start,
-                end,
-            } => {
+            RawBlockRange::ModuleOffset { module, start, end } => {
                 let length = end.saturating_sub(*start);
-                map_module_offset(
-                    sections,
-                    &parsed.modules,
-                    module.as_deref(),
-                    *start,
-                    length,
-                )
-                .map(|mapped| (mapped, length))
+                map_module_offset(sections, &parsed.modules, module.as_deref(), *start, length)
+                    .map(|mapped| (mapped, length))
             }
         };
         match result {
@@ -682,6 +658,7 @@ mod tests {
             size: 0x100,
             address: 0x1000,
             executable: true,
+            nobits: false,
         }]
     }
 
@@ -750,6 +727,7 @@ mod tests {
             size: 0x20,
             address: 0x1000,
             executable: true,
+            nobits: false,
         }];
         let parsed = ParsedTrace::parse(
             r#"{
@@ -776,22 +754,28 @@ mod tests {
         assert_eq!(import.summary.unknown_module_events, 1);
         assert_eq!(import.summary.partial_block_events, 1);
         assert!(import.summary.is_incomplete());
-        assert_eq!(import.summary.unmapped_addresses, vec![0x1004, 0x999999999999]);
+        assert_eq!(
+            import.summary.unmapped_addresses,
+            vec![0x1004, 0x999999999999]
+        );
     }
 
     #[test]
     fn rejects_malformed_or_empty_traces_with_context() {
-        assert!(ParsedTrace::parse("[]").unwrap_err().contains("JSON object"));
-        assert!(ParsedTrace::parse("{}").unwrap_err().contains("no instruction"));
-        let err = ParsedTrace::parse(
-            r#"{"instructions": [{"address": "0x10", "count": -1}]}"#,
-        )
-        .unwrap_err();
+        assert!(
+            ParsedTrace::parse("[]")
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        assert!(
+            ParsedTrace::parse("{}")
+                .unwrap_err()
+                .contains("no instruction")
+        );
+        let err = ParsedTrace::parse(r#"{"instructions": [{"address": "0x10", "count": -1}]}"#)
+            .unwrap_err();
         assert!(err.contains("instructions[0].count"), "{err}");
-        let err = ParsedTrace::parse(
-            r#"{"blocks": [{"start": 20, "end": 10}]}"#,
-        )
-        .unwrap_err();
+        let err = ParsedTrace::parse(r#"{"blocks": [{"start": 20, "end": 10}]}"#).unwrap_err();
         assert!(err.contains("greater than start"), "{err}");
     }
 

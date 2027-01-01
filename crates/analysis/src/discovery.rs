@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use inst_model::{Address, Condition, ControlFlow, ExecutionState, Instruction, ItState};
 use crate::functions::{Function, FunctionHints, FunctionOrigin, identify_functions_with_hints};
+use inst_model::{Address, Condition, ControlFlow, ExecutionState, Instruction, ItState};
 
 /// Largest jump table accepted from a single bounds comparison.
 pub const MAX_JUMP_TABLE_ENTRIES: usize = 4096;
@@ -51,6 +51,9 @@ pub struct DiscoveryResult {
     pub roots: Vec<u64>,
     /// Structure hints for downstream function/call-graph analysis.
     pub hints: FunctionHints,
+    /// True when traversal stopped at the instruction budget with reachable
+    /// code still undecoded.
+    pub truncated: bool,
 }
 
 mod indirect;
@@ -138,7 +141,14 @@ where
         .iter()
         .map(|&address| DiscoverSeed::new(address, FunctionOrigin::EntryPoint))
         .collect();
-    discover_functions_with_seeds(seeds.as_slice(), names, decode, read_memory, endian, max_instructions)
+    discover_functions_with_seeds(
+        seeds.as_slice(),
+        names,
+        decode,
+        read_memory,
+        endian,
+        max_instructions,
+    )
 }
 
 /// Recursively discover reachable code with explicit jump-table byte order and
@@ -207,15 +217,18 @@ where
     let mut by_address: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut jump_tables: Vec<JumpTable> = Vec::new();
     let mut internal_targets: BTreeSet<u64> = BTreeSet::new();
+    let mut truncated = false;
 
     'roots: while let Some((root, root_state, root_it)) = queue.pop_front() {
-        if !processed_roots.insert((root, root_state)) || decoded.contains_key(&(root, root_state)) {
+        if !processed_roots.insert((root, root_state)) || decoded.contains_key(&(root, root_state))
+        {
             continue;
         }
         let mut work: VecDeque<WorkLocation> = VecDeque::from([(root, root_state, root_it)]);
         let mut local_seen: BTreeSet<(u64, ExecutionState)> = BTreeSet::new();
         while let Some((addr, state, it_state)) = work.pop_front() {
             if decoded.len() >= max_instructions {
+                truncated = true;
                 break 'roots;
             }
             if !local_seen.insert((addr, state)) || decoded.contains_key(&(addr, state)) {
@@ -341,7 +354,8 @@ where
     let instructions: Vec<Instruction> = decoded.into_values().collect();
     let decoded_addresses: BTreeSet<u64> = by_address.keys().copied().collect();
     jump_tables.sort_by_key(|table| table.branch);
-    jump_tables.dedup_by(|later, earlier| later.branch == earlier.branch && later.table == earlier.table);
+    jump_tables
+        .dedup_by(|later, earlier| later.branch == earlier.branch && later.table == earlier.table);
     for table in &mut jump_tables {
         let mut seen = BTreeSet::new();
         table
@@ -369,6 +383,7 @@ where
         jump_tables,
         roots: initial_roots.into_iter().collect(),
         hints,
+        truncated,
     }
 }
 

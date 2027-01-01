@@ -13,7 +13,11 @@ pub(super) fn print_parsed_field(field: &crate::structures::ParsedField, depth: 
     if let Some(reference) = &field.reference {
         match reference.resolved_offset {
             Some(offset) => {
-                line.push_str(&format!(" -> {} {}", reference.space.label(), crate::util::hex_offset(offset)));
+                line.push_str(&format!(
+                    " -> {} {}",
+                    reference.space.label(),
+                    crate::util::hex_offset(offset)
+                ));
             }
             None => {
                 line.push_str(&format!(" -> {} (unresolved)", reference.space.label()));
@@ -92,11 +96,30 @@ pub(super) fn dex_summary_json(dex: &binary::dex::DexInfo) -> Value {
     })
 }
 
+pub(super) fn manifest_json(manifest: &binary::axml::AndroidManifest) -> Value {
+    json!({
+        "package": manifest.package,
+        "version_code": manifest.version_code,
+        "version_name": manifest.version_name,
+        "min_sdk": manifest.min_sdk,
+        "target_sdk": manifest.target_sdk,
+        "compile_sdk": manifest.compile_sdk,
+        "application_name": manifest.application_name,
+        "application_label": manifest.application_label,
+        "permissions": manifest.permissions,
+        "activities": manifest.activities,
+        "services": manifest.services,
+        "receivers": manifest.receivers,
+        "providers": manifest.providers,
+    })
+}
+
 pub(super) fn apk_summary_json(apk: &binary::apk::ApkInfo) -> Value {
     json!({
         "entries": apk.entries.len(),
         "dex_entries": apk.dexes.len(),
         "methods": apk.total_methods(),
+        "manifest": apk.manifest.as_ref().map(manifest_json),
         "entry_list": apk.entries.iter().map(|entry| json!({
             "name": entry.name,
             "compression": if entry.compression == 0 { "stored" } else { "deflate" },
@@ -151,6 +174,57 @@ pub(super) fn print_dex_summary(dex: &binary::dex::DexInfo) {
     }
 }
 
+pub(super) fn print_manifest(manifest: &binary::axml::AndroidManifest) {
+    if let Some(package) = &manifest.package {
+        println!("  package: {package}");
+    }
+    if manifest.version_name.is_some() || manifest.version_code.is_some() {
+        let version = manifest.version_name.as_deref().unwrap_or("?");
+        match manifest.version_code {
+            Some(code) => println!("  version: {version} ({code})"),
+            None => println!("  version: {version}"),
+        }
+    }
+    if manifest.min_sdk.is_some() || manifest.target_sdk.is_some() {
+        println!(
+            "  sdk: min {} · target {}",
+            manifest
+                .min_sdk
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "?".into()),
+            manifest
+                .target_sdk
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "?".into()),
+        );
+    }
+    if !manifest.permissions.is_empty() {
+        println!("  permissions ({}):", manifest.permissions.len());
+        for permission in manifest.permissions.iter().take(24) {
+            println!("    {permission}");
+        }
+        if manifest.permissions.len() > 24 {
+            println!("    … {} more", manifest.permissions.len() - 24);
+        }
+    }
+    for (label, items) in [
+        ("activities", &manifest.activities),
+        ("services", &manifest.services),
+        ("receivers", &manifest.receivers),
+        ("providers", &manifest.providers),
+    ] {
+        if !items.is_empty() {
+            println!("  {label} ({}):", items.len());
+            for item in items.iter().take(24) {
+                println!("    {item}");
+            }
+            if items.len() > 24 {
+                println!("    … {} more", items.len() - 24);
+            }
+        }
+    }
+}
+
 pub(super) fn print_apk_summary(apk: &binary::apk::ApkInfo) {
     println!(
         "apk: {} entries · {} DEX members · {} methods",
@@ -158,6 +232,9 @@ pub(super) fn print_apk_summary(apk: &binary::apk::ApkInfo) {
         apk.dexes.len(),
         apk.total_methods(),
     );
+    if let Some(manifest) = &apk.manifest {
+        print_manifest(manifest);
+    }
     for entry in apk.entries.iter().take(32) {
         let kind = if entry.is_manifest() {
             "manifest"
@@ -168,7 +245,11 @@ pub(super) fn print_apk_summary(apk: &binary::apk::ApkInfo) {
         } else {
             "file"
         };
-        let compression = if entry.compression == 0 { "stored" } else { "deflate" };
+        let compression = if entry.compression == 0 {
+            "stored"
+        } else {
+            "deflate"
+        };
         println!(
             "  entry {:<8} {:<8} {:>9} bytes  {}",
             kind, compression, entry.uncompressed_size, entry.name
@@ -236,16 +317,22 @@ pub(super) fn dwarf_summary_json(dwarf: &binary::dwarf::DwarfInfo) -> Value {
         "lines": dwarf.lines.len(),
         "functions": dwarf.functions.len(),
         "inlines": dwarf.inlines.len(),
+        "source": dwarf.source,
     })
 }
 
 pub(super) fn print_dwarf_summary(dwarf: &binary::dwarf::DwarfInfo) {
     println!(
-        "dwarf: {} files, {} lines, {} functions, {} inlines",
+        "dwarf: {} files, {} lines, {} functions, {} inlines{}",
         dwarf.files.len(),
         dwarf.lines.len(),
         dwarf.functions.len(),
-        dwarf.inlines.len()
+        dwarf.inlines.len(),
+        dwarf
+            .source
+            .as_ref()
+            .map(|source| format!(" (external: {source})"))
+            .unwrap_or_default()
     );
 }
 
@@ -450,11 +537,8 @@ pub(super) fn analysis_json(
 ) -> Value {
     let default_hints = FunctionHints::default();
     let coverage = trace.map(|trace| trace.coverage(instructions));
-    let summary = analyze_program_with_hints(
-        instructions,
-        symbol_names,
-        hints.unwrap_or(&default_hints),
-    );
+    let summary =
+        analyze_program_with_hints(instructions, symbol_names, hints.unwrap_or(&default_hints));
     let categories: BTreeMap<String, usize> = summary
         .categories
         .iter()
@@ -513,7 +597,12 @@ pub(super) fn analysis_json(
     let mut constant_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut constants = Vec::new();
     for (address, resolved) in &summary.constants {
+        let mut seen: Vec<(u64, inst_analysis::ConstantSource)> = Vec::new();
         for constant in resolved {
+            if seen.contains(&(constant.value, constant.source)) {
+                continue;
+            }
+            seen.push((constant.value, constant.source));
             *constant_sources
                 .entry(constant_source_label(constant.source))
                 .or_insert(0) += 1;
@@ -531,12 +620,11 @@ pub(super) fn analysis_json(
         .blocks
         .iter()
         .map(|block| {
-            let execution_count = coverage
-                .as_ref()
-                .map(|coverage| coverage.block_count_for_range(
-                    addr_value(block.start),
-                    addr_value(block.end),
-                ).unwrap_or(0));
+            let execution_count = coverage.as_ref().map(|coverage| {
+                coverage
+                    .block_count_for_range(addr_value(block.start), addr_value(block.end))
+                    .unwrap_or(0)
+            });
             let mut value = json!({
                 "id": block.id,
                 "start": addr_value(block.start),
@@ -661,11 +749,46 @@ pub(super) fn analysis_json(
             })
         })
         .collect();
+    let focus_function = focus.and_then(|address| {
+        summary.functions().iter().find(|function| {
+            address >= function.start && address <= function.end
+        })
+    }).map(|function| {
+        let source = dwarf
+            .and_then(|dwarf| dwarf.line_for(function.start))
+            .map(binary::dwarf::LineEntry::location);
+        json!({
+            "id": function.id,
+            "name": function.name,
+            "start": function.start,
+            "end": function.end,
+            "instruction_count": function.instruction_count,
+            "origin": function.origin.as_str(),
+            "confidence": function.confidence,
+            "callers": summary.call_graph.callers_of(function.id),
+            "callees": summary.call_graph.callees_of(function.id),
+            "source": source.as_ref().map(source_location_json),
+            "external_calls": summary.call_graph.external_calls.iter()
+                .filter(|edge| edge.from >= function.start && edge.from <= function.end)
+                .map(|edge| json!({
+                    "from": edge.from,
+                    "to": edge.to,
+                    "target_name": match edge.to {
+                        Some(to) if edge.kind == inst_analysis::CallKind::Metadata => metadata_name_at(instructions, edge.from, to),
+                        Some(to) => symbol_names.get(&to).cloned(),
+                        None => None,
+                    },
+                    "kind": format!("{:?}", edge.kind),
+                }))
+                .collect::<Vec<_>>(),
+        })
+    });
     json!({
         "name": name,
         "base": base,
         "size": size,
         "focus": focus,
+        "focus_function": focus_function,
         "instructions": instructions.len(),
         "categories": categories,
         "functions": functions,
@@ -854,7 +977,10 @@ pub(super) fn print_pdb_info(info: &binary::BinaryInfo) {
             for symbol in info.symbols.iter().take(64) {
                 println!(
                     "  {:#x} {:?} {} (size {})",
-                    symbol.address, symbol.kind, symbol.display_name(), symbol.size
+                    symbol.address,
+                    symbol.kind,
+                    symbol.display_name(),
+                    symbol.size
                 );
             }
             if info.symbols.len() > 64 {
@@ -971,11 +1097,8 @@ pub(super) fn print_analysis(
     );
     let default_hints = FunctionHints::default();
     let coverage = trace.map(|trace| trace.coverage(instructions));
-    let summary = analyze_program_with_hints(
-        instructions,
-        symbol_names,
-        hints.unwrap_or(&default_hints),
-    );
+    let summary =
+        analyze_program_with_hints(instructions, symbol_names, hints.unwrap_or(&default_hints));
     let categories: Vec<String> = summary
         .categories
         .iter()
@@ -994,7 +1117,8 @@ pub(super) fn print_analysis(
         if coverage.matched_instruction_events < trace.map_or(0, |t| t.summary.instruction_events) {
             println!(
                 "  mapped instruction events not in this slice: {} (unmatched in slice: {})",
-                trace.map_or(0, |t| t.summary.instruction_events)
+                trace
+                    .map_or(0, |t| t.summary.instruction_events)
                     .saturating_sub(coverage.matched_instruction_events),
                 coverage.unmatched_instruction_events,
             );
@@ -1013,9 +1137,23 @@ pub(super) fn print_analysis(
     });
     let focus_range = focus_function.map(|function| (function.start, function.end));
     if let Some(function) = focus_function {
+        let callers = summary.call_graph.callers_of(function.id);
+        let callees = summary.call_graph.callees_of(function.id);
         println!(
-            "focus: [{}] {} {:#x}..{:#x} ({} insns)",
-            function.id, function.name, function.start, function.end, function.instruction_count
+            "focus: [{}] {} {:#x}..{:#x} ({} insns) callers={:?} callees={:?}",
+            function.id,
+            function.name,
+            function.start,
+            function.end,
+            function.instruction_count,
+            callers
+                .iter()
+                .map(|id| names.get(id).copied().unwrap_or("?"))
+                .collect::<Vec<_>>(),
+            callees
+                .iter()
+                .map(|id| names.get(id).copied().unwrap_or("?"))
+                .collect::<Vec<_>>(),
         );
     }
     println!("functions ({}):", functions.len());
@@ -1098,7 +1236,12 @@ pub(super) fn print_analysis(
         if !in_focus(*address) {
             continue;
         }
+        let mut seen: Vec<(u64, inst_analysis::ConstantSource)> = Vec::new();
         for constant in constants {
+            if seen.contains(&(constant.value, constant.source)) {
+                continue;
+            }
+            seen.push((constant.value, constant.source));
             let key = match constant.source {
                 inst_analysis::ConstantSource::Immediate => "immediate",
                 inst_analysis::ConstantSource::BranchTarget => "branch-target",
@@ -1126,7 +1269,12 @@ pub(super) fn print_analysis(
         if !in_focus(*address) {
             continue;
         }
+        let mut seen: Vec<(u64, inst_analysis::ConstantSource)> = Vec::new();
         for constant in constants {
+            if seen.contains(&(constant.value, constant.source)) {
+                continue;
+            }
+            seen.push((constant.value, constant.source));
             if shown >= 16 {
                 break;
             }
@@ -1192,7 +1340,7 @@ pub(super) fn print_analysis(
     let xrefs = build_xrefs(instructions);
     let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (_, refs) in xrefs.iter() {
-        for reference in refs {
+        for reference in refs.iter().filter(|reference| in_focus(reference.from)) {
             let key = match reference.kind {
                 ReferenceKind::BranchTarget => "branch",
                 ReferenceKind::CallTarget => "call",
@@ -1216,6 +1364,7 @@ pub(super) fn print_analysis(
     let named: Vec<_> = xrefs
         .iter()
         .flat_map(|(_, refs)| refs.iter())
+        .filter(|reference| in_focus(reference.from))
         .filter_map(|reference| {
             symbol_names
                 .get(&reference.to)
@@ -1263,10 +1412,14 @@ pub(super) fn print_analysis(
             inst_analysis::MemoryRegion::Global { address } => format!("global {address:#x}"),
             inst_analysis::MemoryRegion::Indexed { base, offset } => {
                 let base = match base {
-                    inst_analysis::PointerTarget::Stack { offset: base_offset } => {
+                    inst_analysis::PointerTarget::Stack {
+                        offset: base_offset,
+                    } => {
                         format!("stack[{base_offset:+}]")
                     }
-                    inst_analysis::PointerTarget::Global { address } => format!("global {address:#x}"),
+                    inst_analysis::PointerTarget::Global { address } => {
+                        format!("global {address:#x}")
+                    }
                 };
                 format!("{base}{offset:+} indexed")
             }
@@ -1320,6 +1473,7 @@ mod tests {
         assert_eq!(summary["method_names"][0], "Lcom/example/Hello;->run()V");
 
         let apk = ApkInfo {
+            manifest: None,
             entries: vec![ApkEntry {
                 name: "classes.dex".into(),
                 compression: 0,

@@ -33,10 +33,7 @@ fn stroke_polyline(
 }
 
 fn arrow_head(points: &[(f32, f32)]) -> Option<[(f32, f32); 3]> {
-    let (end, prev) = (
-        points.last()?,
-        points.get(points.len().checked_sub(2)?)?,
-    );
+    let (end, prev) = (points.last()?, points.get(points.len().checked_sub(2)?)?);
     let dx = end.0 - prev.0;
     let dy = end.1 - prev.1;
     let length = (dx * dx + dy * dy).sqrt();
@@ -52,12 +49,7 @@ fn arrow_head(points: &[(f32, f32)]) -> Option<[(f32, f32); 3]> {
     Some([*end, left, right])
 }
 
-fn paint_arrow(
-    window: &mut Window,
-    origin: Point<Pixels>,
-    points: &[(f32, f32)],
-    color: u32,
-) {
+fn paint_arrow(window: &mut Window, origin: Point<Pixels>, points: &[(f32, f32)], color: u32) {
     let Some(triangle) = arrow_head(points) else {
         return;
     };
@@ -89,7 +81,11 @@ impl DisasmPanel {
         self.graph = Rc::new(view);
     }
 
-    pub(in crate::disasm_panel) fn set_graph_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+    pub(in crate::disasm_panel) fn set_graph_depth(
+        &mut self,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self.graph_depth == depth {
             return;
         }
@@ -104,7 +100,11 @@ impl DisasmPanel {
         cx.notify();
     }
 
-    pub(in crate::disasm_panel) fn toggle_graph_function(&mut self, function_id: u64, cx: &mut Context<Self>) {
+    pub(in crate::disasm_panel) fn toggle_graph_function(
+        &mut self,
+        function_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         if !self.graph_expanded.remove(&function_id) {
             self.graph_expanded.insert(function_id);
         }
@@ -112,7 +112,11 @@ impl DisasmPanel {
         cx.notify();
     }
 
-    pub(in crate::disasm_panel) fn focus_graph_function(&mut self, function_id: u64, cx: &mut Context<Self>) {
+    pub(in crate::disasm_panel) fn focus_graph_function(
+        &mut self,
+        function_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         if self.graph_focus != Some(function_id) {
             self.graph_focus = Some(function_id);
             self.graph_expanded.clear();
@@ -123,7 +127,11 @@ impl DisasmPanel {
     }
 
     #[allow(dead_code)]
-    pub(in crate::disasm_panel) fn focus_graph_address(&mut self, address: u64, cx: &mut Context<Self>) -> bool {
+    pub(in crate::disasm_panel) fn focus_graph_address(
+        &mut self,
+        address: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(function_id) = self
             .graph_model
             .as_ref()
@@ -140,16 +148,12 @@ impl DisasmPanel {
     pub(in crate::disasm_panel) fn enter_graph(&mut self, cx: &mut Context<Self>) {
         self.show_graph = true;
         if self.graph_focus.is_none() {
-            if let Some(function_id) = self
-                .rows
-                .get(self.selected_row)
-                .and_then(|row| {
-                    self.graph_model
-                        .as_ref()
-                        .as_ref()
-                        .and_then(|model| model.function_at(row.instruction.address_u64()))
-                })
-            {
+            if let Some(function_id) = self.rows.get(self.selected_row).and_then(|row| {
+                self.graph_model
+                    .as_ref()
+                    .as_ref()
+                    .and_then(|model| model.function_at(row.instruction.address_u64()))
+            }) {
                 self.graph_focus = Some(function_id);
                 self.graph_expanded.clear();
                 self.graph_expanded.insert(function_id);
@@ -226,6 +230,13 @@ impl DisasmPanel {
                     div()
                         .text_color(rgb(theme::DIRTY))
                         .child("· truncated to first 96 functions"),
+                )
+            })
+            .when(self.bytes_truncated || self.instructions_truncated, |el| {
+                el.child(
+                    div()
+                        .text_color(rgb(theme::DIRTY))
+                        .child("· listing truncated"),
                 )
             })
             .when(self.trace.is_some(), |el| {
@@ -347,11 +358,11 @@ impl DisasmPanel {
                 .font_family(mono.clone())
                 .text_size(px(9.0))
                 .cursor_pointer()
-                .child(
-                    div()
-                        .text_color(rgb(theme::MUTED))
-                        .child(if expanded { "▾" } else { "▸" }),
-                )
+                .child(div().text_color(rgb(theme::MUTED)).child(if expanded {
+                    "▾"
+                } else {
+                    "▸"
+                }))
                 .child(
                     div()
                         .text_color(rgb(if is_focus {
@@ -403,24 +414,27 @@ impl DisasmPanel {
                         .text_color(rgb(theme::FAINT))
                         .child(format!("{:#X}..{:#X}", function.start, function.end)),
                 )
-                .when(function.origin != inst_analysis::FunctionOrigin::Symbol, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(8.0))
-                            .text_color(rgb(if function.origin
-                                == inst_analysis::FunctionOrigin::Heuristic
-                            {
-                                theme::DIRTY
-                            } else {
-                                theme::MUTED
-                            }))
-                            .child(format!(
-                                "{} {}%",
-                                function.origin.as_str(),
-                                function.confidence
-                            )),
-                    )
-                })
+                .when(
+                    function.origin != inst_analysis::FunctionOrigin::Symbol,
+                    |el| {
+                        el.child(
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(rgb(
+                                    if function.origin == inst_analysis::FunctionOrigin::Heuristic {
+                                        theme::DIRTY
+                                    } else {
+                                        theme::MUTED
+                                    },
+                                ))
+                                .child(format!(
+                                    "{} {}%",
+                                    function.origin.as_str(),
+                                    function.confidence
+                                )),
+                        )
+                    },
+                )
                 .when_some(
                     function
                         .trace_executed_blocks
@@ -524,14 +538,10 @@ impl DisasmPanel {
                                 .border_color(rgb(theme::BORDER))
                                 .text_size(px(8.5))
                                 .font_family(mono.clone())
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme::ACCENT))
-                                        .child(format!(
-                                            "block #{} · {:#X}..{:#X}",
-                                            block.block, block.start_address, block.end_address
-                                        )),
-                                )
+                                .child(div().text_color(rgb(theme::ACCENT)).child(format!(
+                                    "block #{} · {:#X}..{:#X}",
+                                    block.block, block.start_address, block.end_address
+                                )))
                                 .when_some(trace_count, |el, count| {
                                     el.child(
                                         div()
@@ -565,8 +575,7 @@ impl DisasmPanel {
                                         panel.hovered_block == Some(block_id)
                                     };
                                     if changed {
-                                        panel.hovered_block =
-                                            hovered.then_some(block_id);
+                                        panel.hovered_block = hovered.then_some(block_id);
                                         cx.notify();
                                     }
                                 });

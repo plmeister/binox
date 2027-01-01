@@ -250,6 +250,7 @@ mod tests {
                 size: 0x100,
                 address: 0x401000,
                 executable: true,
+                nobits: false,
             }],
             image_base: 0,
             entry: None,
@@ -282,6 +283,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: Some(DwarfInfo {
+                source: None,
                 files: Vec::new(),
                 lines: Vec::new(),
                 functions: vec![DwarfFunction {
@@ -296,7 +298,10 @@ mod tests {
             }),
             go_pclntab: None,
         };
-        assert_eq!(resolve_code_name(&info, "main", false).unwrap(), Some(0x100));
+        assert_eq!(
+            resolve_code_name(&info, "main", false).unwrap(),
+            Some(0x100)
+        );
         assert_eq!(
             resolve_code_name(&info, "helper", true).unwrap(),
             Some(0x160)

@@ -44,7 +44,9 @@ pub fn parse_file(
         let size = size_str.parse::<u64>().unwrap_or(0);
 
         let data_off = pos + HEADER_SIZE;
-        let data_end = data_off.checked_add(size as usize).ok_or("archive member size overflow")?;
+        let data_end = data_off
+            .checked_add(size as usize)
+            .ok_or("archive member size overflow")?;
         if data_end > bytes.len() {
             return Err("archive member extends past end of file".into());
         }
@@ -56,6 +58,7 @@ pub fn parse_file(
                 size,
                 address: data_off as u64,
                 executable: false,
+                nobits: false,
             });
             symbols.push(Symbol {
                 name,

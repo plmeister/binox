@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use super::{
-    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab, read_u16,
-    read_u32, read_u64,
+    BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind, c_string, dwarf, gopclntab,
+    read_u16, read_u32, read_u64,
 };
 
 const MH_MAGIC_32: [u8; 4] = [0xCE, 0xFA, 0xED, 0xFE]; // little-endian 0xfeedface
@@ -101,7 +101,10 @@ pub struct FatSlice {
 
 impl FatSlice {
     pub fn label(&self) -> String {
-        format!("{} (offset {:#x}, {} bytes)", self.arch, self.offset, self.size)
+        format!(
+            "{} (offset {:#x}, {} bytes)",
+            self.arch, self.offset, self.size
+        )
     }
 }
 
@@ -364,9 +367,8 @@ fn parse_thin(
                     // `__TEXT` (cstrings, unwind info and DWARF live there too),
                     // so rely on instruction attributes/types and a name
                     // whitelist for legacy code sections.
-                    let instruction_attrs = flags
-                        & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
-                        != 0;
+                    let instruction_attrs =
+                        flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0;
                     let code_name = sectname == "__stubs"
                         || sectname == "__stub_helper"
                         || sectname == "__init"
@@ -406,10 +408,7 @@ fn parse_thin(
                     function_starts = Some((dataoff, datasize));
                 }
             }
-            LC_LOAD_DYLIB
-            | LC_LAZY_LOAD_DYLIB
-            | LC_LOAD_WEAK_DYLIB
-            | LC_REEXPORT_DYLIB
+            LC_LOAD_DYLIB | LC_LAZY_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB
             | LC_LOAD_UPWARD_DYLIB => {
                 if command.len() >= 12 {
                     let name_offset = read_u32(command, 8, le)? as usize;
@@ -560,9 +559,10 @@ fn parse_thin(
                         && start < section.address.saturating_add(section.size)
                 })
                 .map(|section| section.address.saturating_add(section.size));
-            let next = starts.get(index + 1).copied().filter(|&next| {
-                next > start && section_end.is_none_or(|end| next <= end)
-            });
+            let next = starts
+                .get(index + 1)
+                .copied()
+                .filter(|&next| next > start && section_end.is_none_or(|end| next <= end));
             let end = next.or(section_end).unwrap_or(start);
             let size = end.saturating_sub(start);
             if let Some(symbol) = symbols
@@ -584,7 +584,15 @@ fn parse_thin(
     }
 
     if let Some((dataoff, datasize)) = chained_fixups {
-        parse_chained_fixups(dataoff, datasize, len, read, &segments, &dylibs, &mut imports);
+        parse_chained_fixups(
+            dataoff,
+            datasize,
+            len,
+            read,
+            &segments,
+            &dylibs,
+            &mut imports,
+        );
     }
 
     let debug_sections: Vec<(String, u64, u64)> = all_sections
@@ -619,6 +627,7 @@ fn parse_thin(
             size: section.size,
             address: section.address,
             executable: section.executable,
+            nobits: false,
         })
         .collect();
     let go_pclntab = gopclntab::parse_in_sections(&sections, read);
@@ -859,7 +868,9 @@ fn parse_chained_segment(
     if page_size == 0 || page_size > 0x100_000 || page_count == 0 {
         return;
     }
-    let page_entries = page_count.min(1_000_000).min(data.len().saturating_sub(at + 22) / 2);
+    let page_entries = page_count
+        .min(1_000_000)
+        .min(data.len().saturating_sub(at + 22) / 2);
     for page in 0..page_entries {
         let Some(page_at) = at
             .checked_add(22)
@@ -875,7 +886,9 @@ fn parse_chained_segment(
         let mut hops = 0usize;
         while offset < page_size && hops < 100_000 {
             hops += 1;
-            let within_segment = (page as u64).saturating_mul(page_size).saturating_add(offset);
+            let within_segment = (page as u64)
+                .saturating_mul(page_size)
+                .saturating_add(offset);
             if within_segment.saturating_add(stride) > segment.filesize {
                 break;
             }
@@ -1027,13 +1040,14 @@ mod tests {
         // nlist_64 entries: `_main`, `_helper`, undefined `_puts`.
         let strings = b"\0_main\0_helper\0_puts\0";
         bytes[0x240..0x240 + strings.len()].copy_from_slice(strings);
-        let write_symbol = |bytes: &mut Vec<u8>, index: usize, strx: u32, n_type: u8, n_sect: u8, value: u64| {
-            let at = 0x200 + index * 16;
-            bytes[at..at + 4].copy_from_slice(&strx.to_le_bytes());
-            bytes[at + 4] = n_type;
-            bytes[at + 5] = n_sect;
-            bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
-        };
+        let write_symbol =
+            |bytes: &mut Vec<u8>, index: usize, strx: u32, n_type: u8, n_sect: u8, value: u64| {
+                let at = 0x200 + index * 16;
+                bytes[at..at + 4].copy_from_slice(&strx.to_le_bytes());
+                bytes[at + 4] = n_type;
+                bytes[at + 5] = n_sect;
+                bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            };
         write_symbol(&mut bytes, 0, 1, 0x0F, 1, base + 0x300);
         write_symbol(&mut bytes, 1, 7, 0x0F, 1, base + 0x320);
         write_symbol(&mut bytes, 2, 15, 0x01, 0, 0);
@@ -1280,9 +1294,11 @@ mod tests {
                 .map(|symbol| (symbol.address, symbol.size)),
             Some((0x1000, 0x20))
         );
-        assert!(info.sections.iter().any(|section| {
-            section.name == "__DWARF,__debug_info" && !section.executable
-        }));
+        assert!(
+            info.sections
+                .iter()
+                .any(|section| { section.name == "__DWARF,__debug_info" && !section.executable })
+        );
         assert_eq!(
             info.dwarf
                 .as_ref()

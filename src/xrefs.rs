@@ -172,6 +172,7 @@ mod tests {
             size: 0x20,
             address: 0x402000,
             executable: false,
+            nobits: false,
         }];
         let index = StringIndex::from_hits(&hits, &sections);
         let by_va = index.lookup(0x402000).expect("virtual address");
@@ -196,6 +197,7 @@ mod tests {
             size: data.len() as u64,
             address: 0x1000,
             executable: true,
+            nobits: false,
         };
         let hits = strings::scan_bytes(&data, 4);
         let index = StringIndex::from_hits(&hits, std::slice::from_ref(&section));
@@ -217,6 +219,7 @@ mod tests {
             size: data.len() as u64,
             address: 0x1000,
             executable: true,
+            nobits: false,
         };
         let refs = find_code_refs(
             Arch::X86_64,

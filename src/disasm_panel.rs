@@ -25,21 +25,23 @@ use gpui_kit::*;
 use crate::annotations::{Annotations, Location};
 use crate::app_model::{AppModel, PanelSlot};
 use crate::binary::dwarf::SourceLocation;
-use crate::source_map::SourceMap;
 use crate::binary::{BinaryFormat, Section, Symbol, raw_section};
+use crate::dependencies::{
+    DependencyHighlights, DependencySnapshot, highlights_for, snapshot_with_flow,
+};
 use crate::disasm::listing::{self, ListingRow};
 use crate::disasm::{Arch, DisasmOptions, InstructionExt};
-use crate::dependencies::{DependencyHighlights, DependencySnapshot, highlights_for, snapshot_with_flow};
 use crate::document::Document;
 use crate::interpretations::InterpretationSet;
+use crate::patch;
 use crate::selection::{
     AddressSpace, DocumentLocation, SelectionRange, SelectionState, next_selection_source,
 };
-use crate::workspace_view::Workspace;
-use crate::patch;
+use crate::source_map::SourceMap;
 use crate::strings;
 use crate::theme;
 use crate::util::{hex_offset, human_size};
+use crate::workspace_view::Workspace;
 use crate::xrefs::StringIndex;
 use inst_analysis::{Category, DensityBin, ProgramSummary, density_heatmap};
 
@@ -135,6 +137,10 @@ pub struct DisasmPanel {
     /// the user-triggered scan.
     external_refs: Vec<ExternalRef>,
     external_refs_target: Option<u64>,
+    /// True when the selected section was longer than the decode byte cap.
+    bytes_truncated: bool,
+    /// True when decoding reached the instruction-count cap.
+    instructions_truncated: bool,
     annotations: Annotations,
     /// Verification state of the project sidecar loaded for this document.
     project_status: crate::project::ProjectStatus,
@@ -158,6 +164,33 @@ pub struct DisasmPanel {
     error: Option<String>,
     status: SharedString,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One function referenced by a [`FunctionSummary`].
+#[derive(Clone, Debug)]
+pub(crate) struct FunctionRef {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Selected-function summary derived from the section call graph and rows.
+#[derive(Clone, Debug)]
+pub(crate) struct FunctionSummary {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+    pub origin: &'static str,
+    pub confidence: u8,
+    pub instruction_count: usize,
+    pub block_count: usize,
+    pub callers: Vec<FunctionRef>,
+    pub callees: Vec<FunctionRef>,
+    /// Unique string operands referenced by instructions in the function.
+    pub strings: Vec<(u64, String)>,
+    pub section_offset: u64,
+    pub section_name: String,
+    pub filtered: bool,
 }
 
 /// Snapshot of the options shown in the application's Disassembly menu.

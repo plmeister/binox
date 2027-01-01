@@ -3,6 +3,7 @@
 //! sections.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 
 use gimli::{
     AttributeValue, DebuggingInformationEntry, Dwarf, EndianSlice, Error, FileEntry,
@@ -75,14 +76,15 @@ pub struct DwarfInfo {
     pub lines: Vec<LineEntry>,
     pub functions: Vec<DwarfFunction>,
     pub inlines: Vec<DwarfInline>,
+    /// Where the debug information came from: `None` for embedded DWARF, or
+    /// the path of an external debug file loaded via build-id/debuglink.
+    pub source: Option<String>,
 }
 
 impl DwarfInfo {
     /// Source line covering `address`, if the line table maps it.
     pub fn line_for(&self, address: u64) -> Option<&LineEntry> {
-        let after = self
-            .lines
-            .partition_point(|entry| entry.address <= address);
+        let after = self.lines.partition_point(|entry| entry.address <= address);
         let entry = self.lines.get(after.checked_sub(1)?)?;
         (address >= entry.address && address < entry.end).then_some(entry)
     }
@@ -120,6 +122,30 @@ pub fn canonical_section_name(name: &str) -> Option<String> {
     }
     let rest = section.strip_prefix("__debug_")?;
     Some(format!(".debug_{rest}"))
+}
+
+/// Decompress an ELF `SHF_COMPRESSED` section (`Elf{32,64}_Chdr` followed by
+/// a zlib stream). Returns `None` for unsupported compression types or if the
+/// decompressed size does not match the header.
+pub fn decompress_elf_section(data: &[u8], is_64: bool, le: bool) -> Option<Vec<u8>> {
+    let (ch_type, ch_size, body) = if is_64 {
+        // Elf64_Chdr: ch_type(4), ch_reserved(4), ch_size(8), ch_addralign(8)
+        let kind = super::read_u32(data, 0, le).ok()?;
+        let size = super::read_u64(data, 8, le).ok()?;
+        (kind, size, data.get(24..)?)
+    } else {
+        let kind = super::read_u32(data, 0, le).ok()?;
+        let size = super::read_u32(data, 4, le).ok()? as u64;
+        (kind, size, data.get(12..)?)
+    };
+    // ELFCOMPRESS_ZLIB == 1. Other algorithms are not supported.
+    if ch_type != 1 || ch_size == 0 || ch_size > MAX_SECTION_BYTES {
+        return None;
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(body);
+    let mut out = Vec::with_capacity(ch_size.min(4 * 1024 * 1024) as usize);
+    decoder.by_ref().take(ch_size).read_to_end(&mut out).ok()?;
+    (out.len() as u64 == ch_size).then_some(out)
 }
 
 /// Read all recognised DWARF sections from `(name, file_offset, size)` records.
@@ -174,18 +200,16 @@ pub fn parse(sections: &BTreeMap<String, Vec<u8>>, endian: RunTimeEndian) -> Opt
 
     info.files = files.into_iter().collect();
     info.lines.sort_by_key(|entry| entry.address);
-    info.lines.dedup_by(|later, earlier| later.address == earlier.address);
+    info.lines
+        .dedup_by(|later, earlier| later.address == earlier.address);
     info.functions.sort_by(|a, b| {
         a.low_pc
             .cmp(&b.low_pc)
             .then_with(|| a.high_pc.cmp(&b.high_pc))
             .then_with(|| a.name.cmp(&b.name))
     });
-    info.functions.dedup_by(|a, b| {
-        a.low_pc == b.low_pc
-            && a.high_pc == b.high_pc
-            && a.name == b.name
-    });
+    info.functions
+        .dedup_by(|a, b| a.low_pc == b.low_pc && a.high_pc == b.high_pc && a.name == b.name);
     info.inlines.sort_by(|a, b| {
         a.low_pc
             .cmp(&b.low_pc)
@@ -261,10 +285,7 @@ fn parse_unit<'a>(
             let address = row.address();
             if row.end_sequence() {
                 for index in 0..pending.len() {
-                    let end = pending
-                        .get(index + 1)
-                        .map(|next| next.0)
-                        .unwrap_or(address);
+                    let end = pending.get(index + 1).map(|next| next.0).unwrap_or(address);
                     if end <= pending[index].0 {
                         continue;
                     }
@@ -491,10 +512,7 @@ fn resolve_file_entry<'a>(
 fn join_path(directory: &str, path: &str) -> String {
     let absolute = path.starts_with('/')
         || path.starts_with('\\')
-        || path
-            .as_bytes()
-            .get(1)
-            .is_some_and(|&byte| byte == b':');
+        || path.as_bytes().get(1).is_some_and(|&byte| byte == b':');
     if absolute || directory.is_empty() {
         return path.to_string();
     }
@@ -705,6 +723,34 @@ pub(crate) mod tests {
         assert_eq!(canonical_section_name(".text"), None);
         assert_eq!(canonical_section_name("__TEXT,__text"), None);
         assert_eq!(short_path("/a/b/test.c"), "test.c");
+    }
+
+    #[test]
+    fn decompresses_elf_compressed_sections_and_rejects_unknown_types() {
+        use std::io::Write as _;
+        let payload = b"compressed debug payload".repeat(20);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut section = Vec::new();
+        section.extend_from_slice(&1u32.to_le_bytes()); // ELFCOMPRESS_ZLIB
+        section.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        section.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        section.extend_from_slice(&1u64.to_le_bytes()); // addralign
+        section.extend_from_slice(&compressed);
+        let decoded = decompress_elf_section(&section, true, true).expect("decompressed");
+        assert_eq!(decoded, payload);
+
+        // Unsupported compression type returns None.
+        section[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decompress_elf_section(&section, true, true).is_none());
+
+        // Declared uncompressed size mismatch is rejected.
+        section[0..4].copy_from_slice(&1u32.to_le_bytes());
+        section[8..16].copy_from_slice(&((payload.len() + 1) as u64).to_le_bytes());
+        assert!(decompress_elf_section(&section, true, true).is_none());
     }
 
     #[test]

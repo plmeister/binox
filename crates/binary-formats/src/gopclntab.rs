@@ -79,9 +79,7 @@ pub struct GoPclntabInfo {
 impl GoPclntabInfo {
     /// Source line covering `address`, if the Go line table maps it.
     pub fn line_for(&self, address: u64) -> Option<&GoLine> {
-        let after = self
-            .lines
-            .partition_point(|line| line.address <= address);
+        let after = self.lines.partition_point(|line| line.address <= address);
         let line = self.lines.get(after.checked_sub(1)?)?;
         (address >= line.address && address < line.end).then_some(line)
     }
@@ -116,7 +114,10 @@ pub fn apply_symbols(info: &GoPclntabInfo, symbols: &mut Vec<Symbol>) {
             if existing.size == 0 {
                 existing.size = size;
             }
-        } else if !symbols.iter().any(|symbol| symbol.address == function.entry) {
+        } else if !symbols
+            .iter()
+            .any(|symbol| symbol.address == function.entry)
+        {
             symbols.push(Symbol {
                 name: function.name.clone(),
                 address: function.entry,
@@ -142,9 +143,7 @@ pub fn parse_in_sections(
         .min()
         .unwrap_or(0);
     let named = sections.iter().filter(|section| {
-        section.size >= 16
-            && section.size <= MAX_TABLE_BYTES
-            && section.name.contains("gopclntab")
+        section.size >= 16 && section.size <= MAX_TABLE_BYTES && section.name.contains("gopclntab")
     });
     for section in named {
         let data = read(section.offset, section.size as usize);
@@ -157,26 +156,24 @@ pub fn parse_in_sections(
             return Some(info);
         }
     }
-    // No dedicated section (PE, or a stripped/custom layout). Scan data
-    // sections for the header magic.
+    // No dedicated section (PE embeds the table inside `.rdata`). Only scan
+    // data sections that can carry an embedded table; scanning every large
+    // `.rodata`/`.data` section for the magic makes non-Go ELF binaries pay a
+    // large cost for false-positive candidates.
     for section in sections.iter().filter(|section| {
-        !section.executable && section.size >= 16 && section.size <= MAX_TABLE_BYTES
+        !section.executable
+            && section.size >= 16
+            && section.size <= MAX_TABLE_BYTES
+            && section.name.to_ascii_lowercase().contains("rdata")
     }) {
         let data = read(section.offset, section.size as usize);
         if data.len() < 16 {
             continue;
         }
-        let candidates = data
-            .windows(4)
-            .enumerate()
-            .filter_map(|(index, bytes)| {
-                let value = u32::from_le_bytes(bytes.try_into().ok()?);
-                (matches!(
-                    value,
-                    MAGIC_12 | MAGIC_116 | MAGIC_118 | MAGIC_120
-                ))
-                .then_some(index)
-            });
+        let candidates = data.windows(4).enumerate().filter_map(|(index, bytes)| {
+            let value = u32::from_le_bytes(bytes.try_into().ok()?);
+            (matches!(value, MAGIC_12 | MAGIC_116 | MAGIC_118 | MAGIC_120)).then_some(index)
+        });
         for index in candidates {
             if let Some(info) = parse(&data[index..], text_hint)
                 && !info.functions.is_empty()
@@ -241,9 +238,8 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
             read_u32(at).map(u64::from)
         }
     };
-    let header_word = |word: usize| -> Option<u64> {
-        read_ptr(8usize.checked_add(word.checked_mul(ptr_size)?)?)
-    };
+    let header_word =
+        |word: usize| -> Option<u64> { read_ptr(8usize.checked_add(word.checked_mul(ptr_size)?)?) };
 
     let nfunc_value = header_word(0)?;
     if nfunc_value > MAX_FUNCTIONS as u64 {
@@ -350,9 +346,7 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
         let text = String::from_utf8_lossy(&tail[..end]).into_owned();
         (!text.is_empty()).then_some(text)
     };
-    let function_name = |offset: u64| -> Option<String> {
-        c_string(name_table, to_usize(offset)?)
-    };
+    let function_name = |offset: u64| -> Option<String> { c_string(name_table, to_usize(offset)?) };
 
     let functab_field = |index: usize| -> Option<u64> {
         let at = functab_base.checked_add(index.checked_mul(ftab_field_size)?)?;
@@ -422,13 +416,7 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
         let pcln_off = func_field(base, 6).unwrap_or(0);
         let cu_offset = func_field(base, 8).unwrap_or(0);
 
-        let pcfile_segments = decode_pc_table(
-            data,
-            pctab_base,
-            pcfile_off,
-            entry,
-            quantum,
-        );
+        let pcfile_segments = decode_pc_table(data, pctab_base, pcfile_off, entry, quantum);
         let line_segments = decode_pc_table(data, pctab_base, pcln_off, entry, quantum);
 
         let resolve_file = |fileno: i32| -> Option<String> {
@@ -440,7 +428,8 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
                 if fileno == 0 {
                     return None;
                 }
-                let off_at = filetab_base.checked_add(to_usize(u64::from(fileno))?.checked_mul(4)?)?;
+                let off_at =
+                    filetab_base.checked_add(to_usize(u64::from(fileno))?.checked_mul(4)?)?;
                 let string_off = to_usize(u64::from(read_u32(off_at)?))?;
                 return c_string(data, string_off);
             }
@@ -489,11 +478,7 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
         });
     }
 
-    lines.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.end.cmp(&b.end))
-    });
+    lines.sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.end.cmp(&b.end)));
     lines.dedup_by(|later, earlier| {
         later.address == earlier.address
             && later.end == earlier.end
@@ -506,8 +491,7 @@ pub fn parse(data: &[u8], text_base_hint: u64) -> Option<GoPclntabInfo> {
     let line_lookup = |address: u64| -> Option<(String, u32)> {
         let after = lines.partition_point(|line| line.address <= address);
         let line = lines.get(after.checked_sub(1)?)?;
-        (address >= line.address && address < line.end)
-            .then(|| (line.file.clone(), line.line))
+        (address >= line.address && address < line.end).then(|| (line.file.clone(), line.line))
     };
     for function in &mut functions {
         if let Some((file, line)) = line_lookup(function.entry) {
@@ -705,6 +689,7 @@ mod tests {
                 size: 16,
                 address: 0x1000,
                 executable: true,
+                nobits: false,
             },
             Section {
                 name: ".gopclntab".into(),
@@ -712,6 +697,7 @@ mod tests {
                 size: fixture.len() as u64,
                 address: 0x2000,
                 executable: false,
+                nobits: false,
             },
         ];
         let read = |offset: u64, len: usize| -> Vec<u8> {
@@ -732,6 +718,7 @@ mod tests {
                 size: 16,
                 address: 0x1000,
                 executable: true,
+                nobits: false,
             },
             Section {
                 name: ".rdata".into(),
@@ -739,6 +726,7 @@ mod tests {
                 size: embedded.len() as u64,
                 address: 0x2000,
                 executable: false,
+                nobits: false,
             },
         ];
         let read = |offset: u64, len: usize| -> Vec<u8> {

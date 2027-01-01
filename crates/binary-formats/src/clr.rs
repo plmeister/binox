@@ -165,7 +165,8 @@ fn parse_metadata(
     // the entry token available through the MethodDef name.
     let _ = entry_point_token;
     // Stable method order by RVA (then token), matching execution layout.
-    info.methods.sort_by_key(|method| (method.rva, method.token));
+    info.methods
+        .sort_by_key(|method| (method.rva, method.token));
     Ok(info)
 }
 
@@ -207,13 +208,7 @@ impl TableLayout {
             // MethodPtr: MethodDef index.
             5 => self.method_index_size,
             // MethodDef: RVA + ImplFlags + Flags + Name + Signature + ParamList.
-            6 => {
-                4 + 2
-                    + 2
-                    + self.string_size
-                    + self.blob_size
-                    + self.param_index_size
-            }
+            6 => 4 + 2 + 2 + self.string_size + self.blob_size + self.param_index_size,
             // ParamPtr: Param index.
             7 => self.param_index_size,
             // Param: Flags + Sequence + Name.
@@ -290,7 +285,11 @@ fn parse_tables(
                 let ns_idx = read_index(tables, at, layout.string_size)?;
                 let name = heap_string(strings, name_idx);
                 let ns = heap_string(strings, ns_idx);
-                type_ref_names.push(if ns.is_empty() { name } else { format!("{ns}.{name}") });
+                type_ref_names.push(if ns.is_empty() {
+                    name
+                } else {
+                    format!("{ns}.{name}")
+                });
                 cursor += row_size;
             }
         } else if table == 2 {
@@ -400,7 +399,8 @@ fn parse_tables(
     }
     // TypeRef tokens (TypeRef table is 0x01) used by MemberRef parents.
     for (index, name) in type_ref_names.iter().enumerate() {
-        info.token_names.insert(0x0100_0000 | (index + 1) as u32, name.clone());
+        info.token_names
+            .insert(0x0100_0000 | (index + 1) as u32, name.clone());
     }
     for (index, type_def) in type_defs.iter().enumerate() {
         let name = if type_def.namespace.is_empty() {
@@ -408,13 +408,18 @@ fn parse_tables(
         } else {
             format!("{}.{}", type_def.namespace, type_def.name)
         };
-        info.token_names.insert(0x0200_0000 | (index + 1) as u32, name);
+        info.token_names
+            .insert(0x0200_0000 | (index + 1) as u32, name);
     }
     // MemberRef table (0x0A): external method/field references. Resolve the
     // declaring type from the MemberRefParent coded index where possible.
     for table in 7..10 {
         cursor = cursor
-            .checked_add(layout.row_size(table).saturating_mul(layout.rows[table] as usize))
+            .checked_add(
+                layout
+                    .row_size(table)
+                    .saturating_mul(layout.rows[table] as usize),
+            )
             .ok_or_else(|| "CLI table offset overflow".to_string())?;
     }
     let member_ref_count = layout.rows[10] as usize;
@@ -424,7 +429,11 @@ fn parse_tables(
             break;
         }
         let class = read_index(tables, cursor, layout.member_ref_parent_size)?;
-        let name_idx = read_index(tables, cursor + layout.member_ref_parent_size, layout.string_size)?;
+        let name_idx = read_index(
+            tables,
+            cursor + layout.member_ref_parent_size,
+            layout.string_size,
+        )?;
         let name = heap_string(strings, name_idx);
         let tag = class & 0x07;
         let parent_rid = (class >> 3) as usize;
@@ -437,7 +446,9 @@ fn parse_tables(
                 }
             }),
             1 => type_ref_names.get(parent_rid.saturating_sub(1)).cloned(),
-            3 => methods_raw.get(parent_rid.saturating_sub(1)).map(|m| m.name.clone()),
+            3 => methods_raw
+                .get(parent_rid.saturating_sub(1))
+                .map(|m| m.name.clone()),
             _ => None,
         };
         let full = match parent {
@@ -538,7 +549,6 @@ fn rva_to_offset(sections: &[Section], rva: u64) -> Option<u64> {
     })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +625,7 @@ mod tests {
             size: 0x100,
             address: 0x2000,
             executable: true,
+            nobits: false,
         }];
         (root, sections)
     }
@@ -643,7 +654,10 @@ mod tests {
         assert_eq!(method.rva, 0x2000);
         assert_eq!(method.il_offset, 0x201);
         assert_eq!(method.il, [0x17, 0x2A]);
-        assert_eq!(info.token_names.get(&0x0200_0001).map(String::as_str), Some("Program"));
+        assert_eq!(
+            info.token_names.get(&0x0200_0001).map(String::as_str),
+            Some("Program")
+        );
         assert_eq!(
             info.token_names.get(&0x0600_0001).map(String::as_str),
             Some("Program::Main")

@@ -9,7 +9,9 @@
 
 use std::io::Read;
 
-use super::{BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64};
+use super::{
+    BinaryFormat, BinaryInfo, Section, Symbol, SymbolKind, c_string, read_u16, read_u32, read_u64,
+};
 
 const MSF_MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
 const MAX_PDB_BYTES: u64 = 64 * 1024 * 1024;
@@ -150,7 +152,7 @@ fn parse_portable(
         pdb: Some(info),
         wasm: None,
         dwarf: None,
-            go_pclntab: None,
+        go_pclntab: None,
     }))
 }
 
@@ -248,7 +250,9 @@ pub fn parse_embedded_portable(
             }
             let expected = read_u32(&data, 4, true)? as usize;
             if expected > MAX_PDB_BYTES as usize {
-                return Err(format!("embedded portable PDB size {expected} is too large"));
+                return Err(format!(
+                    "embedded portable PDB size {expected} is too large"
+                ));
             }
             let decoder = flate2::read::DeflateDecoder::new(&data[8..]);
             let mut decompressed = Vec::with_capacity(expected);
@@ -310,11 +314,7 @@ fn rva_to_offset(sections: &[Section], rva: u64) -> Option<u64> {
     })
 }
 
-fn find_stream<'a>(
-    buf: &'a [u8],
-    streams: &[PortableStream],
-    wanted: &str,
-) -> Option<&'a [u8]> {
+fn find_stream<'a>(buf: &'a [u8], streams: &[PortableStream], wanted: &str) -> Option<&'a [u8]> {
     let stream = streams.iter().find(|stream| stream.name == wanted)?;
     let end = stream.offset.checked_add(stream.size)?;
     (end <= buf.len()).then(|| &buf[stream.offset..end])
@@ -357,9 +357,7 @@ fn parse_portable_tables(tables: &[u8], blob: &[u8]) -> Result<PdbInfo, String> 
             // MethodDebugInformation: Document + SequencePoints (Blob).
             0x31 => index_size(0x30) + blob_size,
             // LocalScope: Method + ImportScope + VariableList + ConstantList + StartOffset + Length.
-            0x32 => {
-                index_size(6) + index_size(0x35) + index_size(0x33) + index_size(0x34) + 4 + 4
-            }
+            0x32 => index_size(6) + index_size(0x35) + index_size(0x33) + index_size(0x34) + 4 + 4,
             // LocalVariable: Attributes + Index + Name (Blob).
             0x33 => 2 + 2 + blob_size,
             // LocalConstant: Name (Blob) + Signature (Blob).
@@ -501,10 +499,7 @@ fn decode_document_name(blob: &[u8], name_index: u32) -> Result<String, String> 
     Ok(parts.join(&separator.to_string()))
 }
 
-fn decode_sequence_points(
-    blob: &[u8],
-    row_document: u32,
-) -> Result<Vec<SequencePoint>, String> {
+fn decode_sequence_points(blob: &[u8], row_document: u32) -> Result<Vec<SequencePoint>, String> {
     if blob.is_empty() {
         return Ok(Vec::new());
     }
@@ -669,10 +664,7 @@ fn parse_native(
         return Ok(None);
     }
     let block_size = read_u32(&sb, 32, true)? as usize;
-    if block_size < 512
-        || block_size > 1 << 20
-        || !block_size.is_power_of_two()
-    {
+    if block_size < 512 || block_size > 1 << 20 || !block_size.is_power_of_two() {
         return Err(format!("unsupported MSF block size {block_size}"));
     }
     let num_blocks = read_u32(&sb, 40, true)? as usize;
@@ -843,6 +835,7 @@ fn parse_native(
                 size,
                 address: virtual_address,
                 executable,
+                nobits: false,
             });
         }
     }
@@ -874,7 +867,7 @@ fn parse_native(
         pdb: Some(pdb),
         wasm: None,
         dwarf: None,
-            go_pclntab: None,
+        go_pclntab: None,
     }))
 }
 
@@ -1072,11 +1065,8 @@ mod tests {
         push_u16(&mut tables, 0);
         push_u16(&mut tables, 0);
 
-        let streams: Vec<(&str, Vec<u8>)> = vec![
-            ("#Pdb", vec![0u8; 32]),
-            ("#~", tables),
-            ("#Blob", blob),
-        ];
+        let streams: Vec<(&str, Vec<u8>)> =
+            vec![("#Pdb", vec![0u8; 32]), ("#~", tables), ("#Blob", blob)];
         let mut root = Vec::new();
         root.extend_from_slice(b"BSJB");
         push_u16(&mut root, 1); // major
@@ -1258,8 +1248,7 @@ mod tests {
         dbi[48..52].copy_from_slice(&22u32.to_le_bytes()); // optional debug header size
         dbi[58..60].copy_from_slice(&0x8664u16.to_le_bytes()); // machine x64
         for index in 0..11 {
-            dbi[64 + index * 2..64 + index * 2 + 2]
-                .copy_from_slice(&0xFFFFu16.to_le_bytes());
+            dbi[64 + index * 2..64 + index * 2 + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
         }
         dbi[64 + 5 * 2..64 + 5 * 2 + 2].copy_from_slice(&5u16.to_le_bytes()); // SectionHdr
 

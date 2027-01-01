@@ -11,6 +11,6 @@ pub use binary_core::{
 };
 #[allow(unused_imports)]
 pub use binary_formats::{
-    AddressDescription, BinaryInfo, apk, attach_sibling_pdb, clr, dex, dwarf, elf, gopclntab, java, macho,
-    parse_file, parse_file_with_macho_slice, pdb, pe, wasm,
+    AddressDescription, BinaryInfo, apk, attach_external_debug, attach_sibling_pdb, axml, clr, dex,
+    dwarf, elf, gopclntab, java, macho, parse_file, parse_file_with_macho_slice, pdb, pe, wasm,
 };

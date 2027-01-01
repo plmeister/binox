@@ -12,7 +12,8 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _}, h_flex,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
@@ -30,23 +31,20 @@ use crate::document::Document;
 use crate::file_panel::{FilePanel, HexLayout};
 use crate::map_panel::{MapKind, MapPanel};
 use crate::panels::{
-    ComparePanel, CursorDataPanel, DependencyPanel, InstructionSearchPanel, StructuresPanel,
-    SymbolsPanel, ToolsPanel,
+    ComparePanel, CursorDataPanel, DependencyPanel, FunctionSummaryPanel, InstructionSearchPanel,
+    StructuresPanel, SymbolsPanel, ToolsPanel, XrefsPanel,
 };
 use crate::strings_panel::StringsPanel;
 use crate::theme;
 use crate::util::{hex_offset, human_size, resolve_path};
-use crate::workspace_types::{
-    DockSite, SiteSlot, WorkspaceDefinition, WorkspaceType,
-};
 use crate::workspace::{
     Binox, CloseTab, Disassemble, DockWorkspace, NewDisasmView, NewDoc, NewHexView, NextTab,
-    OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenInstructionSearch,
-    OpenPath,
-    OpenStructures, OpenStrings, PopOutWorkspace, PrevTab,
-    RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock, ToggleNavigator,
-    UndoEdit,
+    OpenByteMap, OpenCompare, OpenCursorData, OpenDependencies, OpenEntropy, OpenFunctionSummary,
+    OpenInstructionSearch, OpenPath, OpenStrings, OpenStructures, OpenXrefs, PopOutWorkspace,
+    PrevTab, RedoEdit, SaveAs, SaveDoc, StartupTab, ToggleBottomDock, ToggleLeftDock,
+    ToggleNavigator, UndoEdit,
 };
+use crate::workspace_types::{DockSite, SiteSlot, WorkspaceDefinition, WorkspaceType};
 
 const DOCK_VERSION: usize = 1;
 
@@ -142,6 +140,8 @@ pub(super) struct DockEnvironment {
     structures_panel: Option<WeakEntity<StructuresPanel>>,
     instruction_search_panel: Option<WeakEntity<InstructionSearchPanel>>,
     dependency_panel: Option<WeakEntity<DependencyPanel>>,
+    function_panel: Option<WeakEntity<FunctionSummaryPanel>>,
+    xrefs_panel: Option<WeakEntity<XrefsPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 

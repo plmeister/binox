@@ -267,6 +267,7 @@ pub fn parse_file(
             size: size as u64,
             address: payload_start as u64,
             executable: false,
+            nobits: false,
         });
         pos = payload_end;
     }
@@ -368,7 +369,7 @@ pub fn parse_file(
             imported_function_count: imported_count,
         }),
         dwarf: None,
-            go_pclntab: None,
+        go_pclntab: None,
     }))
 }
 
@@ -742,7 +743,10 @@ mod tests {
         let body1 = &wasm.functions[1];
         let offset1 = body1.code_offset.unwrap() as usize;
         assert_eq!(body1.code_size, Some(6));
-        assert_eq!(&bytes[offset1..offset1 + 6], [0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B]);
+        assert_eq!(
+            &bytes[offset1..offset1 + 6],
+            [0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B]
+        );
         let body2 = &wasm.functions[2];
         let offset2 = body2.code_offset.unwrap() as usize;
         assert_eq!(body2.code_size, Some(3));

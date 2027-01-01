@@ -2,11 +2,11 @@
 //! document, with click-to-navigate into the disassembly tab.
 
 use super::*;
-use gpui_kit::component::Selectable as _;
 use crate::binary::{BinaryInfo, SymbolKind};
 use crate::document::Document;
 use crate::util::hex_offset;
 use crate::workspace_view::Workspace;
+use gpui_kit::component::Selectable as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
@@ -39,9 +39,10 @@ fn push_unique(entries: &mut Vec<NavEntry>, entry: NavEntry) {
     if entry.name.is_empty() {
         return;
     }
-    if entries.iter().any(|existing| {
-        existing.name == entry.name && existing.address == entry.address
-    }) {
+    if entries
+        .iter()
+        .any(|existing| existing.name == entry.name && existing.address == entry.address)
+    {
         return;
     }
     entries.push(entry);
@@ -251,7 +252,11 @@ pub fn collect_nav_entries(info: &BinaryInfo, tab: NavTab) -> Vec<NavEntry> {
                     SymbolKind::Other => "sym",
                 };
                 let detail = if symbol.size > 0 {
-                    format!("{kind} · {} · {} bytes", hex_offset(symbol.address), symbol.size)
+                    format!(
+                        "{kind} · {} · {} bytes",
+                        hex_offset(symbol.address),
+                        symbol.size
+                    )
                 } else {
                     format!("{kind} · {}", hex_offset(symbol.address))
                 };
@@ -266,11 +271,7 @@ pub fn collect_nav_entries(info: &BinaryInfo, tab: NavTab) -> Vec<NavEntry> {
             }
         }
     }
-    entries.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.name.cmp(&b.name)));
     entries
 }
 
@@ -469,7 +470,7 @@ impl Render for SymbolsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_nav_entries, NavTab};
+    use super::{NavTab, collect_nav_entries};
     use crate::binary::dwarf::{DwarfFunction, DwarfInfo};
     use crate::binary::wasm::{WasmFunction, WasmInfo};
     use crate::binary::{BinaryFormat, BinaryInfo, Import, Section, Symbol, SymbolKind};
@@ -483,6 +484,7 @@ mod tests {
                 size: 0x100,
                 address: 0x401000,
                 executable: true,
+                nobits: false,
             }],
             image_base: 0,
             entry: Some(0x401000),
@@ -515,6 +517,7 @@ mod tests {
             pdb: None,
             wasm: None,
             dwarf: Some(DwarfInfo {
+                source: None,
                 files: Vec::new(),
                 lines: Vec::new(),
                 functions: vec![DwarfFunction {
@@ -595,6 +598,7 @@ mod tests {
         apk_info.dex = None;
         apk_info.symbols.clear();
         apk_info.apk = Some(ApkInfo {
+            manifest: None,
             entries: Vec::new(),
             dexes: vec![
                 ApkDex {

@@ -22,7 +22,7 @@ pub fn looks_like_coff(head: &[u8]) -> bool {
     let sections = u16::from_le_bytes([head[2], head[3]]);
     let opt_header_size = u16::from_le_bytes([head[16], head[17]]);
     let characteristics = u16::from_le_bytes([head[18], head[19]]);
-    
+
     let valid_machine = matches!(machine, 0x014c | 0x8664 | 0x01c0 | 0xaa64 | 0x0162 | 0x0166);
     valid_machine && sections > 0 && opt_header_size == 0 && (characteristics & 0x0002) != 0
 }
@@ -51,7 +51,11 @@ pub fn parse_file(
 
     let sections_start = COFF_HEADER_SIZE;
     let sections_end = sections_start
-        .checked_add(section_count.checked_mul(SECTION_HEADER_SIZE).ok_or("COFF sections overflow")?)
+        .checked_add(
+            section_count
+                .checked_mul(SECTION_HEADER_SIZE)
+                .ok_or("COFF sections overflow")?,
+        )
         .ok_or("COFF sections offset overflow")?;
     if sections_end > bytes.len() {
         return Err("COFF section headers extend past end of file".into());
@@ -75,7 +79,8 @@ pub fn parse_file(
         let size_of_raw_data = read_u32(&bytes, entry_off + 16, true)? as u64;
         let pointer_to_raw_data = read_u32(&bytes, entry_off + 20, true)? as u64;
         let characteristics_sec = read_u32(&bytes, entry_off + 36, true)?;
-        let executable = (characteristics_sec & 0x20_0000) != 0 || (characteristics_sec & 0x0000_0020) != 0;
+        let executable =
+            (characteristics_sec & 0x20_0000) != 0 || (characteristics_sec & 0x0000_0020) != 0;
 
         if pointer_to_raw_data != 0 && size_of_raw_data > 0 {
             let end = pointer_to_raw_data.saturating_add(size_of_raw_data);
@@ -86,6 +91,7 @@ pub fn parse_file(
                     size: size_of_raw_data,
                     address: 0,
                     executable,
+                    nobits: false,
                 });
             }
         }
@@ -111,7 +117,8 @@ pub fn parse_file(
             let section_number = read_u16(&bytes, sym_off + 12, true)? as i16;
             let num_aux = bytes[sym_off + 17] as usize;
 
-            if section_number > 0 && (section_number as usize) <= sections.len() && !name.is_empty() {
+            if section_number > 0 && (section_number as usize) <= sections.len() && !name.is_empty()
+            {
                 let sec = &sections[section_number as usize - 1];
                 let address = sec.offset.saturating_add(value);
                 symbols.push(Symbol {

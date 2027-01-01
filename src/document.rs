@@ -10,11 +10,9 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
-use crate::buffer::{BackingStatus, DocumentBuffer};
 use crate::binary::DetectionStatus;
-use crate::selection::{
-    AddressSpace, DocumentLocation, SelectionRange, SelectionState,
-};
+use crate::buffer::{BackingStatus, DocumentBuffer};
+use crate::selection::{AddressSpace, DocumentLocation, SelectionRange, SelectionState};
 use crate::util::display_name;
 
 /// Document identity and container metadata mirrored into [`crate::app_model::AppModel`].
@@ -122,6 +120,7 @@ impl Document {
         };
         if let Some(info) = binary_info.as_mut() {
             crate::binary::attach_sibling_pdb(info, self.path.as_deref());
+            crate::binary::attach_external_debug(info, self.path.as_deref());
         }
         self.binary_info = binary_info;
         self.detection = detection;
@@ -227,9 +226,7 @@ impl Document {
         match location.space {
             AddressSpace::FileOffset => (location.value <= len).then_some(location.value),
             AddressSpace::Virtual | AddressSpace::Rva => match &self.binary_info {
-                Some(info) => info
-                    .describe_address_with_base(location.value, None)
-                    .offset,
+                Some(info) => info.describe_address_with_base(location.value, None).offset,
                 // Raw documents treat disassembly addresses as file offsets.
                 None if location.space == AddressSpace::Virtual && location.value <= len => {
                     Some(location.value)
@@ -241,10 +238,15 @@ impl Document {
     }
 
     /// Convert a file offset into a location in the requested address space.
-    pub fn location_for_offset(&self, offset: u64, space: AddressSpace) -> Option<DocumentLocation> {
+    pub fn location_for_offset(
+        &self,
+        offset: u64,
+        space: AddressSpace,
+    ) -> Option<DocumentLocation> {
         match space {
-            AddressSpace::FileOffset => (offset <= self.buffer.len())
-                .then_some(DocumentLocation::file_offset(offset)),
+            AddressSpace::FileOffset => {
+                (offset <= self.buffer.len()).then_some(DocumentLocation::file_offset(offset))
+            }
             AddressSpace::Virtual | AddressSpace::Rva => match &self.binary_info {
                 Some(info) => {
                     let description = info.describe_offset_with_base(offset, None)?;
@@ -293,7 +295,9 @@ impl Document {
         let offset = self.offset_for_location(DocumentLocation::new(range.space, range.start))?;
         let location = self.location_for_offset(offset, target)?;
         let len = if target == AddressSpace::FileOffset {
-            range.len.min(self.buffer.len().saturating_sub(location.value))
+            range
+                .len
+                .min(self.buffer.len().saturating_sub(location.value))
         } else {
             range.len
         };
@@ -339,6 +343,7 @@ impl Document {
             // already parsed container metadata when the bytes are unchanged.
             if let Some(info) = self.binary_info.as_mut() {
                 crate::binary::attach_sibling_pdb(info, self.path.as_deref());
+                crate::binary::attach_external_debug(info, self.path.as_deref());
             }
         }
         Ok(written)
@@ -392,7 +397,8 @@ mod tests {
         // container header stays valid, so derived disassembly/string caches
         // invalidate.
         let code_generation = doc.generation;
-        doc.edit(|buffer| buffer.overwrite(0x20, &[0x90, 0x90])).unwrap();
+        doc.edit(|buffer| buffer.overwrite(0x20, &[0x90, 0x90]))
+            .unwrap();
         assert_ne!(doc.generation, code_generation);
         assert_eq!(doc.binary_info.as_ref().unwrap().entry, Some(0x402000));
 
@@ -428,9 +434,18 @@ mod tests {
         doc.save_to(path.clone()).expect("save");
         let reopened = DocumentBuffer::open(&path).expect("reopen");
         let reopened = Document::new(2, reopened, Some(path.clone()));
-        assert_eq!(reopened.binary_info.as_ref().unwrap().format, original_info.format);
-        assert_eq!(reopened.binary_info.as_ref().unwrap().entry, original_info.entry);
-        assert_eq!(reopened.binary_info.as_ref().unwrap().sections.len(), original_info.sections.len());
+        assert_eq!(
+            reopened.binary_info.as_ref().unwrap().format,
+            original_info.format
+        );
+        assert_eq!(
+            reopened.binary_info.as_ref().unwrap().entry,
+            original_info.entry
+        );
+        assert_eq!(
+            reopened.binary_info.as_ref().unwrap().sections.len(),
+            original_info.sections.len()
+        );
         assert_eq!(reopened.buffer.slice(0, bytes.len()), bytes);
         assert!(reopened.metadata_is_current());
         let _ = std::fs::remove_file(path);
@@ -440,7 +455,9 @@ mod tests {
     fn writes_after_metadata_refresh_keep_metadata_current() {
         let mut doc = document_with(&minimal_elf64(0x401000));
         // Bypass Document::edit, then ask metadata to catch up.
-        doc.buffer.overwrite(0x18, &0x403000u64.to_le_bytes()).unwrap();
+        doc.buffer
+            .overwrite(0x18, &0x403000u64.to_le_bytes())
+            .unwrap();
         assert!(!doc.metadata_is_current());
         assert!(doc.refresh_metadata());
         assert!(doc.metadata_is_current());
@@ -451,7 +468,10 @@ mod tests {
     #[test]
     fn reports_unsupported_and_malformed_formats_without_blocking_raw_bytes() {
         let unsupported = document_with(b"hello world");
-        assert_eq!(unsupported.detection, crate::binary::DetectionStatus::Unsupported);
+        assert_eq!(
+            unsupported.detection,
+            crate::binary::DetectionStatus::Unsupported
+        );
         assert!(unsupported.binary_info.is_none());
         assert_eq!(unsupported.buffer.slice(0, 5), b"hello");
 
@@ -466,10 +486,8 @@ mod tests {
 
     #[test]
     fn external_truncation_is_reported_and_metadata_refreshes() {
-        let path = std::env::temp_dir().join(format!(
-            "binox-doc-backing-{}.bin",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binox-doc-backing-{}.bin", std::process::id()));
         let bytes = minimal_elf64(0x401000);
         std::fs::write(&path, &bytes).unwrap();
         let mut doc = Document::new(9, DocumentBuffer::open(&path).unwrap(), Some(path.clone()));
@@ -522,7 +540,10 @@ mod tests {
         let mut bytes = vec![0u8; offset_b + b.len()];
         bytes[..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
         bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
-        let entries = [(0x0100_0007u32, offset_a, a.len()), (0x0100_000Cu32, offset_b, b.len())];
+        let entries = [
+            (0x0100_0007u32, offset_a, a.len()),
+            (0x0100_000Cu32, offset_b, b.len()),
+        ];
         for (index, (cpu, offset, size)) in entries.into_iter().enumerate() {
             let at = 8 + index * 20;
             bytes[at..at + 4].copy_from_slice(&cpu.to_be_bytes());
@@ -591,6 +612,7 @@ mod tests {
                 size: 0x100,
                 address: 0x1000,
                 executable: true,
+                nobits: false,
             }],
             image_base: 0x400000,
             entry: Some(0x401000),
@@ -609,27 +631,32 @@ mod tests {
 
         let before = doc.selection_revision;
         let mut state = SelectionState::default();
-        state.select_range(
-            SelectionRange::new(AddressSpace::Virtual, 0x401004, 4),
-            1,
-        );
+        state.select_range(SelectionRange::new(AddressSpace::Virtual, 0x401004, 4), 1);
         assert!(doc.publish_selection(1, state.clone()));
         assert_eq!(doc.selection_revision, before + 1);
         assert!(!doc.publish_selection(1, state));
         assert_eq!(doc.selection_revision, before + 1);
 
         let offsets = doc.selection_ranges_in(AddressSpace::FileOffset);
-        assert_eq!(offsets, vec![SelectionRange::new(AddressSpace::FileOffset, 0x204, 4)]);
-        assert!(doc.selection_ranges_in(AddressSpace::Rva).contains(&SelectionRange::new(
-            AddressSpace::Rva,
-            0x1004,
-            4
-        )));
+        assert_eq!(
+            offsets,
+            vec![SelectionRange::new(AddressSpace::FileOffset, 0x204, 4)]
+        );
+        assert!(
+            doc.selection_ranges_in(AddressSpace::Rva)
+                .contains(&SelectionRange::new(AddressSpace::Rva, 0x1004, 4))
+        );
 
         let location = doc.primary_selection_in(AddressSpace::FileOffset).unwrap();
         assert_eq!(location, DocumentLocation::file_offset(0x204));
-        assert!(doc.locations_for_offset(0x204).contains(&DocumentLocation::virtual_address(0x401004)));
-        assert!(doc.locations_for_offset(0x204).contains(&DocumentLocation::rva(0x1004)));
+        assert!(
+            doc.locations_for_offset(0x204)
+                .contains(&DocumentLocation::virtual_address(0x401004))
+        );
+        assert!(
+            doc.locations_for_offset(0x204)
+                .contains(&DocumentLocation::rva(0x1004))
+        );
 
         // File-offset selection maps back to both VM address spaces.
         doc.publish_selection(
@@ -645,15 +672,7 @@ mod tests {
             },
         );
         let virtual_ranges = doc.selection_ranges_in(AddressSpace::Virtual);
-        assert!(virtual_ranges.contains(&SelectionRange::new(
-            AddressSpace::Virtual,
-            0x401000,
-            2
-        )));
-        assert!(virtual_ranges.contains(&SelectionRange::new(
-            AddressSpace::Virtual,
-            0x401001,
-            1
-        )));
+        assert!(virtual_ranges.contains(&SelectionRange::new(AddressSpace::Virtual, 0x401000, 2)));
+        assert!(virtual_ranges.contains(&SelectionRange::new(AddressSpace::Virtual, 0x401001, 1)));
     }
 }

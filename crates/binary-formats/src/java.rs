@@ -127,6 +127,7 @@ pub fn parse_file(
             size: method.code.len() as u64,
             address: 0,
             executable: true,
+            nobits: false,
         })
         .collect();
     let _ = class_name;
@@ -145,7 +146,7 @@ pub fn parse_file(
         pdb: None,
         wasm: None,
         dwarf: None,
-            go_pclntab: None,
+        go_pclntab: None,
     }))
 }
 
@@ -229,7 +230,9 @@ fn parse_class(bytes: &[u8]) -> Result<JavaInfo, String> {
         let name = match entry {
             CpEntry::Class(name) => utf8(*name),
             CpEntry::String(text) => utf8(*text),
-            CpEntry::FieldRef(class, nat) | CpEntry::MethodRef(class, nat) | CpEntry::InterfaceMethodRef(class, nat) => {
+            CpEntry::FieldRef(class, nat)
+            | CpEntry::MethodRef(class, nat)
+            | CpEntry::InterfaceMethodRef(class, nat) => {
                 let class_name = class_name_at(*class);
                 let member = match pool.get(*nat as usize) {
                     Some(CpEntry::NameAndType(name, _)) => utf8(*name),
@@ -392,7 +395,10 @@ mod tests {
         assert_eq!(method.name, "Sample::foo");
         assert_eq!(method.code, [0x03, 0xB8, 0x00, 0x0D, 0xAC]);
         assert_eq!(method.code_offset, 131);
-        assert_eq!(java.token_names.get(&13).map(String::as_str), Some("Target::bar"));
+        assert_eq!(
+            java.token_names.get(&13).map(String::as_str),
+            Some("Target::bar")
+        );
         assert_eq!(info.symbols.len(), 1);
         assert_eq!(info.symbols[0].name, "Sample::foo");
         assert_eq!(info.symbols[0].address, method.code_offset);
@@ -403,6 +409,10 @@ mod tests {
     #[test]
     fn non_class_bytes_are_ignored() {
         assert!(!looks_like_class(b"NOTCLASS"));
-        assert!(parse_file(8, &|_, _| b"NOTCLASS".to_vec()).unwrap().is_none());
+        assert!(
+            parse_file(8, &|_, _| b"NOTCLASS".to_vec())
+                .unwrap()
+                .is_none()
+        );
     }
 }

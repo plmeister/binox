@@ -1,8 +1,8 @@
 //! Rendering for the disassembly tab: header controls, references list and
 //! the virtualized instruction listing.
 
-use super::*;
 use super::editor;
+use super::*;
 use crate::disasm::Instruction;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 
@@ -22,13 +22,7 @@ fn swatch(color: u32, label: &'static str) -> AnyElement {
     h_flex()
         .gap_1()
         .items_center()
-        .child(
-            div()
-                .w(px(8.0))
-                .h(px(8.0))
-                .rounded_sm()
-                .bg(rgb(color)),
-        )
+        .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(color)))
         .child(
             div()
                 .text_size(px(9.0))
@@ -37,7 +31,6 @@ fn swatch(color: u32, label: &'static str) -> AnyElement {
         )
         .into_any_element()
 }
-
 
 impl Render for DisasmPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -84,6 +77,33 @@ impl Render for DisasmPanel {
 
         let editor = editor::annotation_editor(self, cx);
         let refs_row = editor::references_row(self, cx);
+        let truncation_banner = (self.bytes_truncated || self.instructions_truncated).then(|| {
+            let mut parts = Vec::new();
+            if self.bytes_truncated {
+                parts.push(format!(
+                    "decoded first {} of {} bytes",
+                    human_size(MAX_SECTION_BYTES),
+                    human_size(self.section_size)
+                ));
+            }
+            if self.instructions_truncated {
+                parts.push(format!("stopped at {MAX_INSTRUCTIONS} instructions"));
+            }
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme::CARD_BG))
+                .border_1()
+                .border_color(rgb(theme::DIRTY))
+                .text_size(px(9.5))
+                .text_color(rgb(theme::DIRTY))
+                .child(format!(
+                    "Listing truncated: {} — analysis below covers only the decoded prefix",
+                    parts.join(" · ")
+                ))
+        });
 
         let status = div()
             .text_size(px(10.0))
@@ -176,11 +196,13 @@ impl Render for DisasmPanel {
                     // Rows tied to the selection: the address the selected
                     // instruction branches to, and rows that branch to the
                     // selected address.
-                    let references_selection = selected_address
-                        .is_some_and(|address| row.target == Some(address) && address != row.instruction.address_u64());
+                    let references_selection = selected_address.is_some_and(|address| {
+                        row.target == Some(address) && address != row.instruction.address_u64()
+                    });
                     let referenced_by_selection =
                         selected_target.is_some_and(|target| target == address);
-                    let is_reference = !selected && (references_selection || referenced_by_selection);
+                    let is_reference =
+                        !selected && (references_selection || referenced_by_selection);
                     let hex_bytes: Vec<String> = instruction_bytes(&row.instruction, &source_bytes)
                         .iter()
                         .map(|byte| format!("{byte:02X}"))
@@ -245,9 +267,7 @@ impl Render for DisasmPanel {
                         None
                     };
                     let stack_badge = if show_stack_depth {
-                        overlay
-                            .stack_depth
-                            .map(|depth| format!("sp{depth:+}"))
+                        overlay.stack_depth.map(|depth| format!("sp{depth:+}"))
                     } else {
                         None
                     };
@@ -273,15 +293,14 @@ impl Render for DisasmPanel {
                         .text_color(rgb(theme::ACCENT))
                         .child(display_label)
                         .when_some(row_target, |el, target| {
-                            el.cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(panel) = target_weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.goto_address(target, window, cx);
-                                        });
-                                    }
-                                })
+                            el.cursor_pointer().on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(panel) = target_weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.goto_address(target, window, cx);
+                                    });
+                                }
+                            })
                         });
                     let source_cell = source_location.map(|location| {
                         let source_weak = weak_entity.clone();
@@ -329,7 +348,9 @@ impl Render for DisasmPanel {
                             }))
                         })
                         .when(is_reference, |el| el.bg(rgb(theme::REFERENCE_BG)))
-                        .when(shared_selected && !selected, |el| el.bg(rgb(theme::REFERENCE_BG)))
+                        .when(shared_selected && !selected, |el| {
+                            el.bg(rgb(theme::REFERENCE_BG))
+                        })
                         .when(in_dependency && !selected && !is_overwritten, |el| {
                             el.bg(rgb(theme::DEPENDENCY_BG))
                         })
@@ -426,7 +447,7 @@ impl Render for DisasmPanel {
                                                     .child(format!("; \"{}\"", short(&value, 48))),
                                             )
                                         }),
-                                )
+                                ),
                         )
                         .child(
                             div()
@@ -472,6 +493,7 @@ impl Render for DisasmPanel {
                     .border_color(rgb(theme::BORDER))
                     .bg(rgb(theme::BAR_BG))
                     .when_some(density_strip, |el, strip| el.child(strip))
+                    .when_some(truncation_banner, |el, banner| el.child(banner))
                     .child(editor)
                     .child(refs_row)
                     .child(
@@ -504,4 +526,3 @@ impl Render for DisasmPanel {
             .into_any_element()
     }
 }
-

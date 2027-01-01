@@ -13,6 +13,7 @@ use binary_core::{
 
 pub mod apk;
 pub mod ar;
+pub mod axml;
 pub mod clr;
 pub mod coff;
 pub mod dex;
@@ -101,9 +102,8 @@ impl BinaryInfo {
 
     fn offset_for_stored(&self, stored: u64) -> Option<u64> {
         self.sections.iter().find_map(|section| {
-            (stored >= section.address
-                && stored < section.address.saturating_add(section.size))
-            .then(|| section.offset + (stored - section.address))
+            (stored >= section.address && stored < section.address.saturating_add(section.size))
+                .then(|| section.offset + (stored - section.address))
         })
     }
 
@@ -133,8 +133,7 @@ impl BinaryInfo {
         };
         let offset = self.offset_for_stored(stored);
         let section = self.sections.iter().find_map(|section| {
-            (stored >= section.address
-                && stored < section.address.saturating_add(section.size))
+            (stored >= section.address && stored < section.address.saturating_add(section.size))
                 .then(|| section.name.clone())
         });
         let (va, rva) = if self.image_base != 0 {
@@ -162,8 +161,7 @@ impl BinaryInfo {
         base_override: Option<u64>,
     ) -> Option<AddressDescription> {
         let section = self.sections.iter().find(|section| {
-            offset >= section.offset
-                && offset < section.offset.saturating_add(section.size)
+            offset >= section.offset && offset < section.offset.saturating_add(section.size)
         })?;
         let stored = section.address + (offset - section.offset);
         let (va, rva) = if self.image_base != 0 {
@@ -370,6 +368,179 @@ pub fn attach_sibling_pdb(info: &mut BinaryInfo, path: Option<&Path>) {
     }
 }
 
+/// Load an external debug-info file for an ELF binary using its GNU build-id
+/// or `.gnu_debuglink` section. Distribution debug packages keep the full
+/// symbol table and DWARF at `/usr/lib/debug/.build-id/xx/yyyy.debug` (often
+/// with zlib-compressed debug sections, handled by the ELF parser).
+///
+/// Populates `info.dwarf` (with `source` set to the loaded path) and enriches
+/// `info.symbols` with named functions from the debug file.
+pub fn attach_external_debug(info: &mut BinaryInfo, path: Option<&Path>) {
+    if info.dwarf.is_some() {
+        return;
+    }
+    let Some(path) = path else {
+        return;
+    };
+    if !matches!(info.format, BinaryFormat::Elf32 | BinaryFormat::Elf64) {
+        return;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let read_section = |name: &str| -> Option<Vec<u8>> {
+        let section = info.sections.iter().find(|section| {
+            section.name == name
+                && !section.nobits
+                && section.size > 0
+                && section.size <= 1024 * 1024
+        })?;
+        read_file_range(path, section.offset, section.size as usize)
+    };
+    if let Some(note) = read_section(".note.gnu.build-id")
+        && let Some(build_id) = parse_gnu_build_id(&note, info.little_endian)
+        && build_id.len() >= 3
+    {
+        candidates.push(
+            Path::new("/usr/lib/debug/.build-id")
+                .join(&build_id[..2])
+                .join(format!("{}.debug", &build_id[2..])),
+        );
+    }
+    if let Some(link) = read_section(".gnu_debuglink")
+        && let Some(debug_name) = c_string_name(&link)
+    {
+        if let Some(parent) = path.parent() {
+            candidates.push(parent.join(&debug_name));
+            candidates.push(parent.join(".debug").join(&debug_name));
+        }
+        if let Ok(relative) = path.strip_prefix("/") {
+            if let Some(parent) = relative.parent() {
+                candidates.push(Path::new("/usr/lib/debug").join(parent).join(&debug_name));
+            }
+            candidates
+                .push(Path::new("/usr/lib/debug").join(format!("{}.debug", relative.display())));
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    for candidate in candidates {
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 512 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        let len = bytes.len() as u64;
+        let read = |offset: u64, read_len: usize| -> Vec<u8> {
+            let start = offset as usize;
+            if start >= bytes.len() {
+                return Vec::new();
+            }
+            let end = start.saturating_add(read_len).min(bytes.len());
+            bytes[start..end].to_vec()
+        };
+        let Ok(Some(mut debug_info)) = parse_file(len, &read) else {
+            continue;
+        };
+        let source = candidate.display().to_string();
+        merge_debug_symbols(info, &debug_info);
+        if let Some(mut dwarf) = debug_info.dwarf.take() {
+            dwarf.source = Some(source.clone());
+            info.dwarf = Some(dwarf);
+            if let Some(dwarf) = info.dwarf.as_ref() {
+                dwarf::apply_symbols(dwarf, &mut info.symbols);
+            }
+        }
+        info.symbols
+            .sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.name.cmp(&b.name)));
+        info.symbols
+            .dedup_by(|a, b| a.address == b.address && a.name == b.name);
+        // If the debug file only carried symbols (no DWARF), still remember
+        // where they came from in the symbol-only case via no DWARF change.
+        let _ = source;
+        break;
+    }
+}
+
+fn merge_debug_symbols(info: &mut BinaryInfo, debug_info: &BinaryInfo) {
+    for symbol in &debug_info.symbols {
+        if let Some(existing) = info
+            .symbols
+            .iter_mut()
+            .find(|existing| existing.address == symbol.address && existing.kind == symbol.kind)
+        {
+            if (existing.name.is_empty() || existing.name.starts_with("sub_"))
+                && !symbol.name.starts_with("sub_")
+            {
+                existing.name = symbol.name.clone();
+            }
+            if existing.size == 0 {
+                existing.size = symbol.size;
+            }
+        } else if !info
+            .symbols
+            .iter()
+            .any(|existing| existing.address == symbol.address && existing.name == symbol.name)
+        {
+            info.symbols.push(symbol.clone());
+        }
+    }
+}
+
+fn read_file_range(path: &Path, offset: u64, size: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; size];
+    let mut filled = 0;
+    while filled < size {
+        let n = file.read(&mut buf[filled..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Some(buf)
+}
+
+fn c_string_name(data: &[u8]) -> Option<String> {
+    let end = data.iter().position(|&byte| byte == 0)?;
+    let name = std::str::from_utf8(&data[..end]).ok()?.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn parse_gnu_build_id(data: &[u8], le: bool) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 12 <= data.len() {
+        let namesz = read_u32(data, pos, le).ok()? as usize;
+        let descsz = read_u32(data, pos + 4, le).ok()? as usize;
+        let kind = read_u32(data, pos + 8, le).ok()?;
+        let name_start = pos + 12;
+        let name_end = name_start.checked_add(namesz)?;
+        let desc_start = (name_end + 3) & !3;
+        let desc_end = desc_start.checked_add(descsz)?;
+        if desc_end > data.len() {
+            return None;
+        }
+        let name = &data[name_start..name_end];
+        if kind == 3 && name.starts_with(b"GNU") {
+            let mut id = String::with_capacity(descsz * 2);
+            for byte in &data[desc_start..desc_end] {
+                id.push_str(&format!("{byte:02x}"));
+            }
+            return Some(id);
+        }
+        pos = (desc_end + 3) & !3;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,8 +554,7 @@ mod tests {
     #[test]
     fn malformed_containers_report_errors_instead_of_falling_back_silently() {
         // ELF: signature present but header truncated.
-        let err = BinaryInfo::parse(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0")
-            .unwrap_err();
+        let err = BinaryInfo::parse(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0").unwrap_err();
         assert!(err.contains("truncated"), "{err}");
 
         // ELF: valid ident but section table lies past EOF.
@@ -475,6 +645,7 @@ mod tests {
                     size: 8,
                     address: 0x1000,
                     executable: false,
+                    nobits: false,
                 },
                 Section {
                     name: ".text".into(),
@@ -482,6 +653,7 @@ mod tests {
                     size: 16,
                     address: 0x2000,
                     executable: true,
+                    nobits: false,
                 },
             ],
         };
@@ -514,6 +686,7 @@ mod tests {
                 size: 0x200,
                 address: 0x1000,
                 executable: true,
+                nobits: false,
             }],
         };
         let from_rva = info.describe_address(0x1010);
@@ -547,6 +720,7 @@ mod tests {
                 size: 0x20,
                 address: 0x401000,
                 executable: true,
+                nobits: false,
             }],
         };
         let described = elf.describe_address(0x401004);

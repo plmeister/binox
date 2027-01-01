@@ -3,10 +3,10 @@
 //! Combines DWARF line tables with portable-PDB sequence points mapped through
 //! CLR method bodies so the listing can show and jump to source lines.
 
+use crate::binary::BinaryInfo;
 use crate::binary::dwarf::{DwarfFunction, DwarfInfo, SourceLocation};
 use crate::binary::gopclntab::GoPclntabInfo;
 use crate::binary::pdb::{PdbInfo, SequencePoint};
-use crate::binary::BinaryInfo;
 
 #[derive(Clone, Debug)]
 struct PdbMethodRange {
@@ -57,8 +57,7 @@ impl SourceMap {
                 }) else {
                     continue;
                 };
-                let body_file_offset =
-                    section.offset + (method.rva - section.address);
+                let body_file_offset = section.offset + (method.rva - section.address);
                 let header_size = method.il_offset.saturating_sub(body_file_offset);
                 let start = method.rva + header_size;
                 let end = start.saturating_add(method.il.len() as u64);
@@ -190,6 +189,7 @@ mod tests {
                 size: 0x200,
                 address: 0x2000,
                 executable: true,
+                nobits: false,
             }],
             image_base: 0x400000,
             entry: None,
